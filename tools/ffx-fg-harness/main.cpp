@@ -1776,6 +1776,11 @@ struct Image {
     std::vector<uint8_t> mat; // material, 255 = sky
 };
 
+// View-dependent shading (the AFW cases only; 0 everywhere else): a glossy sheen on the near and
+// mid boxes whose phase follows the direction from the surface point to the eye, so the two eyes
+// (and a warp of one eye into the other) disagree on it, as reflections and speculars do.
+static double g_view_dep_amp = 0.0;
+
 static void render(const Cam& c, int eye, int W, int H, Image& img, bool with_hits, const Box* mover = nullptr) {
     img.W = W;
     img.H = H;
@@ -1810,6 +1815,11 @@ static void render(const Cam& c, int eye, int W, int H, Image& img, bool with_hi
             if (bm >= 0) {
                 const V3 p = c.pos + d * best;
                 surface_color(bm, p, col);
+                if (g_view_dep_amp > 0.0 && (bm == 1 || bm == 2)) {
+                    const V3 v = c.pos - p;
+                    const double s = g_view_dep_amp * sin(60.0 * atan2(v.x, v.z));
+                    for (int k = 0; k < 3; ++k) col[k] = (float)std::clamp((double)col[k] + s, 0.0, 1.0);
+                }
                 if (with_hits) {
                     img.depth[i] = (float)(c.near_m / best);
                     img.hit[i] = p;
@@ -2976,6 +2986,433 @@ static int run_mv_case(const std::string& name, Gpu& gpu) {
     return pass ? 0 : 1;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Mode C, AFW-like eye streams (phase 5, experimental: frame generation on top of Alternate Frame
+// Warping). Each engine frame renders ONE eye (alternating) and the other eye is a disparity warp
+// of it - the PDAFW plugin's role, emulated on the CPU: forward warp with the true depth, nearest
+// surface wins, the holes either left black or filled from the farther row neighbour. Each eye's
+// FSR stream therefore alternates a true render and a warped image. The rendered eye's depth is its
+// own; the warped eye's depth is the module's DepthReprojector output (the rendered eye's resolved
+// depth reprojected into the warped eye's camera) and its motion vectors the camera tier on it.
+// Baseline ("AFR-like"): the same per-eye stream timing with true renders only (each eye's own
+// renders, one stream step apart, as AFR + frame generation interpolates them). Reported per pass:
+// the generated frames' error against the ideal temporal midpoint and its ratio to the baseline,
+// the warped frames' own error (what the real presents show). PASS / FAIL checks: the reprojected
+// depth and the warped eye's motion vectors against the truth, every resolve / dispatch running,
+// and a clean debug layer. The image quality numbers are measurements, not pass criteria.
+// ---------------------------------------------------------------------------------------------
+struct AfwPass {
+    const char* name;
+    bool afw;        // false: the AFR-like baseline (true renders only)
+    bool fill;       // AFW: holes filled from the farther neighbour (else black)
+    double view_dep; // g_view_dep_amp for this pass
+};
+static const AfwPass kAfwPasses[] = {
+    {"baseline", false, true, 0.0},
+    {"afw-fill", true, true, 0.0},
+    {"afw-holes", true, false, 0.0},
+    {"baseline-viewdep", false, true, 0.10},
+    {"afw-fill-viewdep", true, true, 0.10},
+};
+
+// The plugin's warp, emulated: src (eye r, with hits) forward-warped into cam_w. Same +-0.55 px row
+// footprint as the module's depth pass, nearest (forward distance) wins. hole = no sample landed.
+static void cpu_warp(const Image& src, const Cam& cam_w, int W, int H, bool fill, std::vector<float>& rgb,
+                     std::vector<uint8_t>& hole) {
+    std::vector<double> dist((size_t)W * H, -1.0);
+    rgb.assign((size_t)W * H * 3, 0.f);
+    hole.assign((size_t)W * H, 1);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t i = (size_t)y * W + x;
+            const bool sky = src.mat[i] == 255;
+            double px, py;
+            if (!cam_w.project(src.hit[i], sky, W, H, px, py) || !(py >= 0.0 && py < H)) continue;
+            const double dd = sky ? 1e30 : -cam_w.R.apply_t(src.hit[i] - cam_w.pos).z;
+            const int yy = (int)floor(py);
+            const int x0 = std::max((int)ceil(px - 1.05), 0), x1 = std::min((int)floor(px + 0.05), W - 1);
+            for (int xx = x0; xx <= x1; ++xx) {
+                const size_t j = (size_t)yy * W + xx;
+                if (dist[j] < 0.0 || dd < dist[j]) {
+                    dist[j] = dd;
+                    for (int k = 0; k < 3; ++k) rgb[j * 3 + k] = src.rgb[i * 3 + k];
+                    hole[j] = 0;
+                }
+            }
+        }
+    }
+    if (!fill) return;
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t j = (size_t)y * W + x;
+            if (!hole[j]) continue;
+            int l = -1, r = -1;
+            for (int k = 1; k <= 128 && x - k >= 0; ++k)
+                if (!hole[(size_t)y * W + x - k]) { l = x - k; break; }
+            for (int k = 1; k <= 128 && x + k < W; ++k)
+                if (!hole[(size_t)y * W + x + k]) { r = x + k; break; }
+            int s = -1;
+            if (l >= 0 && r >= 0) s = dist[(size_t)y * W + l] >= dist[(size_t)y * W + r] ? l : r; // the farther one
+            else s = l >= 0 ? l : r;
+            if (s >= 0)
+                for (int k = 0; k < 3; ++k) rgb[j * 3 + k] = rgb[((size_t)y * W + s) * 3 + k];
+        }
+    }
+}
+
+// Fraction of pixels whose largest channel error against ref exceeds 0.1 (a visible artifact;
+// MAE dilutes local ones such as holes and shimmer at silhouettes).
+static double bad_frac(const std::vector<float>& a, const std::vector<float>& ref) {
+    long bad = 0;
+    const size_t n = a.size() / 3;
+    for (size_t i = 0; i < n; ++i) {
+        float m = 0.f;
+        for (int k = 0; k < 3; ++k) m = std::max(m, fabsf(a[i * 3 + k] - ref[i * 3 + k]));
+        if (m > 0.1f) ++bad;
+    }
+    return n ? (double)bad / (double)n : 0.0;
+}
+
+static int run_afw_case(const std::string& name, Gpu& gpu) {
+    fg::set_log_sink([](fg::LogLevel l, const char* m) {
+        say("  [module %s] %s\n", l == fg::LogLevel::ERR ? "ERROR" : (l == fg::LogLevel::WARN ? "WARN" : "info"), m);
+    });
+    ID3D12Device* dev = gpu.dev.Get();
+    ID3D12GraphicsCommandList* cl = gpu.cl.Get();
+    fg::Backend be;
+    if (!be.load(g_opt.dll_dir.c_str())) {
+        say("RESULT case=%s verdict=ERROR backend_load_failed status=\"%s\"\n", name.c_str(), be.status().c_str());
+        return 2;
+    }
+    fg::InputResolver res;
+    fg::DepthReprojector rep;
+    if (!res.init(dev) || !rep.init(dev)) {
+        say("RESULT case=%s verdict=ERROR init_failed resolver=\"%s\" reprojector=\"%s\"\n", name.c_str(), res.status(),
+            rep.status());
+        return 2;
+    }
+    const int W = 960, H = 540, kSteps = 12;
+    HRESULT hr = S_OK;
+    ComPtr<ID3D12Resource> color[2], gen[2], depth[2], rb_gen[2], rb_rd, rb_mv;
+    Tracked t_color[2], t_gen[2], t_depth[2];
+    UINT64 up_size = 0;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp_color[2]{}, fp_depth[2]{}, fp_rb_gen{}, fp_rb_d{}, fp_rb_mv{};
+    constexpr auto kDepthRest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto kNpsr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    for (int e = 0; e < 2; ++e) {
+        color[e] = make_tex(dev, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &hr);
+        gen[e] = make_tex(dev, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &hr);
+        depth[e] = make_tex(dev, W, H, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &hr);
+        if (!color[e] || !gen[e] || !depth[e]) {
+            say("RESULT case=%s verdict=ERROR textures hr=0x%08x\n", name.c_str(), (unsigned)hr);
+            return 2;
+        }
+        t_color[e] = {color[e].Get(), D3D12_RESOURCE_STATE_COPY_DEST};
+        t_gen[e] = {gen[e].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+        t_depth[e] = {depth[e].Get(), D3D12_RESOURCE_STATE_COPY_DEST};
+        fp_color[e] = footprint(dev, color[e].Get(), up_size);
+        fp_depth[e] = footprint(dev, depth[e].Get(), up_size);
+    }
+    ComPtr<ID3D12Resource> upload = make_buf(dev, up_size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    uint8_t* up = nullptr;
+    D3D12_RANGE no_read{0, 0};
+    if (!upload || FAILED(upload->Map(0, &no_read, (void**)&up))) {
+        say("RESULT case=%s verdict=ERROR upload\n", name.c_str());
+        return 2;
+    }
+    {
+        ComPtr<ID3D12Resource> probe_d = make_tex(dev, W, H, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        ComPtr<ID3D12Resource> probe_mv = make_tex(dev, W, H, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        UINT64 s_gen = 0, s_d = 0, s_mv = 0;
+        fp_rb_gen = footprint(dev, gen[0].Get(), s_gen);
+        fp_rb_d = footprint(dev, probe_d.Get(), s_d);
+        fp_rb_mv = footprint(dev, probe_mv.Get(), s_mv);
+        for (int e = 0; e < 2; ++e) rb_gen[e] = make_buf(dev, s_gen, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        rb_rd = make_buf(dev, s_d, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        rb_mv = make_buf(dev, s_mv, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+    if (!be.ensure(dev, (uint32_t)W, (uint32_t)H, DXGI_FORMAT_R8G8B8A8_UNORM, fg::ColorTransfer::SRGB)) {
+        say("RESULT case=%s verdict=ERROR ensure_failed status=\"%s\"\n", name.c_str(), be.status().c_str());
+        return 2;
+    }
+    say("  afw case %s: eye %dx%d steps=%d per pass, passes=%d (each eye's stream: one step = one engine frame of "
+        "AFW + frame generation = two of AFR + frame generation)\n",
+        name.c_str(), W, H, kSteps, (int)(sizeof(kAfwPasses) / sizeof(kAfwPasses[0])));
+
+    CamPath path;
+    fg::CameraRing& ring = fg::camera_ring();
+    int fails = 0;
+    double baseline_mae[2]{0.0, 0.0}; // [lambert, view-dependent]
+    double baseline_bad[2]{0.0, 0.0};
+    struct PassOut {
+        double mae_gen = 0, mae_prev = 0, mae_cur = 0, mae_warped = 0, gen_worse = 0, bad_gen = 0, bad_warped = 0;
+        long scored = 0, warped_n = 0;
+        double d_agree = 0, d_agree_int = 0, d_agree_hole = 0, hole_frac = 0, edge_nearer = 0, edge_farther = 0, mv_mean = 0;
+        long d_n = 0, mv_n = 0, mv_bad = 0;
+    };
+    std::vector<PassOut> outs;
+    uint32_t key_base = 300000;
+    for (const AfwPass& ps : kAfwPasses) {
+        g_view_dep_amp = ps.view_dep;
+        ring.clear();
+        res.reset_eye(-1);
+        key_base += 1000;
+        PassOut po{};
+        Image prev_in[2];
+        for (int s = 0; s < kSteps; ++s) {
+            const double t = (double)s;
+            const uint32_t key = key_base + (uint32_t)s;
+            const int r = s & 1, w = 1 - r; // AFW: rendered and warped eye of this engine frame
+            Cam cams[2];
+            Image truth[2], input[2];
+            std::vector<uint8_t> hole;
+            for (int e = 0; e < 2; ++e) {
+                cams[e] = path.at(e, t, W, H);
+                render(cams[e], -1, W, H, truth[e], true); // -1: the shared scene (no eye-unique objects)
+                const fg::Mat4 v = cams[e].view_to_world(), p = cams[e].projection();
+                ring.push_view(key, e, v.m); // AFW: the stereo hook pushes the warped eye's view of this frame too
+                ring.push_projection(key, e, p.m, (float)cams[e].near_m);
+            }
+            input[0] = truth[0];
+            input[1] = truth[1];
+            if (ps.afw) {
+                cpu_warp(truth[r], cams[w], W, H, ps.fill, input[w].rgb, hole);
+                po.mae_warped += mae(input[w].rgb, truth[w].rgb);
+                po.bad_warped += bad_frac(input[w].rgb, truth[w].rgb);
+                ++po.warped_n;
+            }
+            for (int e = 0; e < 2; ++e) {
+                for (int y = 0; y < H; ++y) {
+                    uint8_t* row = up + fp_color[e].Offset + (size_t)y * fp_color[e].Footprint.RowPitch;
+                    float* drow = (float*)(up + fp_depth[e].Offset + (size_t)y * fp_depth[e].Footprint.RowPitch);
+                    for (int x = 0; x < W; ++x) {
+                        const float* c = &input[e].rgb[((size_t)y * W + x) * 3];
+                        row[x * 4 + 0] = q8(c[0]); row[x * 4 + 1] = q8(c[1]); row[x * 4 + 2] = q8(c[2]); row[x * 4 + 3] = 255;
+                        drow[x] = truth[e].depth[(size_t)y * W + x]; // AFW: only the rendered eye's is used
+                    }
+                }
+            }
+
+            gpu.begin();
+            for (int e = 0; e < 2; ++e) {
+                transition(cl, t_color[e], D3D12_RESOURCE_STATE_COPY_DEST);
+                copy_buf_to_tex(cl, upload.Get(), fp_color[e], color[e].Get());
+                transition(cl, t_color[e], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                transition(cl, t_depth[e], D3D12_RESOURCE_STATE_COPY_DEST);
+                copy_buf_to_tex(cl, upload.Get(), fp_depth[e], depth[e].Get());
+                transition(cl, t_depth[e], kDepthRest);
+            }
+            fg::EyeInputs in[2]{};
+            bool ok = true;
+            const int order[2]{ps.afw ? r : 0, ps.afw ? w : 1};
+            for (int k = 0; k < 2 && ok; ++k) {
+                const int e = order[k];
+                fg::DepthSource ds{};
+                if (ps.afw && e == w) {
+                    // the warped eye: the rendered eye's resolved depth reprojected into its camera
+                    ok = rep.reproject(cl, key, r, w, res.depth_texture(r), kNpsr, (uint32_t)W, (uint32_t)H);
+                    ds.texture = rep.output();
+                    ds.state = kNpsr;
+                } else {
+                    ds.texture = depth[e].Get();
+                    ds.state = kDepthRest;
+                }
+                ds.reversed_z = true;
+                ok = ok && res.resolve_eye(cl, e, key, ds, (uint32_t)W, (uint32_t)H, in[e]);
+                ok = ok && be.dispatch_eye(cl, e, color[e].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gen[e].Get(),
+                                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, in[e], s == 0);
+            }
+            if (!ok) {
+                say("RESULT case=%s verdict=ERROR pass=%s step=%d resolver=\"%s\" reprojector=\"%s\" backend=\"%s\"\n",
+                    name.c_str(), ps.name, s, res.status(), rep.status(), be.status().c_str());
+                return 2;
+            }
+            for (int e = 0; e < 2; ++e) {
+                transition(cl, t_gen[e], D3D12_RESOURCE_STATE_COPY_SOURCE);
+                copy_tex_to_buf(cl, gen[e].Get(), rb_gen[e].Get(), fp_rb_gen);
+                transition(cl, t_gen[e], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            }
+            if (ps.afw) {
+                Tracked td{rep.output(), kNpsr}, tm{res.motion_texture(w), kNpsr};
+                transition(cl, td, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                transition(cl, tm, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                copy_tex_to_buf(cl, td.r, rb_rd.Get(), fp_rb_d);
+                copy_tex_to_buf(cl, tm.r, rb_mv.Get(), fp_rb_mv);
+                transition(cl, td, kNpsr);
+                transition(cl, tm, kNpsr);
+            }
+            char tag[64];
+            snprintf(tag, sizeof(tag), "afw %s step %d", ps.name, s);
+            if (!gpu.submit_wait(tag)) {
+                gpu.drain(tag);
+                say("RESULT case=%s verdict=ERROR device_lost pass=%s step=%d\n", name.c_str(), ps.name, s);
+                return 2;
+            }
+            gpu.drain(tag);
+            fg::advance_present_serial();
+
+            // ---- the warped eye's depth + camera motion vectors against the truth
+            if (ps.afw) {
+                float* pd = nullptr;
+                uint16_t* pm = nullptr;
+                rb_rd->Map(0, nullptr, (void**)&pd);
+                rb_mv->Map(0, nullptr, (void**)&pm);
+                long n = 0, agree = 0, nh = 0, agree_h = 0, holes = 0, mvn = 0, mvb = 0;
+                long ni = 0, agree_i = 0, edge_nearer = 0, edge_farther = 0;
+                double mvs = 0;
+                const Cam prev_w = path.at(w, t - 1.0, W, H);
+                // silhouettes: a material change within 2 px on the row in the truth (a forward
+                // splat may fatten a foreground edge by up to one pixel there)
+                const auto near_edge = [&](int x, int y) {
+                    const uint8_t m = truth[w].mat[(size_t)y * W + x];
+                    for (int k = -2; k <= 2; ++k) {
+                        const int xx = std::clamp(x + k, 0, W - 1);
+                        if (truth[w].mat[(size_t)y * W + xx] != m) return true;
+                    }
+                    return false;
+                };
+                for (int y = 0; y < H; ++y) {
+                    const float* drow = (const float*)((const uint8_t*)pd + fp_rb_d.Offset + (size_t)y * fp_rb_d.Footprint.RowPitch);
+                    const uint16_t* mrow = (const uint16_t*)((const uint8_t*)pm + fp_rb_mv.Offset + (size_t)y * fp_rb_mv.Footprint.RowPitch);
+                    for (int x = 0; x < W; ++x) {
+                        const size_t i = (size_t)y * W + x;
+                        const double dt = truth[w].depth[i], dg = drow[x];
+                        const bool both_sky = dt < 1e-9 && dg < 1e-9;
+                        const bool good = both_sky || (dt > 1e-9 && dg > 1e-9 && fabs(1.0 / dg - 1.0 / dt) <= 0.01 / dt);
+                        if (hole[i]) { ++holes; ++nh; agree_h += good ? 1 : 0; }
+                        else {
+                            ++n;
+                            agree += good ? 1 : 0;
+                            if (near_edge(x, y)) {
+                                if (!good) ++(dg > dt ? edge_nearer : edge_farther);
+                            } else {
+                                ++ni;
+                                agree_i += good ? 1 : 0;
+                            }
+                        }
+                        // motion vectors where the depth is right, interior pixels, from the second step on
+                        if (s == 0 || !good || x == 0 || y == 0 || x == W - 1 || y == H - 1) continue;
+                        const uint8_t m = truth[w].mat[i];
+                        if (truth[w].mat[i - 1] != m || truth[w].mat[i + 1] != m || truth[w].mat[i - W] != m ||
+                            truth[w].mat[i + W] != m)
+                            continue;
+                        double px, py;
+                        if (!prev_w.project(truth[w].hit[i], m == 255, W, H, px, py)) continue;
+                        const double ex = px - (x + 0.5), ey = py - (y + 0.5);
+                        const double err = hypot(h2f(mrow[x * 2]) - ex, h2f(mrow[x * 2 + 1]) - ey);
+                        mvs += err;
+                        ++mvn;
+                        if (err > 0.05 + 0.01 * hypot(ex, ey)) ++mvb;
+                    }
+                }
+                D3D12_RANGE nw{0, 0};
+                rb_rd->Unmap(0, &nw);
+                rb_mv->Unmap(0, &nw);
+                po.d_agree += n ? (double)agree / n : 0.0;
+                po.d_agree_int += ni ? (double)agree_i / ni : 1.0;
+                po.d_agree_hole += nh ? (double)agree_h / nh : 1.0;
+                po.hole_frac += (double)holes / ((double)W * H);
+                po.edge_nearer += (double)edge_nearer / ((double)W * H);
+                po.edge_farther += (double)edge_farther / ((double)W * H);
+                ++po.d_n;
+                po.mv_mean += mvs;
+                po.mv_n += mvn;
+                po.mv_bad += mvb;
+                say("  pass=%-16s step=%2d rendered=%d warped=%d depth_agree=%.4f interior=%.5f edge_off_px: nearer=%ld farther=%ld "
+                    "hole_px=%.4f hole_agree=%.3f wmv_mean=%.4f wmv_bad=%ld/%ld\n",
+                    ps.name, s, r, w, n ? (double)agree / n : 0.0, ni ? (double)agree_i / ni : 1.0, edge_nearer, edge_farther,
+                    (double)holes / ((double)W * H), nh ? (double)agree_h / nh : 1.0, mvn ? mvs / mvn : 0.0, mvb, mvn);
+            }
+
+            // ---- the generated eyes against the ideal temporal midpoint (from the second step on)
+            if (s > 0) {
+                for (int e = 0; e < 2; ++e) {
+                    uint8_t* pg = nullptr;
+                    rb_gen[e]->Map(0, nullptr, (void**)&pg);
+                    std::vector<float> g((size_t)W * H * 3);
+                    for (int y = 0; y < H; ++y) {
+                        const uint8_t* row = pg + fp_rb_gen.Offset + (size_t)y * fp_rb_gen.Footprint.RowPitch;
+                        for (int x = 0; x < W; ++x)
+                            for (int c = 0; c < 3; ++c) g[((size_t)y * W + x) * 3 + c] = row[x * 4 + c] / 255.f;
+                    }
+                    D3D12_RANGE nw{0, 0};
+                    rb_gen[e]->Unmap(0, &nw);
+                    Image ideal;
+                    render(path.at(e, t - 0.5, W, H), -1, W, H, ideal, false);
+                    const double mg = mae(g, ideal.rgb), mp = mae(prev_in[e].rgb, ideal.rgb), mc = mae(input[e].rgb, ideal.rgb);
+                    po.mae_gen += mg;
+                    po.mae_prev += mp;
+                    po.mae_cur += mc;
+                    po.gen_worse += mg > std::min(mp, mc) ? 1.0 : 0.0;
+                    const double bg = bad_frac(g, ideal.rgb);
+                    po.bad_gen += bg;
+                    ++po.scored;
+                    say("  pass=%-16s step=%2d eye=%d stream=%s->%s mae_gen=%.5f bad_px_gen=%.4f mae_prev_input=%.5f "
+                        "mae_cur_input=%.5f reset=%d\n",
+                        ps.name, s, e, !ps.afw ? "real" : ((s - 1) & 1) == e ? "real" : "warped",
+                        !ps.afw ? "real" : (s & 1) == e ? "real" : "warped", mg, bg, mp, mc, be.last_dispatch_was_reset(e) ? 1 : 0);
+                    if (s == 6 && (ps.afw || ps.view_dep == 0.0)) {
+                        fs::path dir = fs::path(g_opt.out_dir) / L"images";
+                        fs::create_directories(dir);
+                        const auto base = (dir / a2w(name + "_" + ps.name + "_eye" + std::to_string(e) + "_s6")).wstring();
+                        const int hw = W / 2, hh = H / 2;
+                        write_bmp(base + L"_grid.bmp", W, H, [&](int x, int y, float* c) {
+                            const int qx = x / hw, qy = y / hh, sx2 = (x % hw) * 2, sy2 = (y % hh) * 2;
+                            const std::vector<float>& src = (qx == 1 && qy == 0) ? g : (qx == 0 && qy == 0) ? prev_in[e].rgb
+                                                          : (qx == 0) ? input[e].rgb : ideal.rgb;
+                            for (int k = 0; k < 3; ++k) c[k] = src[((size_t)sy2 * W + sx2) * 3 + k];
+                            if ((x % hw) < 2 || (y % hh) < 2) c[0] = c[1] = c[2] = 1.f;
+                        });
+                    }
+                }
+            }
+            for (int e = 0; e < 2; ++e) prev_in[e].rgb = input[e].rgb;
+        }
+        outs.push_back(po);
+        const double mg = po.scored ? po.mae_gen / po.scored : 0.0;
+        const double bgen = po.scored ? po.bad_gen / po.scored : 0.0;
+        if (!ps.afw) {
+            baseline_mae[ps.view_dep > 0.0 ? 1 : 0] = mg;
+            baseline_bad[ps.view_dep > 0.0 ? 1 : 0] = bgen;
+        }
+        const double base = baseline_mae[ps.view_dep > 0.0 ? 1 : 0];
+        const double base_bad = baseline_bad[ps.view_dep > 0.0 ? 1 : 0];
+        const double d_agree = po.d_n ? po.d_agree / po.d_n : 1.0;
+        const double d_int = po.d_n ? po.d_agree_int / po.d_n : 1.0;
+        const double wmv_bad = po.mv_n ? (double)po.mv_bad / po.mv_n : 0.0;
+        say("RESULT case=%s pass=%s scored=%ld mae_gen=%.5f ratio_vs_baseline=%.2f bad_px_gen=%.4f bad_ratio_vs_baseline=%.2f "
+            "mae_prev_input=%.5f mae_cur_input=%.5f gen_worse_than_best_input=%.0f%% warped_frame_mae=%.5f "
+            "warped_frame_bad_px=%.4f depth_agree=%.4f depth_agree_interior=%.5f "
+            "silhouette_off_px_nearer=%.4f farther=%.4f hole_px=%.4f hole_agree=%.3f wmv_mean_err_px=%.4f wmv_bad=%.4f\n",
+            name.c_str(), ps.name, po.scored, mg, base > 0.0 ? mg / base : 0.0, bgen, base_bad > 0.0 ? bgen / base_bad : 0.0,
+            po.scored ? po.mae_prev / po.scored : 0.0, po.scored ? po.mae_cur / po.scored : 0.0,
+            po.scored ? 100.0 * po.gen_worse / po.scored : 0.0, po.warped_n ? po.mae_warped / po.warped_n : 0.0,
+            po.warped_n ? po.bad_warped / po.warped_n : 0.0, d_agree, d_int, po.d_n ? po.edge_nearer / po.d_n : 0.0,
+            po.d_n ? po.edge_farther / po.d_n : 0.0, po.d_n ? po.hole_frac / po.d_n : 0.0,
+            po.d_n ? po.d_agree_hole / po.d_n : 1.0, po.mv_n ? po.mv_mean / po.mv_n : 0.0, wmv_bad);
+        if (ps.afw && (d_int < 0.995 || wmv_bad > 0.005)) {
+            say("  pass=%s FAIL: reprojected depth agree off silhouettes %.5f (need >= 0.995) / warped-eye motion vectors "
+                "bad %.4f (need <= 0.005)\n",
+                ps.name, d_int, wmv_bad);
+            ++fails;
+        }
+    }
+    g_view_dep_amp = 0.0;
+    const bool healthy = be.available();
+    const auto reprojections = rep.reprojections();
+    be.shutdown();
+    res.shutdown();
+    rep.shutdown();
+    upload->Unmap(0, nullptr);
+    gpu.drain("afw teardown");
+    const bool pass = fails == 0 && healthy && gpu.dbg_errors == 0 && gpu.dbg_warnings == 0;
+    say("RESULT case=%s verdict=%s fails=%d reprojections=%llu d3d_debug_errors=%d d3d_debug_warnings=%d\n", name.c_str(),
+        pass ? "PASS" : "FAIL", fails, (unsigned long long)reprojections, gpu.dbg_errors, gpu.dbg_warnings);
+    fg::set_log_sink(nullptr);
+    return pass ? 0 : 1;
+}
+
 } // namespace modc
 
 // ---------------------------------------------------------------------------------------------
@@ -3097,6 +3534,7 @@ static int child_main(const std::string& name) {
     }
     if (name == "fg-1080p") gpu.print_caps();
     if (name.rfind("module-mv-", 0) == 0) return modc::run_mv_case(name, gpu);
+    if (name == "module-afw") return modc::run_afw_case(name, gpu);
     if (name.rfind("module-", 0) == 0) return modc::run_module_case(name, gpu);
     if (is_loader_case(name)) return run_loader_case(name, gpu);
     CaseCfg c;
@@ -3289,6 +3727,10 @@ static int parent_main() {
     add("module-mv-dlss-native", true, "pass");
     add("module-mv-uevel-native", true, "pass");
     add("module-mv-camera-native", true, "info");
+    // AFW + frame generation (phase 5, experimental): eye streams alternating a true render and a
+    // disparity warp of the other eye, against the AFR-like baseline (true renders only); the
+    // warped eye's reprojected depth and camera motion vectors are the pass criteria
+    add("module-afw", true, "pass");
     // module resolution (the loader-* cases need the optional loader DLL)
     add("direct", false, "pass");
     if (have_loader) {

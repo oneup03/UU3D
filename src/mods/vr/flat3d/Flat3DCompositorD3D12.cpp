@@ -140,6 +140,8 @@ struct Flat3DCompositorD3D12::FrameGen {
     framegen::Backend backend{};
     framegen::InputResolver resolver{};
     framegen::Scheduler scheduler{2};
+    // AFW (experimental): the warped eye's depth, reprojected from the rendered eye.
+    framegen::DepthReprojector reprojector{};
 
     bool load_attempted{false};
     bool resources{false}; // pair textures, resolver, alpha PSO, timing (per setup())
@@ -179,6 +181,15 @@ struct Flat3DCompositorD3D12::FrameGen {
     uint32_t native_po{0};          // present-only presents
     uint32_t native_no_records{0};  // engine-frame change without both eyes' draw records
     uint32_t native_held_ui{0};     // present-only presents that bound the held UI copy
+    // AFW cadence (experimental), same 5 s window: scene-fresh / present-only
+    // presents, fresh presents whose warp missed or had no rendered-eye record,
+    // warped-eye depth passes that failed, and the scheduler's warp breaks /
+    // same-eye repeats (consumed with its stats).
+    uint32_t afw_fresh{0};
+    uint32_t afw_po{0};
+    uint32_t afw_warp_miss{0};
+    uint32_t afw_no_records{0};
+    uint32_t afw_reproj_fail{0};
 
     // Motion vector tier of each eye's last dispatch (0xff = none yet), the
     // census key last logged per eye, and why the higher tiers were not used
@@ -195,6 +206,7 @@ struct Flat3DCompositorD3D12::FrameGen {
         OFF = 0, PROVING, GENERATING, NO_PAIR, NO_RECORD, NO_DEPTH, NO_CAMERA, DISPATCH_FAIL,
         NATIVE_WAIT, // Native: the skip is not running yet (inputs not ready, see native_missing)
         NATIVE_CADENCE, // Native: skip running, the fresh / present-only alternation is not proven right now
+        AFW_WARP_MISS,  // AFW: the warp missed this fresh frame (plain AFW until it engages again)
     };
     State state{State::OFF};
     State logged_state{State::OFF};
@@ -247,7 +259,10 @@ struct Flat3DCompositorD3D12::FrameGen {
             return "full rate - checking that both eyes have depth, camera and draw records before the game runs at "
                    "half rate";
         case State::NATIVE_CADENCE:
-            return "idle - the scene-fresh / present-only alternation is not proven (see the native-fg log line)";
+            return "idle - the scene-fresh / present-only alternation is not proven (see the native-fg / afw-fg log "
+                   "line)";
+        case State::AFW_WARP_MISS:
+            return "idle - the AFW warp missed this frame (plain AFW until it engages again)";
         default:
             return "off";
         }
@@ -1730,7 +1745,7 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         framegen_force_alpha(cmd, framegen_alpha_mask);
     }
 
-    // Native frame generation, present-only present (the engine skipped this
+    // Native / AFW frame generation, present-only present (the engine skipped this
     // tick / draw): canvas / AHUD UI was not redrawn, so the UI layer is the copy
     // held from the last scene-fresh present, and HUD classification + coverage
     // are skipped (their inputs did not change). Slate may have drawn into the
@@ -1741,9 +1756,9 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
     const auto ui = bind_ui_inputs(cmd, slot, ui_layer, menu_tex, scene_depth, params);
     if (!present_only) {
         classify_hud(cmd, ui_tex, scene_depth, params);
-        // Native frame generation: keep this UI for the present-only present
+        // Native / AFW frame generation: keep this UI for the present-only present
         // after it (mode 1's classification already made the same copy).
-        if (framegen_ran && framegen->native) {
+        if (framegen_ran && (framegen->native || framegen->afw)) {
             m_ui_hold_valid = ui_tex != nullptr && (m_hud_mode_effective == 1 || snapshot_ui(cmd, ui_tex));
         }
     } else if (m_fg != nullptr && m_ui_hold_valid) {
@@ -2060,6 +2075,7 @@ void Flat3DCompositorD3D12::framegen_release() {
     auto& fg = *m_fg;
     fg.backend.shutdown();
     fg.resolver.shutdown();
+    fg.reprojector.shutdown();
     fg.alpha_pso.Reset();
     fg.ts_heap.Reset();
     fg.ts_readback.Reset();
@@ -2154,6 +2170,7 @@ bool Flat3DCompositorD3D12::framegen_begin(const FrameGenInput* in, uint32_t slo
             fg.native_health.reset();
             m_fg_native_ready.store(false, std::memory_order_release);
         }
+        m_fg_afw_same_eye_streak.store(0, std::memory_order_release);
         m_ui_hold_valid = false;
 
         // Disarmed for a while (option off, method switch, latched error): hand
@@ -2278,6 +2295,17 @@ bool Flat3DCompositorD3D12::framegen_begin(const FrameGenInput* in, uint32_t slo
 
     fg.backend.set_debug_view(in->debug_view);
 
+    // AFW (experimental) only: the warped-eye depth pass. A failure is not fatal
+    // for the other methods; the AFW path then reports the missing input.
+    if (in->afw && !fg.reprojector.ready() && !fg.reprojector.init(m_device)) {
+        static bool s_warned = false;
+        if (!s_warned) {
+            s_warned = true;
+            spdlog::warn("[Flat3D][framegen] warped-eye depth pass unavailable: {} - AFW frame generation cannot "
+                         "dispatch", fg.reprojector.status());
+        }
+    }
+
     if (!fg.active) {
         fg.active = true;
         fg.last_shown_generated = false;
@@ -2290,6 +2318,12 @@ bool Flat3DCompositorD3D12::framegen_begin(const FrameGenInput* in, uint32_t slo
         }
         spdlog::info("[Flat3D][framegen] path on: method={} depth={} provider={} mem_per_eye={} MB", in->method,
                      in->depth_tag, fg.backend.provider_version(), fg.backend.context_memory_bytes(0) >> 20);
+        if (in->afw) {
+            spdlog::info("[Flat3D][framegen] AFW (experimental): each eye's history alternates rendered and warped "
+                         "frames (optical flow sees the switch as motion - nothing is reset for it); warped-eye "
+                         "depth reprojected from the rendered eye, camera-only motion vectors, warp mode {}",
+                         in->afw_warp_mode);
+        }
     }
 
     return true;
@@ -2405,6 +2439,9 @@ uint32_t Flat3DCompositorD3D12::framegen_present(ID3D12GraphicsCommandList* cmd,
                                                  uint32_t& alpha_fix_mask, PresentKind& kind) {
     if (in.native) {
         return framegen_present_native(cmd, slot, double_wide, right_eye_src, params, in, alpha_fix_mask, kind);
+    }
+    if (in.afw) {
+        return framegen_present_afw(cmd, slot, double_wide, right_eye_src, params, in, alpha_fix_mask, kind);
     }
 
     auto& fg = *m_fg;
@@ -2937,6 +2974,285 @@ uint32_t Flat3DCompositorD3D12::framegen_present_native(ID3D12GraphicsCommandLis
     return assemble_present_pair(cmd, src);
 }
 
+// EXPERIMENTAL: frame generation on top of Alternate Frame Warping. The Native
+// present-only cadence (the engine skips every other tick / draw) where a
+// scene-fresh present renders ONE eye and the PDAFW plugin warps the other:
+//   fresh present K:  ingest { rendered eye K, warped eye K }, dispatch both
+//                     (each eye's history is its frame K-1: rendered if it is
+//                     the warped eye now, warped if it is the rendered one),
+//                     show the GENERATED pair K-1/2;
+//   present-only:     no warp (on_frame_flat3d feeds the plugin fresh frames
+//                     only), show the REAL pair K (rendered + warped) from the
+//                     scene cache with the held UI.
+// Inputs: the rendered eye's own depth (the Flat3D depth source, AFR rule: the
+// left half of a double-wide one); the warped eye's depth is that depth, once
+// resolved, reprojected into the warped eye's camera of the same frame (camera
+// ring: the stereo hook pushes the warped eye's view under AFW frame
+// generation), holes from the farther neighbour. Motion vectors: camera only for
+// both eyes (UE's vectors of the rendered eye reference a camera other than its
+// FSR history). Each eye's stream thus alternates rendered and warped images;
+// optical flow reads the switch as motion - nothing is reset for it.
+// A warp miss on a fresh present: the rendered eye is ingested alone (plain AFR,
+// the caller's params), both histories go (a warp break) and the skip stops at
+// once (health hard miss): plain AFW at full rate until the warp engages and the
+// inputs are proven again.
+uint32_t Flat3DCompositorD3D12::framegen_present_afw(ID3D12GraphicsCommandList* cmd, uint32_t slot,
+                                                     ID3D12Resource* double_wide, ID3D12Resource* warped_eye,
+                                                     const Flat3DFrameParams& params, const FrameGenInput& in,
+                                                     uint32_t& alpha_fix_mask, PresentKind& kind) {
+    auto& fg = *m_fg;
+    constexpr auto kRest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    constexpr auto kNpsr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    alpha_fix_mask = 0;
+    const uint32_t frame = params.presenting_frame;
+    ID3D12Resource* const scene[2]{m_scene_tex[0].Get(), m_scene_tex[1].Get()};
+    // The eye the engine rendered this frame - frame parity, as the warp and the
+    // AFW camera data use it; build_flat3d_frame_params proved it with the draw
+    // record (afr_pair_record_valid) - and the eye the warp produced.
+    const int re = params.afr_left_eye ? 0 : 1;
+    const int we = 1 - re;
+
+    // 1. Scene-fresh vs present-only (as Native). With the warp: the rendered
+    // half + the warped eye (refresh 0b11). Warp missed: the caller switched the
+    // params to plain AFR, only the rendered eye is ingested.
+    const bool fresh = params.new_engine_frame;
+    const bool warp_ok = fresh && in.afw_warp_ok && params.warp_frame && warped_eye != nullptr;
+    uint32_t refresh = 0;
+    if (fresh) {
+        refresh = ingest_scene(cmd, double_wide, warp_ok ? warped_eye : nullptr, params, scene, kRest);
+        for (int e = 0; e < 2; ++e) {
+            if ((refresh & (1u << e)) != 0) {
+                m_scene_frame[e] = (int64_t)frame;
+            }
+        }
+        ++fg.afw_fresh;
+        if (!params.afr_pair_record_valid) {
+            ++fg.afw_no_records;
+        }
+        if (!warp_ok) {
+            ++fg.afw_warp_miss;
+        }
+    } else {
+        ++fg.afw_po;
+    }
+
+    // 2. Inputs of both eyes for this frame (the skip's health).
+    bool inputs_ok = false;
+    if (fresh) {
+        const char* missing = "";
+        framegen::CameraRecord cam{};
+        if (!warp_ok) {
+            missing = "the AFW warp missed this frame (plugin or its depth not ready)";
+        } else if (!params.afr_pair_record_valid) {
+            missing = "no draw record of the rendered eye for this frame";
+        } else if (refresh != 0b11u) {
+            missing = "the warped eye was not ingested";
+        } else if (in.depth == nullptr || !in.depth_trusted) {
+            missing = in.depth_name;
+        } else if (!fg.reprojector.ready()) {
+            missing = "the warped-eye depth pass is unavailable (see log)";
+        } else if (!framegen::camera_ring().find(frame, re, cam) || !framegen::camera_ring().find(frame, we, cam)) {
+            missing = "no camera record of the rendered and the warped eye for this frame";
+        } else {
+            inputs_ok = true;
+        }
+        fg.native_missing = missing;
+    }
+
+    // 3. Schedule.
+    framegen::PresentInput pin{};
+    pin.method = framegen::Method::AFW;
+    pin.armed = true;
+    pin.cadence_on = in.cadence_on;
+    pin.record_valid = params.afr_pair_record_valid;
+    pin.new_engine_frame = fresh;
+    pin.presenting_frame = frame;
+    pin.drop_serial = params.afr_pair_drop_serial;
+    pin.fresh_eye = (uint8_t)re;
+    pin.refresh_mask = refresh;
+    pin.rendered_eye = fresh ? (int8_t)re : (int8_t)-1;
+    pin.warp_missed = fresh && !warp_ok;
+    const auto d = fg.scheduler.on_present(pin);
+    m_fg_afw_same_eye_streak.store(fg.scheduler.same_eye_streak(), std::memory_order_release);
+
+    uint8_t show = d.show_generated;
+    bool failed = false;
+
+    if (d.dispatch != 0 && !inputs_ok) {
+        if (in.depth == nullptr || !in.depth_trusted) {
+            ++fg.no_depth;
+            fg.state = FrameGen::State::NO_DEPTH;
+        } else if (!fg.reprojector.ready()) {
+            ++fg.dispatch_fail;
+            fg.state = FrameGen::State::DISPATCH_FAIL;
+        } else {
+            ++fg.no_camera;
+            fg.state = FrameGen::State::NO_CAMERA;
+        }
+        failed = true;
+    }
+
+    const auto log_census = [&](int eye, uint8_t tier) {
+        fg.why_dlss[eye] = in.mv_masked_why;
+        fg.why_vel[eye] = in.mv_masked_why;
+        const uintptr_t key = (uintptr_t)in.mv_masked_why * 31u + tier + 1u;
+        const auto now = std::chrono::steady_clock::now();
+        if (key != fg.census_key[eye] &&
+            (fg.census_key[eye] == 0 || now - fg.census_logged[eye] >= std::chrono::seconds(2))) {
+            fg.census_key[eye] = key;
+            fg.census_logged[eye] = now;
+            spdlog::info("[Flat3D][framegen] mv census: eye={} frame={} cadence=afw tier={} | {}", eye == 0 ? "L" : "R",
+                         frame, FrameGen::tier_tag(tier), in.mv_masked_why);
+        }
+    };
+
+    // 4. Resolve + dispatch: the rendered eye on its own depth, then that resolved
+    // depth reprojected into the warped eye's view, then the warped eye.
+    if (d.dispatch != 0 && !failed) {
+        const bool timed = fg.ts_heap != nullptr && fg.ts_readback != nullptr;
+        if (timed) {
+            cmd->EndQuery(fg.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
+        }
+
+        const int order[2]{re, we};
+        for (int k = 0; k < 2 && !failed; ++k) {
+            const int e = order[k];
+            const uint8_t bit = (uint8_t)(1u << e);
+            if ((d.dispatch & bit) == 0) {
+                continue;
+            }
+
+            framegen::DepthSource ds{};
+            ds.reversed_z = true;
+            if (e == re) {
+                ds.texture = in.depth;
+                ds.state = in.depth_state;
+                framegen_depth_view_rect(in.depth->GetDesc(), in.depth_rect, m_eye_w, m_eye_h, ds);
+            } else {
+                ID3D12Resource* const rendered_depth = fg.resolver.depth_texture(re);
+                if (rendered_depth == nullptr ||
+                    !fg.reprojector.reproject(cmd, frame, re, we, rendered_depth, kNpsr, m_eye_w, m_eye_h)) {
+                    ++fg.afw_reproj_fail;
+                    ++fg.dispatch_fail;
+                    fg.state = FrameGen::State::DISPATCH_FAIL;
+                    failed = true;
+                    break;
+                }
+                ds.texture = fg.reprojector.output();
+                ds.state = kNpsr;
+            }
+
+            framegen::EyeInputs inputs{};
+            if (!fg.resolver.resolve_eye(cmd, e, frame, ds, m_eye_w, m_eye_h, inputs, nullptr)) {
+                ++fg.no_camera;
+                fg.state = FrameGen::State::NO_CAMERA;
+                failed = true;
+                break;
+            }
+
+            const uint8_t tier = (uint8_t)inputs.tier;
+            log_census(e, tier);
+
+            if (!fg.backend.dispatch_eye(cmd, e, scene[e], kRest, m_gen_tex[e].Get(), kRest, inputs,
+                                         (d.reset & bit) != 0)) {
+                fg.resolver.reset_eye(e);
+                ++fg.dispatch_fail;
+                fg.state = FrameGen::State::DISPATCH_FAIL;
+                failed = true;
+                break;
+            }
+
+            fg.eye_tier[e] = tier;
+            if (tier < 3) {
+                ++fg.tier_count[tier][e];
+            }
+
+            // The interpolator restarted this eye on its own (camera jump): the
+            // pair of this present shows real (both eyes from one time).
+            if (fg.backend.last_dispatch_was_reset(e) && (d.reset & bit) == 0) {
+                fg.scheduler.on_history_restarted(e);
+                ++fg.history_restarts;
+                show = 0;
+            }
+        }
+
+        if (timed) {
+            cmd->EndQuery(fg.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
+            cmd->ResolveQueryData(fg.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, fg.ts_readback.Get(),
+                                  (uint64_t)slot * 16);
+            fg.ts_written[slot] = !failed;
+        }
+    }
+
+    if (failed) {
+        // The two eyes of an AFW pair are one history: both go.
+        fg.scheduler.on_dispatch_failed();
+        fg.resolver.reset_eye(-1);
+        show = 0;
+    } else if (fresh) {
+        fg.state = !warp_ok          ? FrameGen::State::AFW_WARP_MISS
+                 : !in.cadence_on    ? FrameGen::State::NATIVE_WAIT
+                 : show != 0         ? FrameGen::State::GENERATING
+                 : d.dispatch != 0   ? FrameGen::State::PROVING
+                                     : FrameGen::State::NATIVE_CADENCE;
+    }
+
+    // 5. The skip's health (fresh presents only). A warp miss while the skip runs
+    // stops it at once: plain AFW at full rate (the arming predicate also drops
+    // until the warp engages again).
+    if (fresh) {
+        const bool was = fg.native_health.ready();
+        bool ready = false;
+        if (!warp_ok && in.cadence_on) {
+            fg.native_health.on_hard_miss();
+            ready = fg.native_health.ready();
+        } else {
+            ready = fg.native_health.on_fresh(inputs_ok, show != 0, in.cadence_on);
+        }
+        if (ready != was) {
+            if (ready) {
+                spdlog::info("[Flat3D][framegen] afw: inputs of the rendered and the warped eye ready - the engine "
+                             "skips every other tick / draw now");
+            } else {
+                spdlog::warn("[Flat3D][framegen] afw: {} - back to full-rate plain AFW (needs {} clean frames to retry)",
+                             !warp_ok ? "the warp missed a frame"
+                             : fg.native_health.last_drop_idle() ? "no generated pair for a while"
+                                                                 : fg.native_missing,
+                             fg.native_health.need());
+            }
+        }
+        m_fg_native_ready.store(ready, std::memory_order_release);
+    }
+
+    // 6. The pair to show (as Native): the generated pair on a proven fresh
+    // present, the real pair (scene cache) otherwise - every present-only one.
+    if (in.debug_show == 2) {
+        show = 0;
+    }
+
+    kind = fresh ? PresentKind::REAL : PresentKind::PRESENT_ONLY;
+    ID3D12Resource* src[2]{};
+    if (show != 0) {
+        for (int e = 0; e < 2; ++e) {
+            src[e] = m_gen_tex[e].Get();
+        }
+        alpha_fix_mask = 0b11;
+        fg.last_shown_generated = true;
+        ++fg.shown_gen;
+        kind = PresentKind::GENERATED;
+    } else if (in.debug_show == 1 && fg.last_shown_generated && !fresh) {
+        fg.last_shown_generated = false;
+        ++fg.shown_gen;
+    } else {
+        for (int e = 0; e < 2; ++e) {
+            src[e] = m_scene_frame[e] >= 0 ? scene[e] : nullptr;
+        }
+        fg.last_shown_generated = false;
+        ++fg.shown_real;
+    }
+
+    return assemble_present_pair(cmd, src);
+}
 
 void Flat3DCompositorD3D12::framegen_force_alpha(ID3D12GraphicsCommandList* cmd, uint32_t mask) {
     if (m_fg == nullptr || m_fg->alpha_pso == nullptr || mask == 0) {
@@ -2994,12 +3310,25 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         const auto tier_n = [&](framegen::MotionTier t) {
             return fg.tier_count[(int)t][0] + fg.tier_count[(int)t][1];
         };
-        spdlog::info("[Flat3D][framegen] method={} gen={} real={} idle={} resets={} chain_breaks={} depth={} "
-                     "mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} disp_ms={:.2f} mem_mb={}",
-                     in.method, fg.shown_gen, fg.shown_real, st.idle, st.resets, st.chain_breaks, in.depth_tag,
-                     FrameGen::tier_tag(fg.eye_tier[0]), FrameGen::tier_tag(fg.eye_tier[1]),
-                     tier_n(framegen::MotionTier::DLSS_INPUTS), tier_n(framegen::MotionTier::UE_VELOCITY),
-                     tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms, mem >> 20);
+        if (in.afw) {
+            // AFW (experimental): plus the warped eye's depth source (the rendered
+            // eye's, reprojected) and the warp misses that broke a chain.
+            spdlog::info("[Flat3D][framegen] method={} gen={} real={} idle={} resets={} chain_breaks={} depth={} "
+                         "wdepth=reproj({}) warp_breaks={} mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} disp_ms={:.2f} "
+                         "mem_mb={}",
+                         in.method, fg.shown_gen, fg.shown_real, st.idle, st.resets, st.chain_breaks, in.depth_tag,
+                         in.depth_tag, st.warp_breaks, FrameGen::tier_tag(fg.eye_tier[0]),
+                         FrameGen::tier_tag(fg.eye_tier[1]), tier_n(framegen::MotionTier::DLSS_INPUTS),
+                         tier_n(framegen::MotionTier::UE_VELOCITY), tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms,
+                         mem >> 20);
+        } else {
+            spdlog::info("[Flat3D][framegen] method={} gen={} real={} idle={} resets={} chain_breaks={} depth={} "
+                         "mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} disp_ms={:.2f} mem_mb={}",
+                         in.method, fg.shown_gen, fg.shown_real, st.idle, st.resets, st.chain_breaks, in.depth_tag,
+                         FrameGen::tier_tag(fg.eye_tier[0]), FrameGen::tier_tag(fg.eye_tier[1]),
+                         tier_n(framegen::MotionTier::DLSS_INPUTS), tier_n(framegen::MotionTier::UE_VELOCITY),
+                         tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms, mem >> 20);
+        }
 
         if (fg.no_depth != 0 || fg.no_camera != 0 || fg.dispatch_fail != 0 || fg.history_restarts != 0 ||
             fg.tier_restarts != 0 || fg.no_record != 0 || fg.afr_crosscheck != 0) {
@@ -3018,6 +3347,21 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                          fg.native_fresh, fg.native_po, fg.native_no_records, fg.native_held_ui,
                          in.cadence_on ? "on" : "off", fg.native_health.ready() ? "yes" : "no",
                          fg.native_health.need(), fg.native_missing[0] != '\0' ? fg.native_missing : "-");
+        }
+
+        // AFW cadence (experimental): the same alternation plus the warp. Each
+        // eye's stream alternates rendered and warped frames by construction
+        // (flagged, not reset); warp_miss = fresh frames without a warped eye,
+        // warp_breaks = those that discarded a valid history, same_eye = fresh
+        // frames that rendered the previous one's eye again.
+        if (in.afw && (fg.afw_fresh != 0 || fg.afw_po != 0)) {
+            spdlog::info("[Flat3D][afw-fg] fresh={} present_only={} warp_miss={} warp_breaks={} no_records={} "
+                         "same_eye={} reproj_fail={} held_ui={} cadence={} ready={} need={} warp_mode={} "
+                         "eye_streams=rendered/warped-alternating missing={}",
+                         fg.afw_fresh, fg.afw_po, fg.afw_warp_miss, st.warp_breaks, fg.afw_no_records, st.same_eye,
+                         fg.afw_reproj_fail, fg.native_held_ui, in.cadence_on ? "on" : "off",
+                         fg.native_health.ready() ? "yes" : "no", fg.native_health.need(), in.afw_warp_mode,
+                         fg.native_missing[0] != '\0' ? fg.native_missing : "-");
         }
 
         // Motion capture health (DLSS copies per frame, UE velocity census).
@@ -3053,6 +3397,11 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         fg.native_po = 0;
         fg.native_no_records = 0;
         fg.native_held_ui = 0;
+        fg.afw_fresh = 0;
+        fg.afw_po = 0;
+        fg.afw_warp_miss = 0;
+        fg.afw_no_records = 0;
+        fg.afw_reproj_fail = 0;
         memset(fg.tier_count, 0, sizeof(fg.tier_count));
         fg.disp_ms_sum = 0.0;
         fg.disp_samples = 0;
@@ -3071,6 +3420,9 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
             m_fg_status.state += std::string{" - missing: "} + fg.native_missing;
         }
         m_fg_status.depth = in.depth_name;
+        if (in.afw) {
+            m_fg_status.depth += " (warped eye: reprojected from the rendered eye)";
+        }
         m_fg_status.mv = std::string{"L: "} + FrameGen::tier_text(fg.eye_tier[0]) + ", R: " +
                          FrameGen::tier_text(fg.eye_tier[1]);
         m_fg_status.mv_note.clear();
@@ -3080,6 +3432,9 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
             } else if (fg.eye_tier[e] == (uint8_t)framegen::MotionTier::UE_VELOCITY) {
                 m_fg_status.mv_note = std::string{"DLSS: "} + fg.why_dlss[e];
             }
+        }
+        if (in.afw) {
+            m_fg_status.mv_note = in.mv_masked_why; // one reason for both tiers there
         }
         if (framegen_backend() == FrameGenBackend::READY) {
             m_fg_status.backend = fg.backend.status(); // a FAILED reason stays as written

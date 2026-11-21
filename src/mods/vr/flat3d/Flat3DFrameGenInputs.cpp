@@ -101,6 +101,93 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
+// Warped-eye depth (AFW frame generation): see DepthReprojector in the header.
+//   cs_clear: Splat = 0 (no sample).
+//   cs_splat: one thread per SOURCE texel of the rendered eye; h as in the resolve
+//     pass, previous-camera clip = Reproj * h with Reproj = P_dst * inverse(V_dst) *
+//     V_src (both cameras of this frame); depth in the destination view = d / w'
+//     (sky stays 0). Covers the destination pixel centres within +-0.55 px of the
+//     reprojected centre on its row; nearest wins: InterlockedMax of asuint(d) + 1
+//     (reversed-Z: larger = nearer; asuint is monotonic for d >= 0; 0 = no sample).
+//   cs_fill: a pixel with a sample keeps it; a hole takes the FARTHER (smaller d) of
+//     the nearest samples left and right on its row within Search px, or the one
+//     side found, or 0 (sky).
+const char* const g_reproject_hlsl = R"(
+Texture2D<float> SrcDepth : register(t0);
+RWTexture2D<uint> Splat : register(u0);
+RWTexture2D<float> OutDepth : register(u1);
+cbuffer Constants : register(b0) {
+    float4x4 Reproj;
+    float4 SrcProj;
+    uint Width;
+    uint Height;
+    float InvNear;
+    uint Search;
+};
+[numthreads(8, 8, 1)]
+void cs_clear(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= Width || id.y >= Height) { return; }
+    Splat[id.xy] = 0u;
+}
+[numthreads(8, 8, 1)]
+void cs_splat(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= Width || id.y >= Height) { return; }
+    const float2 size = float2((float)Width, (float)Height);
+    const float2 uv = (float2(id.xy) + 0.5) / size;
+    const float d = saturate(SrcDepth.Load(int3(id.xy, 0)));
+    const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const float4 h = float4((ndc.x + SrcProj.z) / SrcProj.x, (ndc.y + SrcProj.w) / SrcProj.y, -1.0, d * InvNear);
+    const float4 pc = mul(Reproj, h);
+    if (!(pc.w > 1e-6)) { return; }
+    const float2 pndc = pc.xy / pc.w;
+    const float2 dst = float2((pndc.x + 1.0) * 0.5, (1.0 - pndc.y) * 0.5) * size;
+    if (!(dst.y >= 0.0 && dst.y < size.y)) { return; }
+    const int y = (int)floor(dst.y);
+    const int x0 = max((int)ceil(dst.x - 1.05), 0);
+    const int x1 = min((int)floor(dst.x + 0.05), (int)Width - 1);
+    const uint v = asuint(saturate(d / pc.w)) + 1u;
+    for (int x = x0; x <= x1; ++x) {
+        uint prev;
+        InterlockedMax(Splat[int2(x, y)], v, prev);
+    }
+}
+[numthreads(8, 8, 1)]
+void cs_fill(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= Width || id.y >= Height) { return; }
+    const uint v = Splat[id.xy];
+    float d = 0.0;
+    if (v != 0u) {
+        d = asfloat(v - 1u);
+    } else {
+        float left = -1.0;
+        float right = -1.0;
+        [loop] for (uint i = 1u; i <= Search && i <= id.x; ++i) {
+            const uint s = Splat[uint2(id.x - i, id.y)];
+            if (s != 0u) { left = asfloat(s - 1u); break; }
+        }
+        [loop] for (uint j = 1u; j <= Search && id.x + j < Width; ++j) {
+            const uint s = Splat[uint2(id.x + j, id.y)];
+            if (s != 0u) { right = asfloat(s - 1u); break; }
+        }
+        if (left >= 0.0 && right >= 0.0) { d = min(left, right); }
+        else if (left >= 0.0) { d = left; }
+        else if (right >= 0.0) { d = right; }
+    }
+    OutDepth[id.xy] = d;
+}
+)";
+
+struct ReprojectConstants {
+    float reproj[16];  // column-major (HLSL cbuffer default packing)
+    float src_proj[4]; // P00, P11, P20, P21 of the rendered eye
+    uint32_t w;
+    uint32_t h;
+    float inv_near;
+    uint32_t search;
+};
+static_assert(sizeof(ReprojectConstants) == 24 * 4, "root constant count");
+constexpr uint32_t kReprojectRootConstants = sizeof(ReprojectConstants) / 4;
+
 struct ResolveConstants {
     float reproj[16];   // column-major (HLSL cbuffer default packing)
     float cur_proj[4];  // P00, P11, P20, P21
@@ -1213,6 +1300,290 @@ bool InputResolver::resolve_eye(ID3D12GraphicsCommandList* cmd, int eye, uint32_
         m_status = "ready";
         m_last_fail_logged = nullptr;
     }
+    return true;
+}
+
+// --- DepthReprojector -------------------------------------------------------------
+
+DepthReprojector::~DepthReprojector() {
+    shutdown();
+}
+
+void DepthReprojector::fail(const char* why) {
+    m_status = why;
+    if (m_last_fail_logged != why) {
+        m_last_fail_logged = why;
+        log_message(LogLevel::WARN, "[Flat3D][framegen] warped-eye depth: %s", why);
+    }
+}
+
+void DepthReprojector::bury(Microsoft::WRL::ComPtr<ID3D12Resource>& r) {
+    if (r != nullptr) {
+        m_graveyard.emplace_back(m_count, std::move(r));
+        r.Reset();
+    }
+}
+
+bool DepthReprojector::init(ID3D12Device* device) {
+    std::scoped_lock lock{m_mtx};
+    if (m_ready) {
+        return true;
+    }
+    if (m_attempted || device == nullptr) {
+        return false;
+    }
+    m_attempted = true;
+
+    D3D12_DESCRIPTOR_RANGE ranges[2]{};
+    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    ranges[0].NumDescriptors = 1; // t0 source depth
+    ranges[0].BaseShaderRegister = 0;
+    ranges[0].OffsetInDescriptorsFromTableStart = 0;
+    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    ranges[1].NumDescriptors = 2; // u0 splat, u1 output depth
+    ranges[1].BaseShaderRegister = 0;
+    ranges[1].OffsetInDescriptorsFromTableStart = 1;
+
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.ShaderRegister = 0;
+    params[0].Constants.Num32BitValues = kReprojectRootConstants;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable.NumDescriptorRanges = 2;
+    params[1].DescriptorTable.pDescriptorRanges = ranges;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    D3D12_ROOT_SIGNATURE_DESC rs{};
+    rs.NumParameters = 2;
+    rs.pParameters = params;
+
+    Microsoft::WRL::ComPtr<ID3DBlob> rs_blob{}, rs_err{};
+    if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, &rs_err)) ||
+        FAILED(device->CreateRootSignature(0, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(),
+                                           IID_PPV_ARGS(&m_root_sig)))) {
+        fail("root signature creation failed");
+        return false;
+    }
+
+    const auto make_pso = [&](const char* entry, Microsoft::WRL::ComPtr<ID3D12PipelineState>& out) {
+        Microsoft::WRL::ComPtr<ID3DBlob> cs{}, err{};
+        if (FAILED(D3DCompile(g_reproject_hlsl, strlen(g_reproject_hlsl), "flat3d_framegen_reproject", nullptr, nullptr,
+                              entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err))) {
+            log_message(LogLevel::ERR, "[Flat3D][framegen] warped-eye depth shader %s compile failed: %s", entry,
+                        err != nullptr ? (const char*)err->GetBufferPointer() : "?");
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+        pso.pRootSignature = m_root_sig.Get();
+        pso.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+        return SUCCEEDED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&out)));
+    };
+    if (!make_pso("cs_clear", m_clear_pso) || !make_pso("cs_splat", m_splat_pso) || !make_pso("cs_fill", m_fill_pso)) {
+        fail("shader compile / compute PSO creation failed");
+        return false;
+    }
+
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = kDescriptorSets * kDescriptorsPerSet;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&m_heap)))) {
+        fail("descriptor heap creation failed");
+        return false;
+    }
+    m_heap->SetName(L"Flat3D FrameGen warped-eye depth heap");
+    m_descriptor_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    m_device = device;
+    m_ready = true;
+    m_status = "ready";
+    log_message(LogLevel::INFO, "[Flat3D][framegen] warped-eye depth pass ready (AFW: rendered eye's depth "
+                                "reprojected into the warped eye, holes from the farther neighbour)");
+    return true;
+}
+
+bool DepthReprojector::ready() const {
+    std::scoped_lock lock{m_mtx};
+    return m_ready;
+}
+
+const char* DepthReprojector::status() const {
+    std::scoped_lock lock{m_mtx};
+    return m_status;
+}
+
+void DepthReprojector::shutdown() {
+    std::scoped_lock lock{m_mtx};
+    m_splat.Reset();
+    m_out.Reset();
+    m_w = m_h = 0;
+    m_graveyard.clear();
+    m_clear_pso.Reset();
+    m_splat_pso.Reset();
+    m_fill_pso.Reset();
+    m_root_sig.Reset();
+    m_heap.Reset();
+    m_device = nullptr;
+    m_ready = false;
+    m_attempted = false;
+    m_status = "not initialised";
+    m_last_fail_logged = nullptr;
+}
+
+ID3D12Resource* DepthReprojector::output() const {
+    std::scoped_lock lock{m_mtx};
+    return m_out.Get();
+}
+
+uint64_t DepthReprojector::reprojections() const {
+    std::scoped_lock lock{m_mtx};
+    return m_count;
+}
+
+bool DepthReprojector::ensure_textures(uint32_t w, uint32_t h) {
+    if (m_splat != nullptr && m_out != nullptr && m_w == w && m_h == h) {
+        return true;
+    }
+    bury(m_splat);
+    bury(m_out);
+    m_w = m_h = 0;
+    m_splat = make_texture(m_device, w, h, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"Flat3D FrameGen warped-eye depth splat");
+    m_out = make_texture(m_device, w, h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"Flat3D FrameGen warped-eye depth");
+    if (m_splat == nullptr || m_out == nullptr) {
+        m_splat.Reset();
+        m_out.Reset();
+        return false;
+    }
+    m_w = w;
+    m_h = h;
+    return true;
+}
+
+bool DepthReprojector::reproject(ID3D12GraphicsCommandList* cmd, uint32_t frame, int src_eye, int dst_eye,
+                                 ID3D12Resource* src_depth, D3D12_RESOURCE_STATES src_state, uint32_t w, uint32_t h) {
+    std::scoped_lock lock{m_mtx};
+    if (!m_ready) {
+        return false;
+    }
+    if (cmd == nullptr || src_depth == nullptr || w == 0 || h == 0 || src_eye < 0 || src_eye > 1 || dst_eye < 0 ||
+        dst_eye > 1 || src_eye == dst_eye) {
+        fail("invalid arguments");
+        return false;
+    }
+    const auto sd = src_depth->GetDesc();
+    if (sd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sd.Format != DXGI_FORMAT_R32_FLOAT || sd.Width != w ||
+        sd.Height != h) {
+        fail("source is not the eye-size R32_FLOAT normalised depth");
+        return false;
+    }
+
+    CameraRecord src{}, dst{};
+    if (!camera_ring().find(frame, src_eye, src)) {
+        fail("no camera record of the rendered eye for the frame");
+        return false;
+    }
+    if (!camera_ring().find(frame, dst_eye, dst)) {
+        fail("no camera record of the warped eye for the frame");
+        return false;
+    }
+    if (!(src.near_m > 0.0f) || src.projection.m[0] == 0.0f || src.projection.m[5] == 0.0f) {
+        fail("rendered eye's camera record has no usable projection / near plane");
+        return false;
+    }
+
+    M4d dst_world_to_view{};
+    if (!inverse(to_d(dst.view_to_world), dst_world_to_view)) {
+        fail("warped eye's camera matrix is singular");
+        return false;
+    }
+    const M4d reproj = mul(to_d(dst.projection), mul(dst_world_to_view, to_d(src.view_to_world)));
+
+    // Replaced textures stay alive for a few rounds of the descriptor ring.
+    m_graveyard.erase(std::remove_if(m_graveyard.begin(), m_graveyard.end(),
+                                     [&](const auto& it) { return m_count - it.first > kDescriptorSets; }),
+                      m_graveyard.end());
+    if (!ensure_textures(w, h)) {
+        fail("texture creation failed");
+        return false;
+    }
+
+    ReprojectConstants k{};
+    for (int i = 0; i < 16; ++i) {
+        k.reproj[i] = (float)reproj.m[i];
+    }
+    k.src_proj[0] = src.projection.m[0];
+    k.src_proj[1] = src.projection.m[5];
+    k.src_proj[2] = src.projection.m[2 * 4];
+    k.src_proj[3] = src.projection.m[2 * 4 + 1];
+    k.w = w;
+    k.h = h;
+    k.inv_near = 1.0f / src.near_m;
+    k.search = kHoleSearch;
+
+    const uint32_t set = m_set;
+    m_set = (m_set + 1) % kDescriptorSets;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = m_heap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = m_heap->GetGPUDescriptorHandleForHeapStart();
+    cpu.ptr += (SIZE_T)set * kDescriptorsPerSet * m_descriptor_size;
+    gpu.ptr += (UINT64)set * kDescriptorsPerSet * m_descriptor_size;
+    const auto at = [&](uint32_t i) {
+        D3D12_CPU_DESCRIPTOR_HANDLE hnd = cpu;
+        hnd.ptr += (SIZE_T)i * m_descriptor_size;
+        return hnd;
+    };
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R32_FLOAT;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1;
+    m_device->CreateShaderResourceView(src_depth, &srv, at(0));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    uav.Format = DXGI_FORMAT_R32_UINT;
+    m_device->CreateUnorderedAccessView(m_splat.Get(), nullptr, &uav, at(1));
+    uav.Format = DXGI_FORMAT_R32_FLOAT;
+    m_device->CreateUnorderedAccessView(m_out.Get(), nullptr, &uav, at(2));
+
+    constexpr auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const bool src_transition = (src_state & kRead) == 0;
+    if (src_transition) {
+        transition(cmd, src_depth, src_state, kRead);
+    }
+    transition(cmd, m_out.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    D3D12_RESOURCE_BARRIER uav_barrier{};
+    uav_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uav_barrier.UAV.pResource = m_splat.Get();
+
+    ID3D12DescriptorHeap* heaps[] = {m_heap.Get()};
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetComputeRootSignature(m_root_sig.Get());
+    cmd->SetComputeRoot32BitConstants(0, kReprojectRootConstants, &k, 0);
+    cmd->SetComputeRootDescriptorTable(1, gpu);
+    const UINT gx = (w + 7) / 8, gy = (h + 7) / 8;
+    // The previous use of the splat (any frame) finished before the clear.
+    cmd->ResourceBarrier(1, &uav_barrier);
+    cmd->SetPipelineState(m_clear_pso.Get());
+    cmd->Dispatch(gx, gy, 1);
+    cmd->ResourceBarrier(1, &uav_barrier);
+    cmd->SetPipelineState(m_splat_pso.Get());
+    cmd->Dispatch(gx, gy, 1);
+    cmd->ResourceBarrier(1, &uav_barrier);
+    cmd->SetPipelineState(m_fill_pso.Get());
+    cmd->Dispatch(gx, gy, 1);
+
+    transition(cmd, m_out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+    if (src_transition) {
+        transition(cmd, src_depth, kRead, src_state);
+    }
+
+    ++m_count;
+    m_status = "ready";
+    m_last_fail_logged = nullptr;
     return true;
 }
 
