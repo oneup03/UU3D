@@ -16,8 +16,16 @@ license.md is the SDK's docs/license.md, verbatim. All files above and the
 runtime DLL below are in its MIT-licensed list.
 
 Runtime DLL (Kits/FidelityFX/signedbin, Authenticode-signed by Advanced Micro Devices):
-  dependencies/amd_fidelityfx_framegeneration_dx12.dll  FileVersion 4.0.2.4555
+  amd_fidelityfx_framegeneration_dx12.dll  FileVersion 4.0.2.4555, 29,679,376 bytes
+    SHA-256 E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6
     (contains FSR 3.1.6 analytical frame generation and FSR FG 4.0.2 ML)
+  NOT tracked in git (size). The release workflow (.github/workflows/dev-release.yml,
+  "Bundle FidelityFX frame generation runtime") extracts it from the v2.4.0 tag
+  archive, checks the hash above, and ships it next to both UEVRBackend.dll copies
+  with this folder's license.md as LICENSE-AMD-FidelityFX.md. For local builds,
+  put a copy at dependencies/amd_fidelityfx_framegeneration_dx12.dll (ignored)
+  and deploy it beside UEVRBackend.dll. Bump the tag, the hash and these headers
+  together.
 
 The SDK's amd_fidelityfx_loader_dx12.dll is NOT used or shipped: it resolves the
 provider by bare module name, so a game's older copy wins. UU3D loads the
