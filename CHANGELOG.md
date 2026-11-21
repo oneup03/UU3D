@@ -10,6 +10,44 @@ root, Modern under `modern\`), so entries apply to both unless a heading says
 otherwise. Earlier nightlies were a single build, alternating between the two
 bases depending on which branch produced them.
 
+## Unreleased
+
+### Added
+- **Frame Generation for 3D (DX12 games).** On the 3D Display page, under
+  *VSync Override*. UU3D runs AMD FSR 3.1 frame generation on each eye on its
+  own, before the 3D image is packed, so every output mode keeps working:
+  Side-by-Side, Top-and-Bottom, interlaced, checkerboard, anaglyph, LeiaSR and
+  Katanga. It works on NVIDIA, AMD and Intel GPUs and does not need the game
+  to offer frame generation.
+  - The game renders at half the rate of the 3D pairs you see; every other
+    pair is generated. Latency rises by about one pair interval.
+  - Works with *Synchronized Sequential*, *Alternating* (where it also turns
+    the half-stale pairs into pairs from one moment in time) and *Native
+    Stereo*, including *Native Stereo Fix* (needs the *DSV Observer* depth
+    source). Under AFW it stays off unless you enable the experimental option
+    below.
+  - It needs a working depth source. Motion comes from the game's DLSS inputs
+    or its velocity buffer when available (Alternating and Synchronized
+    Sequential need the Ghosting Fix active for that), otherwise from camera
+    motion alone. The status lines under the checkbox show which is used.
+  - The game's own DLSS Frame Generation or FSR Frame Interpolation is
+    switched off while UU3D's is on.
+  - *VSync Override* keeps its meaning. *No-Tear Fast* still works for
+    Alternating and Synchronized Sequential. Under Native Stereo, frame
+    generation presents at interval 1 instead, because the generated and the
+    real pair are handed over back to back. *Force 1/2* gives pairs at half the
+    refresh rate, for frame-sequential displays.
+  - Native Stereo needs games that still present when UU3D skips a frame. If a
+    game doesn't, frame generation turns itself off for the session and says
+    so; use Synchronized Sequential or Alternating there.
+  - Each eye costs about 1.5-2 ms of GPU time and 150 MB of video memory at
+    1080p, and about 5-6 ms and 430 MB at 4K (measured on an RTX 2080 Ti). The first time it turns on, the driver may pause for under a second.
+  - Advanced options: *Frame Gen Debug Show* (generated or real frames only),
+    *Frame Gen FSR Debug View*, and *Frame Gen on AFW (Experimental)*, which
+    stacks frame generation on AFW. Each eye is then rendered once every four
+    frames you see, so expect artifacts; Alternating with Frame Generation is
+    the better choice in most games.
+
 ## Nightly 00054
 
 ### Fixed
