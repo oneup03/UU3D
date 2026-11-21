@@ -34,8 +34,9 @@ namespace {
 // callback (no vtable patch of our own, see uevr3d-afw-hook-callbacks). One
 // relaxed atomic load when the harvest is off. D3D12Hook keeps nested barriers
 // (the harvest's own copy) out of this callback. The AFW raw harvest is an
-// inline hook that only works under AFW, where frame generation (and with it
-// this harvest) is off, so the two never act on the same barrier.
+// inline hook that only works under AFW, where frame generation is off - or,
+// with the experimental AFW frame generation, runs camera-only motion vectors
+// with this harvest off - so the two never act on the same barrier.
 void WINAPI flat3d_framegen_on_barriers(ID3D12GraphicsCommandList* cmd, UINT count,
                                         const D3D12_RESOURCE_BARRIER* barriers) {
     auto& harvest = flat3d::framegen::velocity_harvest();
@@ -757,6 +758,10 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     const bool fg_native_requested = fg_option && vr->is_flat3d_framegen_native_cadence();
     const bool fg_native = fg_armed && vr->is_flat3d_framegen_native_cadence();
     const bool fg_nsf = fg_native_requested && params.native_stereo_layout;
+    // AFW (experimental): the Native present-only cadence on top of Alternate
+    // Frame Warping. Requested: the warp is fed scene-fresh frames only (below).
+    const bool fg_afw_requested = fg_option && vr->is_flat3d_framegen_afw_cadence();
+    const bool fg_afw = fg_armed && vr->is_flat3d_framegen_afw_cadence();
     // The DSV observer splits the NSF frame's two scene passes (the left eye's
     // depth exists only between them). Measured while the option is requested,
     // armed or not, so the left-depth verdict can recover.
@@ -768,7 +773,11 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     // UE's vectors of an eye are relative to the OTHER eye's previous frame).
     // Native: each view has its own engine view state, so an eye's vectors are
     // relative to that eye's previous frame without the ghosting fix.
-    const bool fg_mv_tiers = fg_armed && (fg_native || vr->is_ghosting_fix_active());
+    // AFW (experimental): camera motion only. Each eye's history alternates
+    // rendered and warped frames, so UE's vectors of the rendered eye reference a
+    // camera other than that eye's FSR history, and UE's velocity target is AFW's
+    // own harvest's (the inline barrier hook), which this harvest stays out of.
+    const bool fg_mv_tiers = fg_armed && !fg_afw && (fg_native || vr->is_ghosting_fix_active());
     if (auto& dlss_ring = flat3d::framegen::dlss_mv_ring(); fg_option) {
         dlss_ring.set_enabled(fg_mv_tiers);
         // DLSS vectors win: no velocity copies while they keep arriving.
@@ -797,7 +806,7 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     // interval 1 (tearing stripped) while it runs; Force On and Force 1/2 keep
     // their intervals. Re-evaluated every present, so it reverts the moment the
     // skip stops.
-    const bool fg_native_pacing = fg_native && vr->flat3d_framegen_native_pacing();
+    const bool fg_native_pacing = (fg_native || fg_afw) && vr->flat3d_framegen_native_pacing();
 
     // VSync Override: force the present interval (consumed one-shot by the
     // present hook, so re-assert every frame). 0 = respect the game.
@@ -1280,10 +1289,19 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     // absent, depth not live yet), warp_frame is cleared and the compositor falls
     // back to plain AFR (stale-eye reuse).
     ID3D12Resource* warped_eye = nullptr; // plugin-owned; borrowed for this frame
-    if (params.warp_frame) {
+    // AFW frame generation (experimental): the plugin is fed scene-fresh engine
+    // frames only. A present-only present (the engine skipped this tick / draw)
+    // rendered nothing new: warping it would hand the plugin the same eye and
+    // frame twice. The frame generation path shows its real pair from the scene
+    // cache there; should the plain path run instead, it re-shows the rendered
+    // eye beside the stale one as plain AFR does. Engaged state for arming.
+    const bool afw_fg_present_only = fg_afw_requested && params.warp_frame && !params.new_engine_frame;
+    bool afw_warp_ok = false;
+    if (params.warp_frame && !afw_fg_present_only) {
         warped_eye = run_flat3d_framewarp(vr, double_wide.Get(), eye_w, eye_h,
             dw_desc.Format, bb_desc.Format, extreme, swapchain->GetCurrentBackBufferIndex(),
             scene_depth.Get(), scene_depth_state);
+        afw_warp_ok = warped_eye != nullptr;
         if (warped_eye == nullptr) {
             // Warp unavailable this frame (plugin absent / depth not live yet). The
             // engine still rendered only ONE eye (AFW rides AFR), so fall back to
@@ -1292,6 +1310,12 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
             params.warp_frame = false;
             params.afr_frame = true;
         }
+    } else if (afw_fg_present_only) {
+        params.warp_frame = false;
+        params.afr_frame = true;
+    }
+    if (fg_afw_requested && !afw_fg_present_only) {
+        vr->set_flat3d_framegen_afw_warp_engaged(afw_warp_ok);
     }
     ID3D12Resource* second_eye_src = params.warp_frame ? warped_eye : right_eye_src.Get();
 
@@ -1316,7 +1340,19 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         fg_in.armed = fg_armed;
         fg_in.afr = fg_afr;
         fg_in.native = fg_native;
-        fg_in.cadence_on = fg_native && vr->flat3d_framegen_native_skip_wanted();
+        fg_in.afw = fg_afw;
+        fg_in.cadence_on = (fg_native || fg_afw) && vr->flat3d_framegen_native_skip_wanted();
+        fg_in.afw_warp_ok = afw_warp_ok;
+        if (fg_afw) {
+            switch (vr->m_framewarp_mode->value()) {
+            case FrameWarpMode::AlternateEyeWarping: fg_in.afw_warp_mode = "alternate-eye"; break;
+            case FrameWarpMode::PreviousFrameWarping: fg_in.afw_warp_mode = "previous-frame"; break;
+            case FrameWarpMode::CombinedWarping: fg_in.afw_warp_mode = "combined"; break;
+            default: fg_in.afw_warp_mode = "none"; break;
+            }
+            fg_in.mv_masked_why = "AFW frame generation: camera motion only (each eye's history alternates rendered "
+                                  "and warped frames)";
+        }
         fg_in.nsf = fg_native && fg_nsf;
         if (fg_in.nsf) {
             fg_in.depth_left = fg_depth_left.Get();
@@ -1335,9 +1371,10 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
             }
         }
         fg_in.mv_tiers_allowed = fg_mv_tiers;
-        fg_in.mv_tiers_why_not = !vr->is_ghosting_fix_enabled()
-                                     ? "ghosting fix off (UE motion of an eye references the other eye's frame)"
-                                     : "ghosting fix not active yet (one view history for both eyes)";
+        fg_in.mv_tiers_why_not = fg_afw ? fg_in.mv_masked_why
+                               : !vr->is_ghosting_fix_enabled()
+                                   ? "ghosting fix off (UE motion of an eye references the other eye's frame)"
+                                   : "ghosting fix not active yet (one view history for both eyes)";
         for (int i = 0; i < 4; ++i) {
             fg_in.depth_rect[i] = fg_depth_rect[i];
         }
@@ -1375,6 +1412,23 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
                                        scene_depth_state, fg_option ? &fg_in : nullptr);
 
     vr->get_flat3d_runtime()->leiasr_crosstalk_controls.store(m_flat3d_compositor.leiasr_crosstalk_controls());
+
+    // AFW frame generation (experimental): with the skip running, the game kept
+    // rendering the same eye (its frame number counts the skipped ticks / draws,
+    // so frame parity picks one eye every time and the warp never refreshes the
+    // other one). Latched off for this skip kind for the session.
+    if (fg_afw && fg_in.cadence_on) {
+        constexpr uint32_t kSameEyeLatch = 6;
+        const auto streak = m_flat3d_compositor.framegen_afw_same_eye_streak();
+        const uint8_t kind = vr->flat3d_framegen_skip_kind_bit();
+        if (streak >= kSameEyeLatch && (vr->m_fg_afw_same_eye.load(std::memory_order_acquire) & kind) == 0) {
+            vr->latch_flat3d_framegen_afw_same_eye(kind);
+            spdlog::warn("[Flat3D][framegen] AFW frame generation off for this session ({}): the game rendered the "
+                         "same eye on {} fresh frames in a row with every other frame skipped - its frame number "
+                         "counts the skipped frames. Try the other Synced Sequential Method, or AFR + Frame Generation",
+                         kind == 2u ? "skip-draw" : "skip-tick", streak + 1);
+        }
+    }
 
     if (!composited) {
         return vr::VRCompositorError_None;

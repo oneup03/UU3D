@@ -9494,7 +9494,7 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
     // FViewport::Draw hook (the only consumer of the draw skips), so they install
     // it too.
     const bool fg_native_skip = in_engine_tick &&
-                                vr->flat3d_framegen_wants_native_eye_records() &&
+                                vr->flat3d_framegen_wants_skip_cadence() &&
                                 vr->flat3d_framegen_native_skip_wanted();
     if (in_engine_tick &&
         (vr->is_using_synchronized_afr() ||
@@ -9614,8 +9614,9 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
     // rate; the present of a skipped tick / draw shows the real pair while the
     // other one shows the generated pair. The skip sites re-check the predicate,
     // so a disarm while a skip is pending drops it. Not synced AFR: nothing is
-    // drawn twice. Option off: wants_native_eye_records() is false, nothing runs.
-    if (in_engine_tick && vr->flat3d_framegen_wants_native_eye_records()) {
+    // drawn twice. The experimental AFW cadence runs the same skip. Option off:
+    // wants_skip_cadence() is false, nothing runs.
+    if (in_engine_tick && vr->flat3d_framegen_wants_skip_cadence()) {
         const auto kind = vr->get_synced_sequential_method() == VR::SyncedSequentialMethod::SKIP_DRAW
                               ? vrmod::flat3d::framegen::SkipKind::DRAW
                               : vrmod::flat3d::framegen::SkipKind::TICK;
@@ -12063,9 +12064,11 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
     // (matched pair every other present).
     // Plain AFR with frame generation requested pushes the same per-draw record:
     // its eye bit is the measured eye the frame generation evidence keys on (the
-    // match bit is unused there).
+    // match bit is unused there). So does AFW with the experimental frame
+    // generation requested (the rendered eye of each frame).
     if (!is_full_pass && vr->is_using_flat3d() &&
-        (vr->is_using_synchronized_afr() || vr->flat3d_framegen_wants_afr_eye_records())) {
+        (vr->is_using_synchronized_afr() || vr->flat3d_framegen_wants_afr_eye_records() ||
+         vr->flat3d_framegen_wants_afw_eye_records())) {
         if (auto* f = vr->get_flat3d_runtime(); f != nullptr) {
             uint8_t sig[48]{};
             const size_t comp = has_double_precision ? sizeof(double) : sizeof(float);
@@ -12488,6 +12491,13 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
         vr->last_update_matrix_frame_count[true_index] = g_frame_count;
         if (vr->is_using_flat3d()) { // frame generation camera ring (view half)
             vrmod::flat3d::framegen::camera_ring().push_view((uint32_t)g_frame_count, (int)true_index, &view_inv_matrix[0][0]);
+            // AFW frame generation (experimental): the warped eye of this frame
+            // has no draw of its own; its view (the other eye of this draw, the
+            // camera the warp reprojects into) under the same frame key.
+            if (vr->flat3d_framegen_wants_afw_eye_records() && vr->is_using_afw()) {
+                vrmod::flat3d::framegen::camera_ring().push_view((uint32_t)g_frame_count, (int)(1 - (true_index & 1)),
+                                                                 &view_inv_matrix_other[0][0]);
+            }
         }
     }
 
@@ -12718,6 +12728,11 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
             vrmod::flat3d::framegen::camera_ring().push_projection((uint32_t)g_frame_count, (int)true_index, &warp_proj[0][0], -near_m);
             warp_proj[2][0] = shear; // the other eye mirrors the shear
             vr->render_projection_matrix[true_index].other = warp_proj;
+            // AFW frame generation (experimental): the warped eye's projection.
+            if (vr->flat3d_framegen_wants_afw_eye_records() && vr->is_using_afw()) {
+                vrmod::flat3d::framegen::camera_ring().push_projection((uint32_t)g_frame_count, (int)(1 - (true_index & 1)),
+                                                                       &warp_proj[0][0], -near_m);
+            }
         }
 
         if (!g_hook->m_has_double_precision) {

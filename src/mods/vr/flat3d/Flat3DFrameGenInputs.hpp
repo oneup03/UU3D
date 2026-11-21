@@ -387,4 +387,78 @@ private:
     uint64_t m_resolves{0};
 };
 
+// --- Warped-eye depth (AFW frame generation, experimental) -----------------------------
+// Under Alternate Frame Warping the engine renders one eye per engine frame and the
+// PDAFW plugin warps it into the other eye; the warped eye has no depth of its own.
+// This pass builds one for it: the rendered eye's normalised depth (the resolver's
+// depth_texture() of that eye: R32_FLOAT, reversed-Z, eye size) is reprojected into
+// the other eye's view of the SAME frame, both cameras from camera_ring() (the
+// rendered eye's record and the stereo hook's record of the other eye's view, which
+// it pushes only under AFW frame generation). Forward splat, nearest surface wins
+// (each source texel covers the destination pixel centres within +-0.55 px of its
+// reprojected centre on its row, so sub-pixel disparity steps leave no cracks); then
+// the disocclusion holes take the FARTHER of the nearest valid samples to the left
+// and right on the same row (the background a warp reveals; kHoleSearch px at most,
+// none found = sky). Output: R32_FLOAT reversed-Z at the eye size, resting in
+// NON_PIXEL_SHADER_RESOURCE: a DepthSource for resolve_eye() of the warped eye,
+// whose camera-only motion vectors then come from it.
+// Same conventions as InputResolver (Mat4 layout, h = (x/D, y/D, -1, 1/D) with
+// 1/D = d / near: sky texels reproject as directions; output depth = d / w').
+class DepthReprojector {
+public:
+    DepthReprojector() = default;
+    ~DepthReprojector();
+    DepthReprojector(const DepthReprojector&) = delete;
+    DepthReprojector& operator=(const DepthReprojector&) = delete;
+
+    static constexpr uint32_t kHoleSearch = 128;
+    static constexpr uint32_t kDescriptorSets = 8;
+    static constexpr uint32_t kDescriptorsPerSet = 3; // t0 source depth, u0 splat, u1 output depth
+
+    // Root signature, three PSOs (D3DCompile cs_5_0) and the descriptor heap.
+    // Idempotent; a failure is permanent (status() says why).
+    bool init(ID3D12Device* device);
+    bool ready() const;
+    const char* status() const; // ASCII, never null
+    // GPU idle required (no submitted work may still use the textures or heap).
+    void shutdown();
+
+    // Records the reprojection of src_depth (src_eye's normalised depth of frame,
+    // eye size w x h, R32_FLOAT, in src_state; left in it) into dst_eye's view on
+    // cmd. False (nothing recorded) when not ready, a camera record is missing or
+    // the source is unusable; status() says why. Changes the descriptor heaps,
+    // compute root signature and PSO: REBIND after. At most kDescriptorSets
+    // frames in flight.
+    bool reproject(ID3D12GraphicsCommandList* cmd, uint32_t frame, int src_eye, int dst_eye, ID3D12Resource* src_depth,
+                   D3D12_RESOURCE_STATES src_state, uint32_t w, uint32_t h);
+
+    // The last reprojection's output (NON_PIXEL_SHADER_RESOURCE), null before one.
+    ID3D12Resource* output() const;
+    uint64_t reprojections() const;
+
+private:
+    bool ensure_textures(uint32_t w, uint32_t h);
+    void fail(const char* why);
+    void bury(Microsoft::WRL::ComPtr<ID3D12Resource>& r);
+
+    mutable std::mutex m_mtx{};
+    ID3D12Device* m_device{nullptr}; // not owned
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> m_root_sig{};
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_clear_pso{};
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_splat_pso{};
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_fill_pso{};
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_heap{};
+    uint32_t m_descriptor_size{0};
+    uint32_t m_set{0};
+    bool m_attempted{false};
+    bool m_ready{false};
+    const char* m_status{"not initialised"};
+    const char* m_last_fail_logged{nullptr};
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_splat{};  // R32_UINT, UNORDERED_ACCESS at rest (internal)
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_out{};    // R32_FLOAT, NON_PIXEL_SHADER_RESOURCE at rest
+    uint32_t m_w{0}, m_h{0};
+    std::vector<std::pair<uint64_t, Microsoft::WRL::ComPtr<ID3D12Resource>>> m_graveyard{};
+    uint64_t m_count{0};
+};
+
 } // namespace vrmod::flat3d::framegen

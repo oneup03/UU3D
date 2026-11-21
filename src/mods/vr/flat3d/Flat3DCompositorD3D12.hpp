@@ -62,7 +62,7 @@ public:
     Flat3DCompositorD3D12(const Flat3DCompositorD3D12&) = delete;
     Flat3DCompositorD3D12& operator=(const Flat3DCompositorD3D12&) = delete;
 
-    // --- Per-eye frame generation (AMD FSR 3.1: Synced Sequential, AFR, Native) ---
+    // --- Per-eye frame generation (AMD FSR 3.1: Synced Sequential, AFR, Native, experimental AFW) ---
     // Everything below is idle (nothing loaded, allocated or recorded) until
     // composite() is handed a FrameGenInput with armed = true.
     enum class FrameGenBackend : uint8_t { UNTRIED = 0, READY, FAILED };
@@ -80,6 +80,18 @@ public:
         // and the inputs are only checked (framegen_native_ready()).
         bool native{false};
         bool cadence_on{false};
+        // AFW cadence (EXPERIMENTAL, Flat3D_FrameGenAfwExperimental): the Native
+        // present-only cadence where a scene-fresh present renders ONE eye
+        // (params.afr_left_eye, the left half of double_wide) and the PDAFW plugin
+        // warps the other (right_eye_src, ALL_SHADER_RESOURCE). Both eyes are
+        // dispatched there - the rendered eye on its own depth, the warped eye on
+        // that depth reprojected into its view (framegen::DepthReprojector), both
+        // camera-only - and the generated pair shown; the present-only present
+        // shows the real (rendered + warped) pair. afw_warp_ok: the warp produced
+        // this fresh frame's other eye (false: a warp miss, plain AFR ingest).
+        bool afw{false};
+        bool afw_warp_ok{false};
+        const char* afw_warp_mode{""}; // static string (log)
         // Native Stereo Fix layout: the right eye comes from the scene-capture
         // target (right_eye_src) and `depth` holds the RIGHT eye's single-width
         // depth; the left eye's depth is depth_left (the DSV observer's
@@ -131,6 +143,9 @@ public:
     // to run (framegen::NativeHealth). Cheap, any thread (the game thread's skip
     // gate reads it).
     bool framegen_native_ready() const { return m_fg_native_ready.load(std::memory_order_acquire); }
+    // AFW: consecutive fresh frames that rendered the previous fresh frame's eye
+    // again (the scheduler's same_eye_streak()). Any thread.
+    uint32_t framegen_afw_same_eye_streak() const { return m_fg_afw_same_eye_streak.load(std::memory_order_acquire); }
 
     // Snapshot for the 3D Display page (any thread).
     struct FrameGenStatus {
@@ -286,6 +301,11 @@ private:
     uint32_t framegen_present_native(ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12Resource* double_wide,
                                      ID3D12Resource* right_eye_src, const Flat3DFrameParams& params,
                                      const FrameGenInput& in, uint32_t& alpha_fix_mask, PresentKind& kind);
+    // The experimental AFW cadence (one rendered + one warped eye per fresh
+    // present, present-only presents show the real pair).
+    uint32_t framegen_present_afw(ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12Resource* double_wide,
+                                  ID3D12Resource* warped_eye, const Flat3DFrameParams& params, const FrameGenInput& in,
+                                  uint32_t& alpha_fix_mask, PresentKind& kind);
     // Copies the redirected UI (pre-clear) into m_hud_prev_ui, the same copy the
     // HUD classification keeps as its previous-frame reference. Native frame
     // generation binds it on present-only presents (canvas / AHUD UI is not
@@ -321,6 +341,7 @@ private:
     std::unique_ptr<FrameGen> m_fg{};
     std::atomic<uint8_t> m_fg_backend{0}; // FrameGenBackend
     std::atomic<bool> m_fg_native_ready{false};
+    std::atomic<uint32_t> m_fg_afw_same_eye_streak{0};
     // Native: the held UI copy (m_hud_prev_ui) holds the last scene-fresh
     // present's UI and may be bound on a present-only present.
     bool m_ui_hold_valid{false};

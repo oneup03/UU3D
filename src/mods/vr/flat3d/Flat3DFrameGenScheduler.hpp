@@ -66,6 +66,18 @@
 //       - the cadence off (no skipping: nothing is dispatched at all).
 //     A present-only frame before any fresh frame is shown real and breaks
 //     nothing.
+//   AFW (experimental, Flat3D_FrameGenAfwExperimental): the Native cadence
+//     with one rendered and one warped eye per fresh frame. On top of the
+//     Native rules a fresh frame is evidence only when the warp produced its
+//     other eye (warp_missed = false: a miss discards both histories and counts
+//     in Stats::warp_breaks when a valid history went), and it continues the
+//     histories only when its rendered eye differs from the previous fresh
+//     frame's (rendered_eye; the same eye twice means nothing new reached the
+//     other eye - e.g. a title whose frame number also counts the skipped
+//     ticks, so frame parity picks the same eye every time). Consecutive
+//     repeats are counted (same_eye_streak()) for the caller's session latch.
+//     Each eye's history then alternates rendered and warped frames; each eye
+//     is rendered once per four shown pairs.
 //
 // Per-eye frame IDs rise by exactly one per dispatch of that eye and are never
 // reset (the reset flag is what restarts a history).
@@ -105,6 +117,12 @@ struct PresentInput {
     // Synced: the stashed eye on a stash present, the fresh eye on a publish.
     uint8_t fresh_eye{0};
     uint32_t refresh_mask{0};     // the compositor ingest's eye_refresh_mask
+    // AFW, fresh presents: the eye the engine rendered (the other one is warped
+    // from it); -1 = not checked. Consecutive fresh frames must alternate.
+    int8_t rendered_eye{-1};
+    // AFW, fresh presents: the warp did not produce the other eye (plugin or
+    // its depth missing): no pair, both histories go.
+    bool warp_missed{false};
 };
 
 struct Decision {
@@ -126,6 +144,8 @@ struct Stats {
     uint32_t chain_breaks{0}; // presents with chain_break (+ breaks from on_dispatch_failed)
     uint32_t idle{0};         // presents with no dispatch and nothing generated
     uint32_t failed{0};       // on_dispatch_failed calls
+    uint32_t warp_breaks{0};  // AFW: warp misses that discarded a valid history
+    uint32_t same_eye{0};     // AFW: fresh frames that rendered the previous fresh frame's eye again
 };
 
 class Scheduler {
@@ -210,8 +230,10 @@ public:
             on_afr(in, d);
             break;
         case Method::NATIVE:
-        case Method::AFW:
             on_native(in, d);
+            break;
+        case Method::AFW:
+            on_afw(in, d);
             break;
         }
 
@@ -223,6 +245,10 @@ public:
         m_stats = {};
         return s;
     }
+
+    // AFW: consecutive fresh frames that rendered the previous fresh frame's
+    // eye again (0 = alternating). Reset with the histories.
+    uint32_t same_eye_streak() const { return m_same_eye_streak; }
 
 private:
     struct Eye {
@@ -248,6 +274,8 @@ private:
         m_spacing = 0;
         m_spacing_candidate = 0;
         m_last_shown = 0;
+        m_last_rendered_eye = -1;
+        m_same_eye_streak = 0;
         return was_valid;
     }
 
@@ -368,25 +396,71 @@ private:
         }
 
         if (!in.new_engine_frame) {
-            // Present-only frame (skipped tick/draw). Before any fresh frame it is
-            // just the real pair. Factor 2 shows the real pair here; a higher
-            // factor shows the remaining generated frames. One more present-only
-            // frame than the cadence has = a fresh frame was missed.
-            if (!m_fresh_seen) {
-                return;
-            }
-            ++m_present_only;
-            if (m_present_only > m_factor - 1) {
-                d.chain_break |= invalidate();
-                return;
-            }
-            if (m_fresh_generated && m_present_only < m_factor - 1) {
-                d.show_generated = 0b11;
-                d.generated_index = (uint8_t)(m_present_only + 1);
+            native_present_only(d);
+            return;
+        }
+
+        native_fresh(in, d, true);
+    }
+
+    // AFW: the Native cadence (cadence off and present-only frames follow its
+    // rules unchanged) plus the warp and the rendered-eye alternation on fresh
+    // frames.
+    void on_afw(const PresentInput& in, Decision& d) {
+        if (!in.cadence_on || !in.new_engine_frame) {
+            on_native(in, d);
+            return;
+        }
+
+        if (in.warp_missed) {
+            // No warped eye: this fresh frame has no pair. Plain AFW shows the
+            // rendered eye next to the stale other one; the histories go.
+            if (invalidate()) {
+                d.chain_break = true;
+                ++m_stats.warp_breaks;
             }
             return;
         }
 
+        bool alternated = true;
+        if (in.rendered_eye >= 0) {
+            const bool same = m_last_rendered_eye >= 0 && in.rendered_eye == m_last_rendered_eye;
+            alternated = m_last_rendered_eye >= 0 && !same;
+            if (same) {
+                ++m_same_eye_streak;
+                ++m_stats.same_eye;
+            } else {
+                m_same_eye_streak = 0;
+            }
+            m_last_rendered_eye = (int8_t)(in.rendered_eye & 1);
+        }
+
+        native_fresh(in, d, alternated);
+    }
+
+    void native_present_only(Decision& d) {
+        // Present-only frame (skipped tick/draw). Before any fresh frame it is
+        // just the real pair. Factor 2 shows the real pair here; a higher
+        // factor shows the remaining generated frames. One more present-only
+        // frame than the cadence has = a fresh frame was missed.
+        if (!m_fresh_seen) {
+            return;
+        }
+        ++m_present_only;
+        if (m_present_only > m_factor - 1) {
+            d.chain_break |= invalidate();
+            return;
+        }
+        if (m_fresh_generated && m_present_only < m_factor - 1) {
+            d.show_generated = 0b11;
+            d.generated_index = (uint8_t)(m_present_only + 1);
+        }
+    }
+
+    // A scene-fresh present of the Native / AFW cadence. extra_ok: the method's
+    // own continuation condition (AFW: the rendered eye alternated); false
+    // restarts both histories like a broken cadence.
+    void native_fresh(const PresentInput& in, Decision& d, bool extra_ok) {
         // An engine-frame change without both eyes' draw records (or without both
         // eyes ingested) is no evidence of a fresh scene.
         if (!in.record_valid || in.refresh_mask != 0b11u) {
@@ -403,7 +477,7 @@ private:
         const bool cadence_ok = have && m_present_only == m_factor - 1;
         const bool serial_ok = have && in.drop_serial == m_serial;
         const bool spacing_ok = have && (m_spacing == 0 || gap == m_spacing);
-        const bool history_ok = cadence_ok && serial_ok && spacing_ok;
+        const bool history_ok = cadence_ok && serial_ok && spacing_ok && extra_ok;
 
         feed(d, 0, f, !history_ok);
         feed(d, 1, f, !history_ok);
@@ -493,6 +567,10 @@ private:
     // AFR: the generated-eye mask the last fresh present showed (re-presents
     // repeat it).
     uint8_t m_last_shown{0};
+    // AFW: the rendered eye of the last fresh frame (-1 = none since the last
+    // invalidate) and how many fresh frames in a row repeated it.
+    int8_t m_last_rendered_eye{-1};
+    uint32_t m_same_eye_streak{0};
     Stats m_stats{};
 };
 
@@ -597,6 +675,20 @@ public:
             ++m_transitions;
         }
         return m_ready;
+    }
+
+    // AFW: the warp missed a fresh frame while the skip ran. Back to full rate
+    // at once (plain AFW takes over) instead of after kMissLimit frames, and
+    // the next attempt needs a doubled streak. Not ready: the streak restarts.
+    void on_hard_miss() {
+        m_streak = 0;
+        if (!m_ready) {
+            return;
+        }
+        m_ready = false;
+        m_last_drop_idle = false;
+        m_need = m_need * 2 > kNeedMax ? kNeedMax : m_need * 2;
+        ++m_transitions;
     }
 
     // Disarm / method switch: back to the initial state.
