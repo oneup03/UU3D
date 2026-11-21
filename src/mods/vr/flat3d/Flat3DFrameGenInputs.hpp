@@ -48,7 +48,15 @@
 //   AFR the eye's history is two engine frames old but the object motion in
 //   UE's vectors covers one, so the object part is scaled: written pixels get
 //   cam + span * (ue - cam), span = 2 for AFR and 1 for Synced Sequential
-//   (both eyes of a pair share one tick). Static pixels are unaffected.
+//   (both eyes of a pair share one tick) and Native Stereo (both eyes every
+//   engine frame). Static pixels are unaffected.
+//   Native Stereo renders both views every frame into one double-wide target:
+//   one DLSS evaluate per view (captures keyed by frame AND view, the view
+//   named by the subrect position: left at x = 0, right at x >= its width) and
+//   one UE velocity target holding both views (captured whole, cropped per eye
+//   half on the present side). Each view has its own engine view state there,
+//   so UE's vectors of an eye reference that eye's previous frame without
+//   UEVR's ghosting fix.
 
 #include <atomic>
 #include <cstdint>
@@ -122,8 +130,8 @@ void advance_present_serial();
 
 // --- Motion captures (tiers 1 and 2) -------------------------------------------------
 // One owned copy of a game motion source: the view's sub-rectangle copied to the
-// origin of an owned texture, keyed by (engine frame, present serial). Rests in
-// NON_PIXEL_SHADER_RESOURCE.
+// origin of an owned texture, keyed by (engine frame, present serial, view).
+// Rests in NON_PIXEL_SHADER_RESOURCE.
 struct MotionCapture {
     Microsoft::WRL::ComPtr<ID3D12Resource> texture{};
     D3D12_RESOURCE_STATES state{D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
@@ -133,6 +141,9 @@ struct MotionCapture {
     float scale[2]{1.0f, 1.0f};    // DLSS: raw * scale = pixels of the region; UE velocity: (1,1)
     uint32_t frame{0};
     uint64_t serial{0};
+    // Which view of the frame (0 = left, 1 = right) when a frame has several
+    // (Native Stereo: one DLSS evaluate per view); -1 = the frame's only view.
+    int8_t view{-1};
 };
 
 // Frame-keyed ring of motion captures. capture() runs on whatever thread records
@@ -152,12 +163,19 @@ public:
 
     // Records a copy of src's sub-rectangle (x, y, w, h) on cmd: src goes
     // src_state -> COPY_SOURCE -> src_state around it. frame = the engine frame
-    // the command list belongs to. False (nothing recorded) for an unsupported
-    // source; reasons go to the census.
+    // the command list belongs to; view = which view of that frame (-1 = its
+    // only one). A second capture of the same (frame, serial, view) overwrites
+    // the first (the later copy is the more complete one) unless keep_first.
+    // False (nothing recorded) for an unsupported source; reasons go to the
+    // census.
     bool capture(ID3D12GraphicsCommandList* cmd, ID3D12Resource* src, D3D12_RESOURCE_STATES src_state, uint32_t x,
-                 uint32_t y, uint32_t w, uint32_t h, uint32_t frame, const float scale[2]);
-    // The capture of (frame, the current present serial), false if none.
-    bool find(uint32_t frame, MotionCapture& out) const;
+                 uint32_t y, uint32_t w, uint32_t h, uint32_t frame, const float scale[2], int view = -1,
+                 bool keep_first = false);
+    // The capture of (frame, the current present serial) for view (-1 = the
+    // newest of any view), false if none.
+    bool find(uint32_t frame, MotionCapture& out, int view = -1) const;
+    // Whether a capture of (frame, the current present serial, view) exists.
+    bool has(uint32_t frame, int view) const;
 
     struct Stats {
         uint64_t captures{0};
@@ -213,6 +231,14 @@ public:
         bool enabled{false};
         uint32_t target_w{0}, target_h{0}; // the engine stereo render target (double-wide or single eye)
         uint8_t eyes_in_target{2};          // 2: views render into the left half; 1: the whole target
+        // Native Stereo: both views live side by side in the velocity target.
+        // The whole target is copied; the present side crops each eye's half.
+        bool both_views{false};
+        // Native Stereo Fix: the two scene passes of a frame reuse one pooled
+        // velocity target, the capture pass (right eye) second. Keep the first
+        // capture of the frame (the primary pass, left eye) instead of
+        // re-capturing the later transition of the same target.
+        bool first_only{false};
     };
     void configure(const Config& c);
     bool enabled() const { return m_enabled.load(std::memory_order_relaxed); }

@@ -127,20 +127,27 @@ fg::PresentInput afr_repeat(uint32_t frame, int eye) {
     return in;
 }
 
-fg::PresentInput native_fresh(uint32_t frame, Method method = Method::NATIVE) {
+// Native / AFW with the skip cadence running: a fresh present carries an
+// engine-frame change, both eyes' draw records and both eyes ingested; a
+// present-only frame has none of them.
+fg::PresentInput native_fresh(uint32_t frame, Method method = Method::NATIVE, uint32_t serial = 0) {
     fg::PresentInput in{};
     in.method = method;
     in.armed = true;
+    in.cadence_on = true;
     in.record_valid = true;
     in.new_engine_frame = true;
     in.presenting_frame = frame;
+    in.drop_serial = serial;
     in.refresh_mask = 0b11;
     return in;
 }
 
-fg::PresentInput native_po(uint32_t frame, Method method = Method::NATIVE) {
-    auto in = native_fresh(frame, method);
+fg::PresentInput native_po(uint32_t frame, Method method = Method::NATIVE, uint32_t serial = 0) {
+    auto in = native_fresh(frame, method, serial);
     in.new_engine_frame = false;
+    in.record_valid = false;
+    in.refresh_mask = 0;
     return in;
 }
 
@@ -645,8 +652,9 @@ void test_native(int& failures) {
         d = r.step(native_fresh(102, method), "native 102");
         expect(d.action == Action::GENERATE, "native: steady alternation generates");
         d = r.step(native_fresh(103, method), "native 103 (no present-only)");
-        expect(d.action == Action::SHOW_REAL && d.dispatch == 0b11 && d.reset == 0,
-               "native: two fresh in a row dispatch without reset, show real");
+        expect(d.action == Action::RESET && d.dispatch == 0b11 && d.reset == 0b11 && d.show_generated == 0 &&
+                   d.chain_break,
+               "native: doubled fresh (no present-only between) restarts both eyes, shows real");
         r.step(native_po(103, method), "native po 103");
         d = r.step(native_fresh(104, method), "native 104");
         expect(d.action == Action::GENERATE, "native: back to generating");
@@ -655,8 +663,9 @@ void test_native(int& failures) {
         expect(d.action == Action::RESET && d.reset == 0b11 && d.chain_break, "native: frame gap restarts");
     }
 
-    // 7b. Two present-only frames in a row are both real; the next fresh
-    // still generates.
+    // 7b. Two present-only frames in a row at factor 2: both show the real pair,
+    // the second one is a missed fresh frame (the chain breaks there) and the
+    // next fresh frame restarts instead of generating.
     {
         Replay r{failures};
         r.step(native_fresh(100), "native rp 100");
@@ -665,9 +674,10 @@ void test_native(int& failures) {
         auto d = r.step(native_po(101), "native rp po a");
         expect(d.action == Action::SHOW_REAL, "native rp: first present-only real");
         d = r.step(native_po(101), "native rp po b");
-        expect(d.action == Action::SHOW_REAL, "native rp: second present-only real");
+        expect(d.action == Action::RESET && d.show_generated == 0 && d.chain_break,
+               "native rp: second present-only real, chain broken");
         d = r.step(native_fresh(102), "native rp 102");
-        expect(d.action == Action::GENERATE, "native rp: next fresh generates");
+        expect(d.action == Action::RESET && d.reset == 0b11, "native rp: next fresh restarts");
     }
 
     // 9a. Native fresh frame without its draw record.
@@ -687,6 +697,314 @@ void test_native(int& failures) {
         r.step(native_po(103), "native loss po3");
         d = r.step(native_fresh(104), "native loss 104");
         expect(d.action == Action::GENERATE, "native: generates after re-proof");
+    }
+}
+
+// Phase 4: the Native present-only cadence end to end (scheduler + the
+// game-thread skip gate + the skipped-frame present monitor).
+void test_native_cadence(int& failures) {
+    const auto expect = [&](bool condition, const char* message) {
+        if (!condition) { ++failures; std::cerr << "FAILED: " << message << '\n'; }
+    };
+
+    // Long alternation where the engine counts the skipped ticks too (fresh
+    // frames 2 apart): one dispatch pair per fresh present, none on a
+    // present-only one; generated on every fresh present from the second on,
+    // real on every present-only one.
+    {
+        Replay r{failures};
+        uint32_t generated = 0;
+        for (uint32_t k = 0; k < 20; ++k) {
+            const uint32_t f = 200 + 2 * k;
+            auto d = r.step(native_fresh(f), "native long fresh");
+            expect(d.dispatch == 0b11, "native long: both eyes dispatched on every fresh present");
+            if (k == 0) {
+                expect(d.action == Action::RESET && d.reset == 0b11 && !d.chain_break, "native long: first fresh restarts");
+            } else {
+                expect(d.action == Action::GENERATE && d.show_generated == 0b11 && d.reset == 0 && !d.chain_break,
+                       "native long: fresh presents generate (spacing 2 learned)");
+                ++generated;
+            }
+            d = r.step(native_po(f), "native long po");
+            expect(d.action == Action::SHOW_REAL && d.dispatch == 0 && !d.chain_break,
+                   "native long: present-only shows the real pair, no dispatch");
+        }
+        const auto st = r.s.consume_stats();
+        expect(st.presents == 40 && st.generated == 19 && st.real == 21 && st.dispatches == 40 && st.resets == 2 &&
+                   st.chain_breaks == 0 && st.idle == 20 && generated == 19,
+               "native long: stats");
+        expect(r.dispatched[0] == 20 && r.dispatched[1] == 20 && r.last_id[0] == 20 && r.last_id[1] == 20,
+               "native long: per-eye frame IDs rise by one per fresh frame");
+    }
+
+    // Present-only frames before any fresh frame: real, nothing dispatched or
+    // broken; the first fresh frame then restarts, the second generates.
+    {
+        Replay r{failures};
+        auto d = r.step(native_po(50), "native cold po a");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0 && !d.chain_break, "native cold: present-only is real");
+        d = r.step(native_po(50), "native cold po b");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0 && !d.chain_break, "native cold: still real");
+        d = r.step(native_fresh(51), "native cold 51");
+        expect(d.action == Action::RESET && d.reset == 0b11 && !d.chain_break, "native cold: first fresh restarts");
+        r.step(native_po(51), "native cold po c");
+        d = r.step(native_fresh(52), "native cold 52");
+        expect(d.action == Action::GENERATE, "native cold: then generates");
+    }
+
+    // Missed fresh: a second present-only frame in a row (the fresh frame in
+    // between never presented) breaks the chain right there; the next fresh
+    // frame restarts and the one after generates.
+    {
+        Replay r{failures};
+        r.step(native_fresh(100), "native missed 100");
+        r.step(native_po(100), "native missed po0");
+        auto d = r.step(native_fresh(101), "native missed 101");
+        expect(d.action == Action::GENERATE, "native missed: generating");
+        d = r.step(native_po(101), "native missed po1");
+        expect(d.action == Action::SHOW_REAL && !d.chain_break, "native missed: first present-only real");
+        d = r.step(native_po(101), "native missed po2 (extra)");
+        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0,
+               "native missed: an extra present-only frame breaks the chain");
+        d = r.step(native_po(101), "native missed po3 (extra)");
+        expect(d.action == Action::SHOW_REAL && !d.chain_break && d.dispatch == 0, "native missed: then just real");
+        d = r.step(native_fresh(102), "native missed 102");
+        expect(d.action == Action::RESET && d.reset == 0b11 && d.show_generated == 0,
+               "native missed: next fresh restarts, shows real");
+        r.step(native_po(102), "native missed po4");
+        d = r.step(native_fresh(103), "native missed 103");
+        expect(d.action == Action::GENERATE, "native missed: generates again");
+    }
+
+    // Doubled fresh in steady state (the skip did not produce a present-only
+    // frame once): restart + real, then back to generating.
+    {
+        Replay r{failures};
+        r.step(native_fresh(10), "native doubled 10");
+        r.step(native_po(10), "native doubled po0");
+        r.step(native_fresh(11), "native doubled 11");
+        r.step(native_po(11), "native doubled po1");
+        auto d = r.step(native_fresh(12), "native doubled 12");
+        expect(d.action == Action::GENERATE, "native doubled: generating");
+        d = r.step(native_fresh(13), "native doubled 13");
+        expect(d.action == Action::RESET && d.reset == 0b11 && d.chain_break && d.show_generated == 0,
+               "native doubled: fresh right after fresh restarts and shows real");
+        r.step(native_po(13), "native doubled po2");
+        d = r.step(native_fresh(14), "native doubled 14");
+        expect(d.action == Action::GENERATE, "native doubled: generates after one clean cadence");
+    }
+
+    // One frame gap (a drawn frame never presented, spacing 1 -> 2 once):
+    // that fresh frame restarts, the next one (spacing 1 again) generates. A
+    // real spacing change (2 twice in a row) is adopted after one more restart.
+    {
+        Replay r{failures};
+        r.step(native_fresh(100), "native gap 100");
+        r.step(native_po(100), "native gap po0");
+        r.step(native_fresh(101), "native gap 101");
+        r.step(native_po(101), "native gap po1");
+        auto d = r.step(native_fresh(103), "native gap 103");
+        expect(d.action == Action::RESET && d.reset == 0b11, "native gap: an unexpected spacing restarts");
+        r.step(native_po(103), "native gap po2");
+        d = r.step(native_fresh(104), "native gap 104");
+        expect(d.action == Action::GENERATE, "native gap: the learned spacing is kept over one glitch");
+        r.step(native_po(104), "native gap po3");
+        d = r.step(native_fresh(106), "native gap 106");
+        expect(d.action == Action::RESET, "native gap: spacing 2 once restarts");
+        r.step(native_po(106), "native gap po4");
+        d = r.step(native_fresh(108), "native gap 108");
+        expect(d.action == Action::RESET, "native gap: spacing 2 twice is adopted, this frame still restarts");
+        r.step(native_po(108), "native gap po5");
+        d = r.step(native_fresh(110), "native gap 110");
+        expect(d.action == Action::GENERATE, "native gap: generates on the adopted spacing");
+    }
+
+    // A dropped draw record between two fresh frames (drop serial moved).
+    {
+        Replay r{failures};
+        r.step(native_fresh(100, Method::NATIVE, 0), "native drop 100");
+        r.step(native_po(100, Method::NATIVE, 0), "native drop po0");
+        auto d = r.step(native_fresh(101, Method::NATIVE, 0), "native drop 101");
+        expect(d.action == Action::GENERATE, "native drop: generating");
+        r.step(native_po(101, Method::NATIVE, 0), "native drop po1");
+        d = r.step(native_fresh(102, Method::NATIVE, 4), "native drop 102");
+        expect(d.action == Action::RESET && d.reset == 0b11 && d.chain_break, "native drop: serial change restarts");
+        r.step(native_po(102, Method::NATIVE, 4), "native drop po2");
+        d = r.step(native_fresh(103, Method::NATIVE, 4), "native drop 103");
+        expect(d.action == Action::GENERATE, "native drop: generates under the new serial");
+    }
+
+    // A fresh frame with only one eye ingested is no evidence either.
+    {
+        Replay r{failures};
+        r.step(native_fresh(100), "native half 100");
+        r.step(native_po(100), "native half po0");
+        auto in = native_fresh(101);
+        in.refresh_mask = 0b01;
+        const auto d = r.step(in, "native half 101");
+        expect(d.action == Action::RESET && d.dispatch == 0 && d.chain_break, "native: half-ingested fresh breaks");
+    }
+
+    // Cadence off (the engine is not skipping, e.g. inputs not ready yet):
+    // full-rate real pairs, nothing dispatched; on again = restart.
+    {
+        Replay r{failures};
+        for (uint32_t f = 300; f < 306; ++f) {
+            auto in = native_fresh(f);
+            in.cadence_on = false;
+            const auto d = r.step(in, "native cadence off");
+            expect(d.action == Action::SHOW_REAL && d.dispatch == 0 && !d.chain_break,
+                   "native cadence off: real, no dispatch");
+        }
+        auto d = r.step(native_fresh(306), "native cadence on 306");
+        expect(d.action == Action::RESET && d.reset == 0b11, "native cadence on: restart");
+        r.step(native_po(306), "native cadence on po");
+        d = r.step(native_fresh(307), "native cadence on 307");
+        expect(d.action == Action::GENERATE, "native cadence on: generates");
+        auto off = native_po(307);
+        off.cadence_on = false;
+        d = r.step(off, "native cadence off again");
+        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0, "native cadence off: breaks once");
+    }
+
+    // A game that does NOT present on a skipped tick: every present is fresh
+    // (no present-only frame ever arrives), so nothing is ever generated, and
+    // the monitor latches NO_PRESENT from the counters (presents == draws).
+    {
+        Replay r{failures};
+        bool generated = false;
+        for (uint32_t f = 400; f < 460; ++f) {
+            generated |= r.step(native_fresh(f), "native no-present").action == Action::GENERATE;
+        }
+        expect(!generated, "native no-present: never generates without present-only frames");
+
+        fg::SkipPresentMonitor m{};
+        // 2 s at a 60 Hz pair rate: 60 draws, 60 skips armed and executed,
+        // and only the drawn frames presented.
+        expect(m.on_window(60, 60, 60) == fg::SkipVerdict::MEASURING && m.strikes() == 1,
+               "monitor: first window without skip presents is one strike");
+        expect(m.on_window(61, 60, 60) == fg::SkipVerdict::NO_PRESENT, "monitor: second strike latches NO_PRESENT");
+        expect(m.on_window(120, 60, 60) == fg::SkipVerdict::NO_PRESENT, "monitor: NO_PRESENT stays latched");
+    }
+
+    // The monitor on a game that presents on skipped ticks, and its edge cases.
+    {
+        fg::SkipPresentMonitor m{};
+        expect(m.on_window(10, 10, 10) == fg::SkipVerdict::MEASURING && m.strikes() == 0,
+               "monitor: too few skips are not judged");
+        expect(m.on_window(120, 60, 60) == fg::SkipVerdict::PRESENTS, "monitor: presents ~= draws + skips");
+        expect(m.on_window(90, 60, 60) == fg::SkipVerdict::PRESENTS && m.strikes() == 0,
+               "monitor: an in-between window keeps the verdict, no strike");
+        expect(m.on_window(60, 60, 60) == fg::SkipVerdict::PRESENTS && m.strikes() == 1, "monitor: one strike");
+        expect(m.on_window(118, 59, 60) == fg::SkipVerdict::PRESENTS && m.strikes() == 0,
+               "monitor: a presenting window clears the strike");
+        m.on_window(60, 60, 60);
+        m.interrupt();
+        expect(m.on_window(60, 60, 60) != fg::SkipVerdict::NO_PRESENT && m.strikes() == 1,
+               "monitor: strikes do not carry over an interruption");
+        expect(m.on_window(0, 0, 60) != fg::SkipVerdict::NO_PRESENT, "monitor: a window with no draws is not judged");
+    }
+
+    // The skip's health gate: ready only after a streak of fresh presents with
+    // every input, dropped on missing inputs or when nothing ever generates,
+    // with a doubling streak requirement after each drop.
+    {
+        fg::NativeHealth h{};
+        for (uint32_t i = 0; i < fg::NativeHealth::kNeedStart - 1; ++i) {
+            expect(!h.on_fresh(true, false, false), "health: not ready before the streak");
+        }
+        h.on_fresh(false, false, false);
+        for (uint32_t i = 0; i < fg::NativeHealth::kNeedStart - 1; ++i) {
+            h.on_fresh(true, false, false);
+        }
+        expect(!h.ready(), "health: a missing input restarts the streak");
+        expect(h.on_fresh(true, false, false), "health: ready after the full streak");
+        for (uint32_t i = 0; i < 50; ++i) {
+            expect(h.on_fresh(false, false, false), "health: nothing judged before the cadence engages");
+        }
+        for (uint32_t i = 0; i < 40; ++i) {
+            h.on_fresh(true, (i % 2) == 0, true);
+        }
+        expect(h.ready(), "health: generating with every input stays ready");
+        for (uint32_t i = 0; i < fg::NativeHealth::kMissLimit - 1; ++i) {
+            h.on_fresh(false, false, true);
+        }
+        expect(h.ready(), "health: a short input dropout is tolerated");
+        h.on_fresh(true, true, true);
+        for (uint32_t i = 0; i < fg::NativeHealth::kMissLimit; ++i) {
+            h.on_fresh(false, false, true);
+        }
+        expect(!h.ready() && !h.last_drop_idle() && h.need() == fg::NativeHealth::kNeedStart * 2,
+               "health: a long input dropout stops the skip and doubles the streak");
+        for (uint32_t i = 0; i < fg::NativeHealth::kNeedStart * 2; ++i) {
+            h.on_fresh(true, false, false);
+        }
+        expect(h.ready(), "health: ready again after the doubled streak");
+        for (uint32_t i = 0; i < fg::NativeHealth::kIdleLimit; ++i) {
+            h.on_fresh(true, false, true);
+        }
+        expect(!h.ready() && h.last_drop_idle() && h.need() == fg::NativeHealth::kNeedStart * 4,
+               "health: never generating stops the skip");
+        h.reset();
+        expect(!h.ready() && h.need() == fg::NativeHealth::kNeedStart && h.transitions() == 0, "health: reset");
+    }
+
+    // The game-thread skip gate: one skip per normal draw, of the configured
+    // kind only; a pending skip is dropped when frame generation disarms
+    // before it runs, and the scheduler sees the disarm at the next present.
+    {
+        fg::NativeSkipGate gate{};
+        Replay r{failures};
+
+        expect(gate.after_draw(true, fg::SkipKind::TICK) == fg::SkipKind::TICK, "gate: draw arms a tick skip");
+        r.step(native_fresh(100), "gate 100");
+        expect(!gate.consume(fg::SkipKind::DRAW, true) && gate.pending() == fg::SkipKind::TICK,
+               "gate: a draw site does not consume a tick skip");
+        expect(gate.consume(fg::SkipKind::TICK, true) && gate.pending() == fg::SkipKind::NONE,
+               "gate: the next tick is skipped");
+        expect(!gate.consume(fg::SkipKind::TICK, true), "gate: one skip per draw");
+        r.step(native_po(100), "gate po 100");
+
+        gate.after_draw(true, fg::SkipKind::TICK);
+        auto d = r.step(native_fresh(101), "gate 101");
+        expect(d.action == Action::GENERATE, "gate: generating");
+
+        // Disarm with the skip of the next tick pending: the tick runs.
+        expect(!gate.consume(fg::SkipKind::TICK, false) && gate.cancelled() == 1,
+               "gate: disarm while a skip is pending drops the skip");
+        auto off = native_fresh(102);
+        off.armed = false;
+        off.cadence_on = false;
+        d = r.step(off, "gate disarmed 102");
+        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0, "gate: the disarm resets at the next present");
+        expect(gate.after_draw(false, fg::SkipKind::TICK) == fg::SkipKind::NONE && !gate.consume(fg::SkipKind::TICK, false),
+               "gate: nothing arms while disarmed");
+        off = native_fresh(103);
+        off.armed = false;
+        off.cadence_on = false;
+        d = r.step(off, "gate disarmed 103");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0, "gate: full-rate real pairs while disarmed");
+
+        // Re-arm on the skip-draw variant.
+        expect(gate.after_draw(true, fg::SkipKind::DRAW) == fg::SkipKind::DRAW, "gate: draw arms a draw skip");
+        d = r.step(native_fresh(104), "gate 104");
+        expect(d.action == Action::RESET && d.reset == 0b11, "gate: re-armed, restart");
+        expect(!gate.consume(fg::SkipKind::TICK, true) && gate.consume(fg::SkipKind::DRAW, true),
+               "gate: the viewport draw is skipped, the tick is not");
+        r.step(native_po(104), "gate po 104");
+        gate.after_draw(true, fg::SkipKind::DRAW);
+        d = r.step(native_fresh(105), "gate 105");
+        expect(d.action == Action::GENERATE, "gate: generates on the draw-skip cadence");
+
+        // The skip already ran when the disarm reached the present thread: the
+        // present-only frame arrives unarmed and breaks the chain once.
+        expect(gate.consume(fg::SkipKind::DRAW, true), "gate: skip executed before the disarm");
+        auto po = native_po(105);
+        po.armed = false;
+        d = r.step(po, "gate disarmed po");
+        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0, "gate: unarmed present-only breaks once");
+        gate.cancel();
+        expect(gate.pending() == fg::SkipKind::NONE && gate.skipped() == 3, "gate: counts");
     }
 }
 
@@ -874,6 +1192,7 @@ int test_flat3d_framegen_scheduler() {
     test_synced(failures);
     test_afr(failures);
     test_native(failures);
+    test_native_cadence(failures);
     test_resets(failures);
     test_monotonic_and_factor(failures);
     return failures;

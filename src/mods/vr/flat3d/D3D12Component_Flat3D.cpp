@@ -751,12 +751,23 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     vr->flat3d_framegen_log_transition();
     const bool fg_armed = fg_option && vr->is_flat3d_framegen_armed();
     const bool fg_afr = fg_armed && vr->is_flat3d_framegen_afr_cadence();
+    // Native Stereo (both eyes every engine frame; the skip makes every other
+    // present present-only). NSF: the right eye comes from the capture pass.
+    const bool fg_native_requested = fg_option && vr->is_flat3d_framegen_native_cadence();
+    const bool fg_native = fg_armed && vr->is_flat3d_framegen_native_cadence();
+    const bool fg_nsf = fg_native_requested && params.native_stereo_layout;
+    // The DSV observer splits the NSF frame's two scene passes (the left eye's
+    // depth exists only between them). Measured while the option is requested,
+    // armed or not, so the left-depth verdict can recover.
+    m_flat3d_depth_observer.set_two_window_capture(fg_nsf && wants_dsv_depth);
 
     // Motion vector tiers 1 / 2 for the frames recorded from here to the next
-    // present (the captures are keyed by that frame). Only while armed, and only
-    // while the engine keeps one view history per eye: otherwise UE's vectors of
-    // an eye are relative to the OTHER eye's previous frame.
-    const bool fg_mv_tiers = fg_armed && vr->is_ghosting_fix_active();
+    // present (the captures are keyed by that frame). Only while armed. AFR
+    // family: only while the engine keeps one view history per eye (otherwise
+    // UE's vectors of an eye are relative to the OTHER eye's previous frame).
+    // Native: each view has its own engine view state, so an eye's vectors are
+    // relative to that eye's previous frame without the ghosting fix.
+    const bool fg_mv_tiers = fg_armed && (fg_native || vr->is_ghosting_fix_active());
     if (auto& dlss_ring = flat3d::framegen::dlss_mv_ring(); fg_option) {
         dlss_ring.set_enabled(fg_mv_tiers);
         // DLSS vectors win: no velocity copies while they keep arriving.
@@ -764,18 +775,35 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         const bool dlss_recent = dl.captures != 0 && flat3d::framegen::present_serial() - dl.last_serial <= 8;
         flat3d::framegen::VelocityHarvest::Config hc{};
         hc.enabled = fg_mv_tiers && !dlss_recent;
-        hc.target_w = (uint32_t)dw_desc.Width;
+        // NSF: each scene pass renders one view at the eye size (the left pass
+        // first, its velocity is the one kept); Native: both views side by side
+        // in one double-wide target.
+        hc.target_w = fg_nsf ? eye_w : (uint32_t)dw_desc.Width;
         hc.target_h = dw_desc.Height;
-        hc.eyes_in_target = single_width_src ? 1 : 2;
+        hc.eyes_in_target = (single_width_src || fg_nsf) ? 1 : 2;
+        hc.both_views = fg_native && !fg_nsf;
+        hc.first_only = fg_nsf;
         flat3d::framegen::velocity_harvest().configure(hc);
     } else if (dlss_ring.enabled() || flat3d::framegen::velocity_harvest().enabled()) {
         dlss_ring.set_enabled(false);
         flat3d::framegen::velocity_harvest().configure({});
     }
 
+    // Native frame generation pacing (the skip runs): the generated pair and the
+    // real pair are submitted back to back - the present-only frame costs almost
+    // nothing - and interval 0 shows only the newest, so the generated pair
+    // would be discarded. No-Tear Fast and Use In-Game Setting present at
+    // interval 1 (tearing stripped) while it runs; Force On and Force 1/2 keep
+    // their intervals. Re-evaluated every present, so it reverts the moment the
+    // skip stops.
+    const bool fg_native_pacing = fg_native && vr->flat3d_framegen_native_pacing();
+
     // VSync Override: force the present interval (consumed one-shot by the
     // present hook, so re-assert every frame). 0 = respect the game.
-    if (params.vsync_override == 1) {
+    if (params.vsync_override == 0 && fg_native_pacing) {
+        hook->set_next_present_interval(1);
+        hook->set_next_present_no_tearing();
+    } else if (params.vsync_override == 1) {
         hook->set_next_present_interval(1);
     } else if (params.vsync_override == 3) {
         // Force 1/2: stereo pair rate at half the display refresh, locked to
@@ -791,9 +819,22 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     } else if (params.vsync_override >= 2) {
         // No-Tear Fast: interval 0 with ALLOW_TEARING stripped — flip-model
         // scanout stays tear-free while presents run unthrottled, so both
-        // AFR/Synced-Sequential eye frames land every refresh.
-        hook->set_next_present_interval(0);
+        // AFR/Synced-Sequential eye frames land every refresh. Native frame
+        // generation: interval 1 (see above; t.MaxFPS is uncapped meanwhile).
+        hook->set_next_present_interval(fg_native_pacing ? 1u : 0u);
         hook->set_next_present_no_tearing();
+    }
+    {
+        static bool s_logged_native_pacing = false;
+        if (fg_native_pacing != s_logged_native_pacing) {
+            s_logged_native_pacing = fg_native_pacing;
+            const char* interval = params.vsync_override == 3                        ? "2 + vblank guard"
+                                 : (params.vsync_override == 1 || fg_native_pacing) ? "1"
+                                 : params.vsync_override == 0                       ? "the game's own"
+                                                                                    : "0";
+            spdlog::info("[Flat3D][framegen] native pacing {}: VSync Override {} -> interval {}",
+                         fg_native_pacing ? "on" : "off", params.vsync_override, interval);
+        }
     }
 
     // Native-stereo-fix titles render the RIGHT eye into a dedicated
@@ -929,8 +970,12 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
 
     // AFW without DLSS: the warp needs this frame's scene depth too, so resolve
     // the Flat3D depth source on warp frames even when no depth feature wants it.
-    // Armed frame generation needs it on every present (its motion vectors).
-    if (params.want_depth || params.hud_depth_mode == 1 || params.warp_frame || fg_armed) {
+    // Armed frame generation needs it on every present (its motion vectors); a
+    // requested NSF one keeps the observer's two-window measurement going.
+    d3d12::DepthStencilCaptureObserver::TwoWindowFrame dsv_tw{};
+    ComPtr<ID3D12Resource> dsv_first{};
+    if (params.want_depth || params.hud_depth_mode == 1 || params.warp_frame || fg_armed ||
+        (fg_nsf && wants_dsv_depth)) {
         switch (vr->flat3d_depth_source()) {
         case VR::FLAT3D_DEPTH_DLSS: {
             // Our own plugin-free snapshot of the DLSS input depth (captured in the
@@ -959,6 +1004,12 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
                 // re-arm after consuming this frame's snapshot.
                 scene_depth = m_flat3d_depth_observer.captured_depth_snapshot();
                 scene_depth_state = kShaderReadState;
+                // Two-window mode (NSF frame generation): the frame just
+                // recorded, read before the re-arm rotates its window count.
+                if (m_flat3d_depth_observer.two_window_capture()) {
+                    dsv_tw = m_flat3d_depth_observer.two_window_frame();
+                    dsv_first = m_flat3d_depth_observer.captured_first_depth_snapshot();
+                }
                 m_flat3d_depth_observer.request_ue5_rdg_depth_capture();
             }
             break;
@@ -1016,7 +1067,151 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     const char* fg_depth_tag = "none";
     bool fg_depth_trusted = false;
     uint32_t fg_depth_rect[4]{};
-    if (fg_armed) {
+    // Native: per-view rectangles; NSF: the left eye's own capture.
+    uint32_t fg_depth_rect_eye[2][4]{};
+    ComPtr<ID3D12Resource> fg_depth_left{};
+    bool fg_depth_left_trusted = false;
+
+    // Native Stereo Fix: can the left eye's depth be captured (the DSV observer's
+    // two-window split)? Judged on scene-fresh presents while the option is
+    // requested, published to VR only once a failure held for 3 s (the arming
+    // predicate turns it into FG_NSF_LEFT_DEPTH), cleared by one good frame.
+    if (fg_nsf && wants_dsv_depth) {
+        using Nsf = VR::Flat3DNsfLeftDepth;
+        auto verdict = (Nsf)vr->m_fg_nsf_left_depth.load(std::memory_order_relaxed);
+        if (params.new_engine_frame) {
+            Nsf now_verdict = Nsf::CHECKING;
+            if (dsv_tw.generation == 0 && dsv_tw.first_generation == 0) {
+                now_verdict = Nsf::NO_CAPTURE;
+            } else if (!m_flat3d_depth_observer.captures_same_frame_depth()) {
+                now_verdict = Nsf::PREVIOUS_FRAME_ONLY;
+            } else if (dsv_tw.windows == 0) {
+                now_verdict = verdict; // nothing counted this frame: keep the last verdict
+            } else if (dsv_tw.split == 0) {
+                now_verdict = (dsv_tw.windows % 2) != 0 ? Nsf::ODD_WINDOWS : Nsf::CHECKING;
+            } else if (!dsv_tw.verified()) {
+                now_verdict = Nsf::UNSTABLE;
+            } else {
+                now_verdict = Nsf::OK;
+            }
+            if (dsv_tw.windows != 0) {
+                m_flat3d_fg_nsf_last_windows = dsv_tw.windows;
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            const bool bad = now_verdict != Nsf::OK && now_verdict != Nsf::CHECKING;
+            if (!bad) {
+                m_flat3d_fg_nsf_bad_since = {};
+                verdict = now_verdict;
+            } else {
+                if (m_flat3d_fg_nsf_bad_since.time_since_epoch().count() == 0) {
+                    m_flat3d_fg_nsf_bad_since = now;
+                }
+                verdict = now - m_flat3d_fg_nsf_bad_since >= std::chrono::seconds(3) ? now_verdict : Nsf::CHECKING;
+            }
+            vr->m_fg_nsf_windows.store(m_flat3d_fg_nsf_last_windows, std::memory_order_relaxed);
+            vr->m_fg_nsf_left_depth.store((uint8_t)verdict, std::memory_order_release);
+        }
+    } else if (vr->m_fg_nsf_left_depth.load(std::memory_order_relaxed) != 0) {
+        vr->m_fg_nsf_left_depth.store(0, std::memory_order_release);
+        m_flat3d_fg_nsf_bad_since = {};
+    }
+
+    if (fg_native) {
+        const bool fresh = params.new_engine_frame;
+        switch (vr->flat3d_depth_source()) {
+        case VR::FLAT3D_DEPTH_DLSS: {
+            // One DLSS evaluate per view: both views' input depth subrects must be
+            // from this frame (the NGX hook names each view by its subrect position).
+            const int n_eye = (vr->m_render_frame_count % 2 == vr->m_left_eye_interval) ? 0 : 1;
+            const bool own_slot = scene_depth != nullptr && scene_depth.Get() == vr->get_dlss_depth_copy(n_eye).Get();
+            const int rf = (int)vr->m_render_frame_count;
+            const bool views = vr->fg_dlss_depth_rect_view_frame[0].load(std::memory_order_acquire) == rf &&
+                               vr->fg_dlss_depth_rect_view_frame[1].load(std::memory_order_acquire) == rf;
+            fg_depth_trusted = own_slot && vr->last_dlss_frame_count == vr->m_render_frame_count && views;
+            if (fg_depth_trusted) {
+                for (int v = 0; v < 2; ++v) {
+                    for (int i = 0; i < 4; ++i) {
+                        fg_depth_rect_eye[v][i] = vr->fg_dlss_depth_rect_view[v][i].load(std::memory_order_relaxed);
+                    }
+                }
+            }
+            fg_depth_tag = fg_depth_trusted ? "dlss" : !views && own_slot ? "dlss-one-view" : "dlss-stale";
+            fg_depth_name = scene_depth == nullptr ? "DLSS Depth (no DLSS input yet)"
+                          : fg_depth_trusted       ? "DLSS Depth"
+                          : !views && own_slot     ? "DLSS Depth (not both views evaluated this frame)"
+                                                   : "DLSS Depth (not from this frame)";
+            break;
+        }
+
+        case VR::FLAT3D_DEPTH_DSV_OBSERVER: {
+            // A Native snapshot is this frame's when the observer captured since
+            // the previous scene-fresh present (present-only frames render no
+            // depth) and the title has same-frame windows.
+            const bool same_frame = m_flat3d_depth_observer.captures_same_frame_depth();
+            if (fg_nsf) {
+                // Two-window split: the normal snapshot = the right eye (the
+                // capture pass, last), the first-pass copy = the left eye.
+                const bool verified = dsv_tw.verified() && same_frame;
+                const bool right_fresh = dsv_tw.generation != 0 && dsv_tw.generation != m_flat3d_fg_dsv_fresh_generation;
+                const bool left_fresh =
+                    dsv_tw.first_generation != 0 && dsv_tw.first_generation != m_flat3d_fg_dsv_first_generation;
+                fg_depth_trusted = scene_depth != nullptr && verified && right_fresh;
+                fg_depth_left = dsv_first;
+                fg_depth_left_trusted = dsv_first != nullptr && verified && left_fresh;
+                if (fresh) {
+                    m_flat3d_fg_dsv_fresh_generation = dsv_tw.generation;
+                    m_flat3d_fg_dsv_first_generation = dsv_tw.first_generation;
+                }
+                fg_depth_tag = fg_depth_trusted && fg_depth_left_trusted ? "dsv-2win" : !verified ? "dsv-2win-unsplit"
+                                                                                                   : "dsv-2win-stale";
+                fg_depth_name = scene_depth == nullptr ? "DSV Observer (no capture yet)"
+                              : !same_frame            ? "DSV Observer (previous-frame depth only in this title)"
+                              : !verified              ? "DSV Observer (the two scene passes are not split yet)"
+                              : !(fg_depth_trusted && fg_depth_left_trusted)
+                                  ? "DSV Observer (no capture of both passes this frame)"
+                                  : "DSV Observer (both scene passes)";
+            } else {
+                const auto generation = m_flat3d_depth_observer.captured_depth_generation();
+                const bool moved = scene_depth != nullptr && generation != 0 && generation != m_flat3d_fg_dsv_fresh_generation;
+                if (fresh) {
+                    m_flat3d_fg_dsv_fresh_generation = generation;
+                }
+                // One double-wide depth holds both views; a per-eye one (a
+                // two-slice array the observer copies slice 0 of) holds the left
+                // eye. Double-wide = twice the eye width, or twice its aspect.
+                bool both_views = false;
+                if (scene_depth != nullptr) {
+                    const auto sd = scene_depth->GetDesc();
+                    const double eye_aspect = eye_h != 0 ? (double)eye_w / (double)eye_h : 0.0;
+                    const double aspect = sd.Height != 0 ? (double)sd.Width / (double)sd.Height : 0.0;
+                    both_views = sd.Width + 8 >= (uint64_t)eye_w * 2 ||
+                                 (eye_aspect > 0.0 && std::fabs(aspect - 2.0 * eye_aspect) <= 0.03 * 2.0 * eye_aspect);
+                }
+                fg_depth_trusted = moved && same_frame && both_views;
+                fg_depth_tag = fg_depth_trusted ? "dsv" : !moved ? "dsv-stale" : !same_frame ? "dsv-lagged" : "dsv-one-view";
+                fg_depth_name = scene_depth == nullptr ? "DSV Observer (no capture yet)"
+                              : !moved                 ? "DSV Observer (no capture this frame)"
+                              : !same_frame            ? "DSV Observer (lags one frame in this title - pick another source)"
+                              : !both_views            ? "DSV Observer (captured one eye only - the depth is per eye here)"
+                                                       : "DSV Observer";
+            }
+            break;
+        }
+
+        case VR::FLAT3D_DEPTH_ENGINE_POOL:
+            fg_depth_trusted = scene_depth != nullptr;
+            fg_depth_tag = fg_depth_trusted ? "pool" : "pool-missing";
+            fg_depth_name = fg_depth_trusted ? "Engine Pool" : "Engine Pool (SceneDepthZ not found yet)";
+            break;
+
+        default:
+            fg_depth_trusted = scene_depth != nullptr;
+            fg_depth_tag = fg_depth_trusted ? "per-draw" : "per-draw-missing";
+            fg_depth_name = fg_depth_trusted ? "Per-Draw Capture" : "Per-Draw Capture (no draw-attributed depth)";
+            break;
+        }
+    } else if (fg_armed) {
         switch (vr->flat3d_depth_source()) {
         case VR::FLAT3D_DEPTH_DLSS: {
             // The NGX hook copies into the slot of the same eye-parity expression
@@ -1119,6 +1314,25 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         }
         fg_in.armed = fg_armed;
         fg_in.afr = fg_afr;
+        fg_in.native = fg_native;
+        fg_in.cadence_on = fg_native && vr->flat3d_framegen_native_skip_wanted();
+        fg_in.nsf = fg_native && fg_nsf;
+        if (fg_in.nsf) {
+            fg_in.depth_left = fg_depth_left.Get();
+            fg_in.depth_left_state = kShaderReadState;
+            fg_in.depth_left_trusted = fg_depth_left_trusted;
+            // The capture pass of the right eye reuses the left pass's DLSS /
+            // velocity inputs (one pooled target, the later pass overwrites it)
+            // and no capture-pass velocity target of its own was identified.
+            fg_in.mv_tier_eyes = 0b01;
+            fg_in.mv_masked_why = "Native Stereo Fix right eye: camera motion only (its capture pass has no motion "
+                                  "vectors of its own)";
+        }
+        for (int v = 0; v < 2; ++v) {
+            for (int i = 0; i < 4; ++i) {
+                fg_in.depth_rect_eye[v][i] = fg_depth_rect_eye[v][i];
+            }
+        }
         fg_in.mv_tiers_allowed = fg_mv_tiers;
         fg_in.mv_tiers_why_not = !vr->is_ghosting_fix_enabled()
                                      ? "ghosting fix off (UE motion of an eye references the other eye's frame)"
@@ -1137,9 +1351,25 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         fg_in.timestamp_hz = m_flat3d_fg_timestamp_hz;
     }
 
+    // Debug (Frame Gen NSF Left Depth Probe): the depth readback and the depth
+    // overlays sample the DSV observer's first-pass copy, named as the LEFT eye, so
+    // the [Flat3D][depth-sample] probe(uncorr/aim/mirror) trace shows whether the
+    // two-window split picked the left eye (frame generation keeps its inputs).
+    ID3D12Resource* composite_depth = scene_depth.Get();
+    if (fg_nsf && wants_dsv_depth && vr->flat3d_framegen_nsf_left_depth_probe() && dsv_first != nullptr) {
+        composite_depth = dsv_first.Get();
+        params.depth_eye_override = 1;
+        static bool s_logged = false;
+        if (!s_logged) {
+            s_logged = true;
+            spdlog::info("[Flat3D][framegen] NSF left depth probe: the depth readback samples the first scene pass "
+                         "copy as the LEFT eye (expect eye=L and the target under probe aim=)");
+        }
+    }
+
     const bool composited = m_flat3d_compositor.composite(double_wide.Get(), second_eye_src, ui_tex, menu_tex,
                                        real_backbuffer.Get(), (uint32_t)bb_desc.Width, bb_desc.Height, params,
-                                       scene_depth.Get(), vr->get_flat3d_runtime()->game_nearz.load(),
+                                       composite_depth, vr->get_flat3d_runtime()->game_nearz.load(),
                                        &center_uu, &nearest_uu, &ui_coverage, g_framework->get_window(),
                                        scene_depth_state, fg_option ? &fg_in : nullptr);
 

@@ -243,6 +243,12 @@ struct Flat3D final : public VRRuntime {
     std::atomic<uint32_t> fg_probe_draws{0};
     std::atomic<uint32_t> fg_probe_skips{0};
 
+    // Native Stereo frame generation (the skip of every other tick / draw):
+    // normal draws while it ran and the skips it executed. The game thread
+    // adds, the present thread's 2 s window (SkipPresentMonitor) exchanges them.
+    std::atomic<uint32_t> fg_native_draws{0};
+    std::atomic<uint32_t> fg_native_skips{0};
+
     uint32_t w{0};
     uint32_t h{0};
 };

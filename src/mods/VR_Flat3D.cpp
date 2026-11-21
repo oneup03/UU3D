@@ -3058,13 +3058,22 @@ void VR::update_flat3d_params() {
             } else {
                 // No-Tear Fast: AFR-family -> 2x refresh gives each eye a
                 // full-refresh update. Native stereo -> 2x would render twice
-                // what the display can show; cap at 1x.
-                const int cap = mult * hz;
+                // what the display can show; cap at 1x. Native frame generation
+                // (the skip runs): interval 1 paces the presents on the display
+                // (D3D12Component_Flat3D), so t.MaxFPS is uncapped - a timer at
+                // the same nominal rate would be a second clock beating against it.
+                const bool native_fg = flat3d_framegen_native_pacing();
+                const int cap = native_fg ? 0 : mult * hz;
 
                 static int s_last_logged_cap = -1;
                 if (cap != s_last_logged_cap) {
                     s_last_logged_cap = cap;
-                    spdlog::info("[Flat3D] No-Tear Fast cap: t.MaxFPS={} (display {} Hz x {})", cap, hz, mult);
+                    if (native_fg) {
+                        spdlog::info("[Flat3D] No-Tear Fast with Native frame generation: interval 1, t.MaxFPS "
+                                     "uncapped (display {} Hz)", hz);
+                    } else {
+                        spdlog::info("[Flat3D] No-Tear Fast cap: t.MaxFPS={} (display {} Hz x {})", cap, hz, mult);
+                    }
                 }
 
                 sdk::set_cvar_data_float(L"Engine", L"t.MaxFPS", (float)cap);
@@ -3442,6 +3451,83 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
                 flat3d->pair_match_count = 0;
                 s_afr_pops = s_afr_missing = s_afr_ambiguous = s_afr_dups = s_afr_dropped = s_afr_slot_mismatch = 0;
             }
+        } else if (!p.afr_frame && flat3d_framegen_wants_native_eye_records()) {
+            // Native Stereo with frame generation requested: the view-offset hook
+            // pushes one draw record per eye per frame (deduplicated), keyed by
+            // the same clock as the pair lock. A present is scene-fresh only on
+            // an engine-frame change, and it is proven only by the records of
+            // BOTH eyes for its presenting frame; records are consumed only on
+            // such a change, so a present-only present (the engine skipped this
+            // tick / draw) can never eat the next frame's records. Records older
+            // than the presenting frame are dropped and move the drop serial.
+            static uint32_t s_native_drop_serial = 0; // never reset
+            static uint32_t s_native_fresh = 0;
+            static uint32_t s_native_po = 0;
+            static uint32_t s_native_proven = 0;
+            static uint32_t s_native_one_eye = 0;
+            static uint32_t s_native_missing = 0;
+            static uint32_t s_native_early = 0;
+            static uint32_t s_native_dropped = 0;
+            static uint32_t s_native_late = 0;
+            static uint32_t s_native_consumed = 0;
+            static bool s_native_have_consumed = false;
+            static auto s_native_last_diag = std::chrono::steady_clock::now();
+
+            const uint32_t presenting_frame = (uint32_t)m_render_frame_count;
+            uint8_t eyes = 0;
+            if (new_engine_frame) {
+                while (!flat3d->pair_second_fifo.empty() &&
+                       (int32_t)(flat3d->pair_second_fifo.front().frame - presenting_frame) < 0) {
+                    // A late repeat of a frame already consumed (a view offset
+                    // computed again after its present) loses nothing.
+                    if (s_native_have_consumed && flat3d->pair_second_fifo.front().frame == s_native_consumed) {
+                        ++s_native_late;
+                    } else {
+                        ++s_native_dropped;
+                        ++s_native_drop_serial;
+                    }
+                    flat3d->pair_second_fifo.pop_front();
+                }
+                while (!flat3d->pair_second_fifo.empty() && flat3d->pair_second_fifo.front().frame == presenting_frame) {
+                    eyes |= (uint8_t)(1u << ((flat3d->pair_second_fifo.front().flags >> 1) & 1u));
+                    flat3d->pair_second_fifo.pop_front();
+                }
+                if (eyes != 0) {
+                    s_native_consumed = presenting_frame;
+                    s_native_have_consumed = true;
+                }
+                ++s_native_fresh;
+                if (eyes == 0b11u) {
+                    ++s_native_proven;
+                } else if (eyes != 0) {
+                    ++s_native_one_eye;
+                } else {
+                    ++s_native_missing;
+                }
+            } else {
+                ++s_native_po;
+                // Diagnostic only: records of this presenting frame already waiting
+                // on a present-only present (the game thread is one draw ahead).
+                if (!flat3d->pair_second_fifo.empty() && flat3d->pair_second_fifo.front().frame == presenting_frame) {
+                    ++s_native_early;
+                }
+            }
+            p.afr_pair_record_valid = eyes == 0b11u;
+            p.afr_pair_drop_serial = s_native_drop_serial + flat3d->pair_overflow_count;
+
+            const auto now = std::chrono::steady_clock::now();
+            if (now - s_native_last_diag >= std::chrono::seconds(5)) {
+                s_native_last_diag = now;
+                spdlog::info("[Flat3D][native-eye] pushes={} fresh={} proven={} one_eye={} missing={} present_only={} "
+                             "early={} drops={} late={} fifo={}",
+                             flat3d->pair_push_count, s_native_fresh, s_native_proven, s_native_one_eye,
+                             s_native_missing, s_native_po, s_native_early, s_native_dropped, s_native_late,
+                             flat3d->pair_second_fifo.size());
+                flat3d->pair_push_count = 0;
+                flat3d->pair_match_count = 0;
+                s_native_fresh = s_native_po = s_native_proven = s_native_one_eye = s_native_missing = 0;
+                s_native_early = s_native_dropped = s_native_late = 0;
+            }
         } else if (!flat3d->pair_second_fifo.empty()) {
             flat3d->pair_second_fifo.clear(); // mode switched: drop stale records
         }
@@ -3495,6 +3581,67 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
                              flat3d->fg_probe_draws.exchange(0, std::memory_order_relaxed), probe_method);
                 s_probe_presents = 0;
                 s_probe_fresh = 0;
+            }
+        }
+    }
+
+    // Native frame generation: does a skipped tick / draw still present? The
+    // game thread counts the normal draws and the skips it executed while the
+    // skip ran (FFakeStereoRenderingHook); this side counts the presents. Judged
+    // per 2 s window that the skip ran throughout (SkipPresentMonitor): a game
+    // whose skips do not present is latched off for the session (no present-only
+    // frame, so frame generation could only halve the frame rate), with the
+    // status "This game does not present on skipped frames - use Synced
+    // Sequential or AFR". No other pacing takes over.
+    if (flat3d != nullptr && flat3d_framegen_wants_native_eye_records()) {
+        static vrmod::flat3d::framegen::SkipPresentMonitor s_monitor{};
+        static bool s_skipping = false;
+        static uint32_t s_presents = 0;
+        static auto s_window_start = std::chrono::steady_clock::now();
+        static auto s_last_verdict = vrmod::flat3d::framegen::SkipVerdict::MEASURING;
+        const bool skipping = flat3d_framegen_native_skip_wanted();
+        const auto now = std::chrono::steady_clock::now();
+
+        if (skipping != s_skipping) {
+            s_skipping = skipping;
+            s_presents = 0;
+            s_window_start = now;
+            flat3d->fg_native_draws.store(0, std::memory_order_relaxed);
+            flat3d->fg_native_skips.store(0, std::memory_order_relaxed);
+            if (!skipping) {
+                s_monitor.interrupt();
+            }
+        }
+
+        if (skipping) {
+            ++s_presents;
+            if (now - s_window_start >= std::chrono::seconds(2)) {
+                const auto draws = flat3d->fg_native_draws.exchange(0, std::memory_order_relaxed);
+                const auto skips = flat3d->fg_native_skips.exchange(0, std::memory_order_relaxed);
+                const auto verdict = s_monitor.on_window(s_presents, draws, skips);
+                spdlog::info("[Flat3D][native-skip] presents={} draws={} skipped={} method={} verdict={}", s_presents,
+                             draws, skips,
+                             get_synced_sequential_method() == SyncedSequentialMethod::SKIP_DRAW ? "skip-draw"
+                                                                                                 : "skip-tick",
+                             verdict == vrmod::flat3d::framegen::SkipVerdict::NO_PRESENT ? "no-present"
+                             : verdict == vrmod::flat3d::framegen::SkipVerdict::PRESENTS ? "presents"
+                                                                                         : "measuring");
+                if (verdict != s_last_verdict) {
+                    s_last_verdict = verdict;
+                    if (verdict == vrmod::flat3d::framegen::SkipVerdict::NO_PRESENT) {
+                        m_fg_native_no_present.store(true, std::memory_order_release);
+                        spdlog::warn("[Flat3D][framegen] Native frame generation off for this session: skipped "
+                                     "frames do not present in this game (presents={} draws={} skipped={}) - use "
+                                     "Synced Sequential or AFR",
+                                     s_presents, draws, skips);
+                    } else if (verdict == vrmod::flat3d::framegen::SkipVerdict::PRESENTS) {
+                        spdlog::info("[Flat3D][framegen] native: skipped frames present in this game (presents={} "
+                                     "draws={} skipped={})",
+                                     s_presents, draws, skips);
+                    }
+                }
+                s_presents = 0;
+                s_window_start = now;
             }
         }
     }
@@ -3970,7 +4117,27 @@ VR::Flat3DFrameGenBlock VR::flat3d_framegen_block() const {
         return FG_SCREENSHOT;
     }
 
+    // Native cadence, measured at runtime: a game whose skipped ticks / draws do
+    // not present has no present-only frame (session latch), and under the
+    // Native Stereo Fix the left eye's depth must be obtainable.
+    if (is_flat3d_framegen_native_cadence()) {
+        if (m_fg_native_no_present.load(std::memory_order_acquire)) {
+            return FG_NO_PRESENT_ON_SKIP;
+        }
+        if (is_native_stereo_fix_enabled()) {
+            const auto nsf = (Flat3DNsfLeftDepth)m_fg_nsf_left_depth.load(std::memory_order_acquire);
+            if (nsf != Flat3DNsfLeftDepth::CHECKING && nsf != Flat3DNsfLeftDepth::OK) {
+                return FG_NSF_LEFT_DEPTH;
+            }
+        }
+    }
+
     return FG_ARMED;
+}
+
+bool VR::flat3d_framegen_native_skip_wanted() const {
+    return is_flat3d_framegen_native_cadence() && flat3d_framegen_block() == FG_ARMED &&
+           m_d3d12.get_flat3d_framegen_native_ready();
 }
 
 VR::Flat3DFrameGenBlock VR::flat3d_framegen_block_before_game() const {
@@ -3997,11 +4164,12 @@ VR::Flat3DFrameGenBlock VR::flat3d_framegen_block_before_game() const {
 
     // Strict Synced Sequential (is_using_synchronized_afr() also covers AFW's
     // warmup / resolution-change windows and extreme-compat Native, which are
-    // not this cadence) or plain Alternating/AFR. AFW, including its warmup
-    // windows, stays off.
+    // not this cadence), plain Alternating/AFR, or Native Stereo (incl. the
+    // Native Stereo Fix layout). AFW, including its warmup windows, stays off.
     switch (m_rendering_method->value()) {
     case RenderingMethod::SYNCHRONIZED:
     case RenderingMethod::ALTERNATING:
+    case RenderingMethod::NATIVE_STEREO:
         break;
     case RenderingMethod::ALTERNATE_FRAMEWARP:
         return FG_METHOD_AFW;
@@ -4011,6 +4179,13 @@ VR::Flat3DFrameGenBlock VR::flat3d_framegen_block_before_game() const {
 
     if (m_extreme_compat_mode->value()) {
         return FG_EXTREME_COMPAT;
+    }
+
+    // Native Stereo Fix: the pooled depth at Present is the right eye (the
+    // capture pass renders last); the left eye's depth exists only between the
+    // two scene passes, and only the DSV Observer captures it there.
+    if (is_native_stereo_fix_enabled() && flat3d_depth_source() != FLAT3D_DEPTH_DSV_OBSERVER) {
+        return FG_NSF_DEPTH_SOURCE;
     }
 
     return FG_ARMED;
@@ -4036,10 +4211,35 @@ std::string VR::flat3d_framegen_status_reason() const {
         return "Unavailable for this session - " + backend;
     }
     case FG_METHOD_NATIVE:
-        return "Not supported with Native Stereo yet - Synchronized Sequential and Alternating/AFR only for now.";
+        return "Not supported with this rendering method.";
     case FG_METHOD_AFW:
-        return "Not supported with Alternate Frame Warping yet - Synchronized Sequential and Alternating/AFR "
-               "only for now.";
+        return "Not supported with Alternate Frame Warping yet - Native Stereo, Synchronized Sequential and "
+               "Alternating/AFR only for now.";
+    case FG_NO_PRESENT_ON_SKIP:
+        return "This game does not present on skipped frames - use Synced Sequential or AFR";
+    case FG_NSF_DEPTH_SOURCE:
+        return "Native Stereo Fix needs Depth Source = DSV Observer: the depth left at Present is the right eye's, "
+               "and only the DSV Observer captures the left eye's between the two scene passes.";
+    case FG_NSF_LEFT_DEPTH: {
+        const auto windows = m_fg_nsf_windows.load(std::memory_order_relaxed);
+        switch ((Flat3DNsfLeftDepth)m_fg_nsf_left_depth.load(std::memory_order_relaxed)) {
+        case Flat3DNsfLeftDepth::NO_CAPTURE:
+            return "Off - Native Stereo Fix: the DSV Observer has not captured any scene depth, so the left eye's "
+                   "depth cannot be obtained.";
+        case Flat3DNsfLeftDepth::PREVIOUS_FRAME_ONLY:
+            return "Off - Native Stereo Fix: the DSV Observer only sees the previous frame's depth in this title (no "
+                   "same-frame depth windows), so the left eye's depth between the two passes cannot be captured.";
+        case Flat3DNsfLeftDepth::ODD_WINDOWS:
+            return "Off - Native Stereo Fix: " + std::to_string(windows) +
+                   " same-frame depth windows per frame, an odd count - the two scene passes cannot be told apart, "
+                   "so the left eye's depth cannot be captured.";
+        case Flat3DNsfLeftDepth::UNSTABLE:
+            return "Off - Native Stereo Fix: the number of depth windows changes from frame to frame (" +
+                   std::to_string(windows) + " last) - the left eye's depth cannot be split from the right eye's.";
+        default:
+            return "Off - Native Stereo Fix: the left eye's depth cannot be obtained.";
+        }
+    }
     case FG_EXTREME_COMPAT:
         return "Not supported with Extreme Compatibility Mode yet.";
     case FG_GAME_FRAMEGEN: {
@@ -4083,7 +4283,7 @@ const char* VR::flat3d_framegen_method_tag() const {
     case RenderingMethod::ALTERNATE_FRAMEWARP:
         return "afw";
     default:
-        return "native";
+        return is_native_stereo_fix_enabled() ? "native-fix" : "native";
     }
 }
 
@@ -4367,7 +4567,11 @@ void VR::on_draw_sidebar_flat3d() {
                           "WibbleWobble). Native Stereo presents every 2nd refresh; AFR/Synced/AFW\n"
                           "present every refresh (one eye each). Paced on the display's vblank even\n"
                           "while the 3D app covers the game window, with t.MaxFPS uncapped - use\n"
-                          "this if you see a stutter every few minutes with those outputs.");
+                          "this if you see a stutter every few minutes with those outputs.\n"
+                          "Native Stereo + Frame Generation: No-Tear Fast and Use In-Game Setting\n"
+                          "present at interval 1 (t.MaxFPS uncapped) while it runs - the generated\n"
+                          "and the real pair are submitted back to back and need the display to\n"
+                          "space them.");
     }
 
     // Frame Generation: usable under DX12 when the FSR runtime sits next to the
@@ -4394,11 +4598,14 @@ void VR::on_draw_sidebar_flat3d() {
                               "Synchronized Sequential: the game runs at HALF the pair rate and latency\n"
                               "rises by about one pair interval. Alternating/AFR: every present shows a\n"
                               "time-matched pair (one eye generated) instead of a fresh and a stale eye,\n"
-                              "one engine frame late. Synchronized Sequential and Alternating/AFR only\n"
-                              "for now, DX12 only. Moving objects use the game's DLSS or UE velocity\n"
-                              "motion vectors while the Ghosting Fix is active, camera motion otherwise.\n"
-                              "The game's own frame generation is switched off while this runs. VSync\n"
-                              "Override keeps its meaning: No-Tear Fast caps the game at 1x refresh.");
+                              "one engine frame late. Native Stereo (incl. Native Stereo Fix): the game\n"
+                              "skips every other tick or draw (Synced Sequential Method picks which) and\n"
+                              "the presents alternate between a generated pair and the real one, one\n"
+                              "engine frame late. Not with AFW yet, DX12 only. Moving objects use the\n"
+                              "game's DLSS or UE velocity motion vectors (AFR / Synced: while the\n"
+                              "Ghosting Fix is active), camera motion otherwise. The game's own frame\n"
+                              "generation is switched off while this runs. VSync Override keeps its\n"
+                              "meaning: No-Tear Fast caps the game at 1x refresh (Native: interval 1).");
         }
 
         if (const auto reason = flat3d_framegen_status_reason(); !reason.empty()) {
@@ -4420,6 +4627,20 @@ void VR::on_draw_sidebar_flat3d() {
             }
             ImGui::TextDisabled("Last 5 s: %u generated, %u real | %.0f MB per eye", st.generated, st.real,
                                 (double)st.memory_per_eye / (1024.0 * 1024.0));
+            if (is_flat3d_framegen_native_cadence()) {
+                if (flat3d_framegen_native_pacing()) {
+                    text_disabled_wrapped("The game runs at half the pair rate: every other tick / draw is skipped "
+                                          "and its present shows the real pair.");
+                    if (m_flat3d_vsync->value() == 2) {
+                        text_disabled_wrapped("No-Tear Fast presents at interval 1 here, with t.MaxFPS uncapped: the "
+                                              "generated and the real pair are submitted back to back, so interval 0 "
+                                              "would discard the generated one.");
+                    } else if (m_flat3d_vsync->value() == 0) {
+                        text_disabled_wrapped("Use In-Game Setting presents at interval 1 here: the generated and the "
+                                              "real pair are submitted back to back and must be spaced by the display.");
+                    }
+                }
+            }
         }
     }
 
@@ -5074,6 +5295,18 @@ void VR::on_draw_sidebar_flat3d() {
                     "draw, per the Synced Sequential Method setting) with no redraw, so the\n"
                     "game runs at half its frame rate, and logs a [Flat3D][framegen-probe]\n"
                     "line every 5 seconds showing whether the skipped frames still present.\n"
+                    "Leave off.");
+            }
+        }
+        if (m_flat3d_framegen_nsf_left_probe->should_draw_option()) {
+            m_flat3d_framegen_nsf_left_probe->draw("Frame Gen NSF Left Depth Probe");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "Debug, Native Stereo Fix + Frame Generation + DSV Observer depth.\n"
+                    "The crosshair / auto-convergence depth readback samples the LEFT eye's\n"
+                    "depth copy (taken between the two scene passes) instead of the right\n"
+                    "eye's. With the reticle on a near object, the [Flat3D][depth-sample] line\n"
+                    "should show eye=L and the near depth under probe aim= (not mirror=).\n"
                     "Leave off.");
             }
         }

@@ -140,6 +140,10 @@ struct Flat3DFrameParams {
     // between two pairs means the record chain between them broke.
     uint32_t afr_pair_drop_serial{0};
     bool native_stereo_layout{false}; // native-stereo-fix: sample left half
+    // Which eye the bound scene depth is when the caller knows better than the
+    // layout rule in sampled_eye_dir (+1 = left, -1 = right, 0 = derive). Only the
+    // frame generation NSF left-depth probe sets it.
+    int8_t depth_eye_override{0};
     // AFW: the engine rendered one eye (the afr_left_eye half of the double-wide)
     // and the OTHER eye is supplied as a discrete warped texture (via right_eye_src,
     // arriving in ALL_SHADER_RESOURCE state). Both eyes are refreshed this frame.
@@ -357,6 +361,9 @@ struct Flat3DDepthAim {
 // params.eye_swap must NOT enter this - it is an output-LAYOUT swap applied in
 // the repack shader and says nothing about which eye the engine drew.
 inline float sampled_eye_dir(const Flat3DFrameParams& params, bool depth_is_double_wide) {
+    if (params.depth_eye_override != 0) {
+        return params.depth_eye_override > 0 ? 1.0f : -1.0f;
+    }
     if (depth_is_double_wide) {
         return 1.0f; // we copy / sample the LEFT half
     }

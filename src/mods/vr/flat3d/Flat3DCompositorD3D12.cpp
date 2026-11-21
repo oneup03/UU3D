@@ -171,6 +171,15 @@ struct Flat3DCompositorD3D12::FrameGen {
     uint32_t afr_crosscheck{0};  // AFR shows cancelled by the scene-frame cross-check
     uint32_t tier_count[3][2]{}; // dispatches per MotionTier per eye (5 s window)
 
+    // Native cadence: may the skip run (inputs of both eyes there long enough),
+    // the reason it may not (static string), and the 5 s window of present kinds.
+    framegen::NativeHealth native_health{};
+    const char* native_missing{""};
+    uint32_t native_fresh{0};       // scene-fresh presents
+    uint32_t native_po{0};          // present-only presents
+    uint32_t native_no_records{0};  // engine-frame change without both eyes' draw records
+    uint32_t native_held_ui{0};     // present-only presents that bound the held UI copy
+
     // Motion vector tier of each eye's last dispatch (0xff = none yet), the
     // census key last logged per eye, and why the higher tiers were not used
     // at that dispatch (static strings, UI note).
@@ -182,7 +191,11 @@ struct Flat3DCompositorD3D12::FrameGen {
     uint8_t published_tier[2]{0xfe, 0xfe};
 
     // Coarse state for the status line and the transition log.
-    enum class State : uint8_t { OFF = 0, PROVING, GENERATING, NO_PAIR, NO_RECORD, NO_DEPTH, NO_CAMERA, DISPATCH_FAIL };
+    enum class State : uint8_t {
+        OFF = 0, PROVING, GENERATING, NO_PAIR, NO_RECORD, NO_DEPTH, NO_CAMERA, DISPATCH_FAIL,
+        NATIVE_WAIT, // Native: the skip is not running yet (inputs not ready, see native_missing)
+        NATIVE_CADENCE, // Native: skip running, the fresh / present-only alternation is not proven right now
+    };
     State state{State::OFF};
     State logged_state{State::OFF};
     std::chrono::steady_clock::time_point last_state_log{};
@@ -230,6 +243,11 @@ struct Flat3DCompositorD3D12::FrameGen {
             return "idle - no camera record for this frame";
         case State::DISPATCH_FAIL:
             return "idle - FSR refused the dispatch (see log)";
+        case State::NATIVE_WAIT:
+            return "full rate - checking that both eyes have depth, camera and draw records before the game runs at "
+                   "half rate";
+        case State::NATIVE_CADENCE:
+            return "idle - the scene-fresh / present-only alternation is not proven (see the native-fg log line)";
         default:
             return "off";
         }
@@ -1236,17 +1254,8 @@ void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, ID3D12R
                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
             // Snapshot cur UI as next frame's reference (pre-clear).
-            constexpr auto kUiState =
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            barrier(cmd, ui_tex, kUiState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            barrier(cmd, m_hud_prev_ui.Get(),
-                    m_hud_prev_valid ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_COPY_DEST);
-            cmd->CopyResource(m_hud_prev_ui.Get(), ui_tex);
-            barrier(cmd, m_hud_prev_ui.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            barrier(cmd, ui_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, kUiState);
+            snapshot_ui(cmd, ui_tex);
 
-            m_hud_prev_valid = true;
             m_mask_idx = new_idx;
             classification_ok = true;
         }
@@ -1430,6 +1439,50 @@ void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, ID3D12R
     if (m_hud_mode_effective == 1 && (!m_have_depth_srv || !classification_ok)) {
         m_hud_mode_effective = 0;
     }
+}
+
+bool Flat3DCompositorD3D12::snapshot_ui(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui_tex) {
+    if (ui_tex == nullptr) {
+        return false;
+    }
+
+    // Same allocation rule as the HUD classification (it shares this copy).
+    const auto ui_desc = ui_tex->GetDesc();
+    if (m_hud_prev_ui == nullptr || m_hud_prev_w != ui_desc.Width || m_hud_prev_h != ui_desc.Height ||
+        m_hud_prev_fmt != ui_desc.Format) {
+        m_hud_prev_ui.Reset();
+        m_hud_prev_valid = false;
+        m_ui_hold_valid = false;
+
+        D3D12_HEAP_PROPERTIES props{};
+        props.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+        auto prev_desc = ui_desc;
+        prev_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        if (FAILED(m_device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &prev_desc,
+                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                     IID_PPV_ARGS(&m_hud_prev_ui)))) {
+            m_hud_prev_ui.Reset();
+            return false;
+        }
+        m_hud_prev_w = ui_desc.Width;
+        m_hud_prev_h = (uint32_t)ui_desc.Height;
+        m_hud_prev_fmt = ui_desc.Format;
+    }
+
+    constexpr auto kUiState =
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    barrier(cmd, ui_tex, kUiState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    barrier(cmd, m_hud_prev_ui.Get(),
+            m_hud_prev_valid ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_DEST);
+    cmd->CopyResource(m_hud_prev_ui.Get(), ui_tex);
+    barrier(cmd, m_hud_prev_ui.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    barrier(cmd, ui_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, kUiState);
+
+    m_hud_prev_valid = true;
+    return true;
 }
 
 void Flat3DCompositorD3D12::coverage(ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12Resource* ui_tex,
@@ -1651,9 +1704,10 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
     const bool framegen_ran = framegen_begin(framegen, slot);
     uint32_t framegen_alpha_mask = 0;
     uint32_t eye_refresh_mask = 0;
+    PresentKind present_kind = PresentKind::REAL;
     if (framegen_ran) {
         eye_refresh_mask = framegen_present(cmd, slot, double_wide, right_eye_src, params, *framegen,
-                                            framegen_alpha_mask);
+                                            framegen_alpha_mask, present_kind);
     } else {
         ID3D12Resource* const eye_targets[2]{m_eye_tex[0].Get(), m_eye_tex[1].Get()};
         eye_refresh_mask = ingest_scene(cmd, double_wide, right_eye_src, params, eye_targets,
@@ -1676,8 +1730,25 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         framegen_force_alpha(cmd, framegen_alpha_mask);
     }
 
-    const auto ui = bind_ui_inputs(cmd, slot, ui_tex, menu_tex, scene_depth, params);
-    classify_hud(cmd, ui_tex, scene_depth, params);
+    // Native frame generation, present-only present (the engine skipped this
+    // tick / draw): canvas / AHUD UI was not redrawn, so the UI layer is the copy
+    // held from the last scene-fresh present, and HUD classification + coverage
+    // are skipped (their inputs did not change). Slate may have drawn into the
+    // live target meanwhile; that cannot be told apart from a partial frame, so
+    // it is held too (and cleared below as always).
+    const bool present_only = present_kind == PresentKind::PRESENT_ONLY;
+    ID3D12Resource* const ui_layer = present_only ? (m_ui_hold_valid ? m_hud_prev_ui.Get() : nullptr) : ui_tex;
+    const auto ui = bind_ui_inputs(cmd, slot, ui_layer, menu_tex, scene_depth, params);
+    if (!present_only) {
+        classify_hud(cmd, ui_tex, scene_depth, params);
+        // Native frame generation: keep this UI for the present-only present
+        // after it (mode 1's classification already made the same copy).
+        if (framegen_ran && framegen->native) {
+            m_ui_hold_valid = ui_tex != nullptr && (m_hud_mode_effective == 1 || snapshot_ui(cmd, ui_tex));
+        }
+    } else if (m_fg != nullptr && m_ui_hold_valid) {
+        ++m_fg->native_held_ui;
+    }
 
     // 3D-screenshot capture: record which eyes are refreshed this present
     // (record_overlays below hides the UEVR menu while m_ss_active).
@@ -1688,7 +1759,9 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
 
     record_overlays(cmd, ui.have_ui, ui.have_menu, params, eye_refresh_mask);
 
-    coverage(cmd, slot, ui_tex, params);
+    if (!present_only) {
+        coverage(cmd, slot, ui_tex, params);
+    }
     clear_ui(cmd, ui_tex, params);
     output_pair(cmd, backbuffer, out_w, out_h, hwnd, params);
 
@@ -2075,6 +2148,14 @@ bool Flat3DCompositorD3D12::framegen_begin(const FrameGenInput* in, uint32_t slo
             fg.backend.request_reset(-1);
         }
 
+        // Native: the skip stops with the disarm (VR's predicate also reads the
+        // armed state; this makes a re-arm measure the inputs again).
+        if (fg.native_health.ready() || m_fg_native_ready.load(std::memory_order_relaxed)) {
+            fg.native_health.reset();
+            m_fg_native_ready.store(false, std::memory_order_release);
+        }
+        m_ui_hold_valid = false;
+
         // Disarmed for a while (option off, method switch, latched error): hand
         // the memory back. The GPU-idle wait happens once.
         if (fg.resources && now - fg.inactive_since >= std::chrono::seconds(5)) {
@@ -2252,10 +2333,14 @@ struct MotionPick {
     const char* vel_why{""};
 };
 
-void framegen_pick_motion(const Flat3DCompositorD3D12::FrameGenInput& in, uint32_t frame, MotionPick& p) {
+// eye: Native only (-1 otherwise) - the view whose DLSS capture is used, and the
+// half of a both-views UE velocity capture that is cropped.
+void framegen_pick_motion(const Flat3DCompositorD3D12::FrameGenInput& in, uint32_t frame, MotionPick& p,
+                          int eye = -1) {
     p = MotionPick{};
     // Object span: UE's previous object transform is one ENGINE frame old, the
-    // eye's history two under AFR (see Flat3DFrameGenInputs.hpp).
+    // eye's history two under AFR, one under Synced and Native (see
+    // Flat3DFrameGenInputs.hpp).
     const float span = in.afr ? 2.0f : 1.0f;
 
     if (!in.mv_tiers_allowed) {
@@ -2278,7 +2363,9 @@ void framegen_pick_motion(const Flat3DCompositorD3D12::FrameGenInput& in, uint32
         p.input.object_span = span;
     };
 
-    if (framegen::dlss_mv_ring().find(frame, p.keep)) {
+    // Native: the DLSS evaluate of this eye's view (keyed by the view, never by
+    // parity); the other methods have one evaluate per frame.
+    if (framegen::dlss_mv_ring().find(frame, p.keep, in.native ? eye : -1)) {
         use(framegen::MotionTier::DLSS_INPUTS);
         p.dlss_why = "used";
         p.vel_why = "not needed (DLSS motion vectors)";
@@ -2286,12 +2373,19 @@ void framegen_pick_motion(const Flat3DCompositorD3D12::FrameGenInput& in, uint32
     }
 
     const auto ds = framegen::dlss_mv_ring().stats();
-    p.dlss_why = ds.captures != 0 ? "no DLSS motion vectors for this frame"
+    p.dlss_why = ds.captures != 0 ? (in.native ? "no DLSS motion vectors of this view for this frame"
+                                               : "no DLSS motion vectors for this frame")
                : ds.refused != 0  ? "DLSS motion vectors refused (unsupported format or region)"
                                   : "no DLSS motion vectors seen (DLSS off, or the game does not use it)";
 
     if (framegen::velocity_ring().find(frame, p.keep)) {
         use(framegen::MotionTier::UE_VELOCITY);
+        // Native double-wide: the capture holds both views; this eye's half.
+        if (in.native && !in.nsf && eye >= 0 && p.keep.w >= 2) {
+            const uint32_t half = p.keep.w / 2;
+            p.input.x = eye == 0 ? 0 : half;
+            p.input.w = half;
+        }
         p.vel_why = "used";
         return;
     }
@@ -2308,11 +2402,22 @@ void framegen_pick_motion(const Flat3DCompositorD3D12::FrameGenInput& in, uint32
 uint32_t Flat3DCompositorD3D12::framegen_present(ID3D12GraphicsCommandList* cmd, uint32_t slot,
                                                  ID3D12Resource* double_wide, ID3D12Resource* right_eye_src,
                                                  const Flat3DFrameParams& params, const FrameGenInput& in,
-                                                 uint32_t& alpha_fix_mask) {
+                                                 uint32_t& alpha_fix_mask, PresentKind& kind) {
+    if (in.native) {
+        return framegen_present_native(cmd, slot, double_wide, right_eye_src, params, in, alpha_fix_mask, kind);
+    }
+
     auto& fg = *m_fg;
     constexpr auto kRest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     alpha_fix_mask = 0;
+    kind = PresentKind::REAL;
     const uint32_t frame = params.presenting_frame;
+
+    // Left the Native cadence while armed (method switch): its skip stops.
+    if (fg.native_health.ready() || m_fg_native_ready.load(std::memory_order_relaxed)) {
+        fg.native_health.reset();
+        m_fg_native_ready.store(false, std::memory_order_release);
+    }
 
     // 1. Ingest into the HUD-less scene pair (rests in PSR). The pair lock is the
     // unchanged ingest_scene(): the pair-first stash still lands in m_pair_pending.
@@ -2521,6 +2626,7 @@ uint32_t Flat3DCompositorD3D12::framegen_present(ID3D12GraphicsCommandList* cmd,
         alpha_fix_mask = show;
         fg.last_shown_generated = true;
         ++fg.shown_gen;
+        kind = PresentKind::GENERATED;
     } else if (in.debug_show == 1 && fg.last_shown_generated) {
         // Hold: m_eye_tex still has the generated pair with its overlays, so a
         // null source with no overlay bake re-presents it bit-identically.
@@ -2530,6 +2636,297 @@ uint32_t Flat3DCompositorD3D12::framegen_present(ID3D12GraphicsCommandList* cmd,
         // The real pair (AFR: fresh + stale, as without frame generation); an eye
         // with no scene copy yet (first armed presents) keeps the image m_eye_tex
         // already holds, without a re-bake.
+        for (int e = 0; e < 2; ++e) {
+            src[e] = m_scene_frame[e] >= 0 ? scene[e] : nullptr;
+        }
+        fg.last_shown_generated = false;
+        ++fg.shown_real;
+    }
+
+    return assemble_present_pair(cmd, src);
+}
+
+namespace {
+// Native: eye's rectangle inside the shared depth source. A per-view rectangle
+// the source reported (DLSS input depth subrect of that view) wins when it fits;
+// otherwise a double-wide shaped depth (at least twice the eye width, or twice
+// the eye aspect at any screen percentage) holds the left view in its left half
+// and the right view in its right half; anything else is the eye itself (the
+// single-width depth of one view: NSF).
+void framegen_native_depth_rect(const D3D12_RESOURCE_DESC& dd, const uint32_t (&rect)[4], int eye, uint32_t eye_w,
+                                uint32_t eye_h, framegen::DepthSource& ds) {
+    if (rect[2] != 0 && rect[3] != 0 && (uint64_t)rect[0] + rect[2] <= dd.Width && rect[1] + rect[3] <= dd.Height) {
+        ds.x = rect[0];
+        ds.y = rect[1];
+        ds.w = rect[2];
+        ds.h = rect[3];
+        return;
+    }
+
+    const double eye_aspect = eye_h != 0 ? (double)eye_w / (double)eye_h : 0.0;
+    const double aspect = dd.Height != 0 ? (double)dd.Width / (double)dd.Height : 0.0;
+    const bool double_wide = dd.Width >= (uint64_t)eye_w * 2 ||
+                             (eye_aspect > 0.0 && std::fabs(aspect - 2.0 * eye_aspect) <= 0.03 * 2.0 * eye_aspect);
+    if (double_wide) {
+        const uint32_t half = (uint32_t)(dd.Width / 2);
+        ds.x = eye == 0 ? 0 : half;
+        ds.y = 0;
+        ds.w = half;
+        ds.h = dd.Height;
+    }
+}
+
+// Whether a depth source is double-wide shaped for the eye size (Native needs
+// one that holds both views, or one depth per eye).
+bool framegen_depth_is_double_wide(const D3D12_RESOURCE_DESC& dd, uint32_t eye_w, uint32_t eye_h) {
+    const double eye_aspect = eye_h != 0 ? (double)eye_w / (double)eye_h : 0.0;
+    const double aspect = dd.Height != 0 ? (double)dd.Width / (double)dd.Height : 0.0;
+    return dd.Width >= (uint64_t)eye_w * 2 ||
+           (eye_aspect > 0.0 && std::fabs(aspect - 2.0 * eye_aspect) <= 0.03 * 2.0 * eye_aspect);
+}
+} // namespace
+
+uint32_t Flat3DCompositorD3D12::framegen_present_native(ID3D12GraphicsCommandList* cmd, uint32_t slot,
+                                                        ID3D12Resource* double_wide, ID3D12Resource* right_eye_src,
+                                                        const Flat3DFrameParams& params, const FrameGenInput& in,
+                                                        uint32_t& alpha_fix_mask, PresentKind& kind) {
+    auto& fg = *m_fg;
+    constexpr auto kRest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    alpha_fix_mask = 0;
+    const uint32_t frame = params.presenting_frame;
+    ID3D12Resource* const scene[2]{m_scene_tex[0].Get(), m_scene_tex[1].Get()};
+
+    // 1. Scene-fresh vs present-only, from the measured evidence set in
+    // VR::build_flat3d_frame_params: an engine-frame change carries the scene
+    // (fresh), no change = the engine skipped this tick / draw (present-only).
+    // Both eyes' draw records (afr_pair_record_valid) prove a fresh frame. Only a
+    // fresh present ingests; a present-only one shows the HUD-less scene cache.
+    const bool fresh = params.new_engine_frame;
+    uint32_t refresh = 0;
+    if (fresh) {
+        refresh = ingest_scene(cmd, double_wide, right_eye_src, params, scene, kRest);
+        // NSF without its capture target: the right half of the double-wide is
+        // not the right eye (the plain path shows that too) - not evidence.
+        if (in.nsf && right_eye_src == nullptr) {
+            refresh &= 0b01u;
+        }
+        for (int e = 0; e < 2; ++e) {
+            if ((refresh & (1u << e)) != 0) {
+                m_scene_frame[e] = (int64_t)frame;
+            }
+        }
+        ++fg.native_fresh;
+        if (!params.afr_pair_record_valid) {
+            ++fg.native_no_records;
+        }
+    } else {
+        ++fg.native_po;
+    }
+
+    // 2. Inputs of both eyes for this frame (the skip's health): draw records,
+    // trusted depth (NSF: both passes' captures), camera records of both eyes.
+    bool inputs_ok = false;
+    if (fresh) {
+        const char* missing = "";
+        framegen::CameraRecord cam{};
+        if (!params.afr_pair_record_valid) {
+            missing = "no draw records of both eyes for this frame";
+        } else if (refresh != 0b11u) {
+            missing = "the right eye's scene-capture target is missing (Native Stereo Fix)";
+        } else if (in.depth == nullptr || !in.depth_trusted) {
+            missing = in.depth_name;
+        } else if (in.nsf && (in.depth_left == nullptr || !in.depth_left_trusted)) {
+            missing = "no left-eye depth capture for this frame (Native Stereo Fix)";
+        } else if (!in.nsf && !framegen_depth_is_double_wide(in.depth->GetDesc(), m_eye_w, m_eye_h) &&
+                   in.depth_rect_eye[1][2] == 0) {
+            missing = "the depth source holds one view only (not double-wide)";
+        } else if (!framegen::camera_ring().find(frame, 0, cam) || !framegen::camera_ring().find(frame, 1, cam)) {
+            missing = "no camera record of both eyes for this frame";
+        } else {
+            inputs_ok = true;
+        }
+        fg.native_missing = missing;
+    }
+
+    // 3. Schedule.
+    framegen::PresentInput pin{};
+    pin.method = framegen::Method::NATIVE;
+    pin.armed = true;
+    pin.cadence_on = in.cadence_on;
+    pin.record_valid = params.afr_pair_record_valid;
+    pin.new_engine_frame = fresh;
+    pin.presenting_frame = frame;
+    pin.drop_serial = params.afr_pair_drop_serial;
+    pin.refresh_mask = refresh;
+    const auto d = fg.scheduler.on_present(pin);
+
+    uint8_t show = d.show_generated;
+    bool failed = false;
+
+    // A dispatch without its inputs must not run (the health above also stops
+    // the skip after a while).
+    if (d.dispatch != 0 && !inputs_ok) {
+        if (in.depth == nullptr || !in.depth_trusted || (in.nsf && !in.depth_left_trusted)) {
+            ++fg.no_depth;
+            fg.state = FrameGen::State::NO_DEPTH;
+        } else {
+            ++fg.no_camera;
+            fg.state = FrameGen::State::NO_CAMERA;
+        }
+        failed = true;
+    }
+
+    const auto log_census = [&](int eye, uint8_t tier, const MotionPick& p) {
+        fg.why_dlss[eye] = p.dlss_why;
+        fg.why_vel[eye] = p.vel_why;
+        const uintptr_t key = (uintptr_t)p.dlss_why * 31u + (uintptr_t)p.vel_why * 7u + tier + 1u;
+        const auto now = std::chrono::steady_clock::now();
+        if (key != fg.census_key[eye] &&
+            (fg.census_key[eye] == 0 || now - fg.census_logged[eye] >= std::chrono::seconds(2))) {
+            fg.census_key[eye] = key;
+            fg.census_logged[eye] = now;
+            spdlog::info("[Flat3D][framegen] mv census: eye={} frame={} cadence=native tier={} | dlss: {} | "
+                         "ue-velocity: {}",
+                         eye == 0 ? "L" : "R", frame, FrameGen::tier_tag(tier), p.dlss_why, p.vel_why);
+        }
+    };
+
+    // 4. Resolve + dispatch both eyes on this command list (one engine frame of
+    // history each: the same eye's previous fresh frame).
+    if (d.dispatch != 0 && !failed) {
+        const bool timed = fg.ts_heap != nullptr && fg.ts_readback != nullptr;
+        if (timed) {
+            cmd->EndQuery(fg.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
+        }
+
+        for (int e = 0; e < 2 && !failed; ++e) {
+            const uint8_t bit = (uint8_t)(1u << e);
+            if ((d.dispatch & bit) == 0) {
+                continue;
+            }
+
+            framegen::DepthSource ds{};
+            const bool left_capture = in.nsf && e == 0;
+            ds.texture = left_capture ? in.depth_left : in.depth;
+            ds.state = left_capture ? in.depth_left_state : in.depth_state;
+            ds.reversed_z = true;
+            if (!in.nsf) {
+                framegen_native_depth_rect(in.depth->GetDesc(), in.depth_rect_eye[e], e, m_eye_w, m_eye_h, ds);
+            }
+
+            // Motion vectors of this eye's view (DLSS per view > UE velocity half >
+            // camera). NSF right eye: camera only (in.mv_tier_eyes).
+            MotionPick pick{};
+            if ((in.mv_tier_eyes & bit) != 0) {
+                framegen_pick_motion(in, frame, pick, e);
+            } else {
+                pick.dlss_why = in.mv_masked_why;
+                pick.vel_why = in.mv_masked_why;
+            }
+
+            framegen::EyeInputs inputs{};
+            if (!fg.resolver.resolve_eye(cmd, e, frame, ds, m_eye_w, m_eye_h, inputs,
+                                         pick.input.tier != framegen::MotionTier::CAMERA_ONLY ? &pick.input : nullptr)) {
+                ++fg.no_camera;
+                fg.state = FrameGen::State::NO_CAMERA;
+                failed = true;
+                break;
+            }
+
+            const uint8_t tier = (uint8_t)inputs.tier;
+            const bool tier_restart = fg.eye_tier[e] != 0xff && fg.eye_tier[e] != tier && (d.reset & bit) == 0;
+            log_census(e, tier, pick);
+
+            if (!fg.backend.dispatch_eye(cmd, e, scene[e], kRest, m_gen_tex[e].Get(), kRest, inputs,
+                                         (d.reset & bit) != 0 || tier_restart)) {
+                fg.resolver.reset_eye(e);
+                ++fg.dispatch_fail;
+                fg.state = FrameGen::State::DISPATCH_FAIL;
+                failed = true;
+                break;
+            }
+
+            fg.eye_tier[e] = tier;
+            if (tier < 3) {
+                ++fg.tier_count[tier][e];
+            }
+
+            // The interpolator restarted this eye on its own (camera jump, tier
+            // change): the pair of this present shows real (both eyes are shown
+            // from one time, never one generated beside one real).
+            if (fg.backend.last_dispatch_was_reset(e) && (d.reset & bit) == 0) {
+                fg.scheduler.on_history_restarted(e);
+                if (tier_restart) {
+                    ++fg.tier_restarts;
+                } else {
+                    ++fg.history_restarts;
+                }
+                show = 0;
+            }
+        }
+
+        if (timed) {
+            cmd->EndQuery(fg.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
+            cmd->ResolveQueryData(fg.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, fg.ts_readback.Get(),
+                                  (uint64_t)slot * 16);
+            fg.ts_written[slot] = !failed;
+        }
+    }
+
+    if (failed) {
+        // The two eyes of a Native pair are one history: both go.
+        fg.scheduler.on_dispatch_failed();
+        fg.resolver.reset_eye(-1);
+        show = 0;
+    } else if (fresh) {
+        fg.state = !in.cadence_on   ? FrameGen::State::NATIVE_WAIT
+                 : show != 0        ? FrameGen::State::GENERATING
+                 : d.dispatch != 0  ? FrameGen::State::PROVING
+                                    : FrameGen::State::NATIVE_CADENCE;
+    }
+
+    // 5. The skip's health (fresh presents only; present-only frames carry no
+    // new inputs).
+    if (fresh) {
+        const bool was = fg.native_health.ready();
+        const bool ready = fg.native_health.on_fresh(inputs_ok, show != 0, in.cadence_on);
+        if (ready != was) {
+            if (ready) {
+                spdlog::info("[Flat3D][framegen] native: inputs of both eyes ready - the engine skips every other "
+                             "tick / draw now");
+            } else {
+                spdlog::warn("[Flat3D][framegen] native: {} - back to full rate (needs {} clean frames to retry)",
+                             fg.native_health.last_drop_idle() ? "no generated pair for a while" : fg.native_missing,
+                             fg.native_health.need());
+            }
+        }
+        m_fg_native_ready.store(ready, std::memory_order_release);
+    }
+
+    // 6. The pair to show: the generated pair on a proven fresh present, the real
+    // pair (scene cache) otherwise - which is every present-only present.
+    // Debug: 2 = real frames only, 1 = generated frames only (held over the
+    // present-only present after it).
+    if (in.debug_show == 2) {
+        show = 0;
+    }
+
+    kind = fresh ? PresentKind::REAL : PresentKind::PRESENT_ONLY;
+    ID3D12Resource* src[2]{};
+    if (show != 0) {
+        for (int e = 0; e < 2; ++e) {
+            src[e] = m_gen_tex[e].Get();
+        }
+        alpha_fix_mask = 0b11;
+        fg.last_shown_generated = true;
+        ++fg.shown_gen;
+        kind = PresentKind::GENERATED;
+    } else if (in.debug_show == 1 && fg.last_shown_generated && !fresh) {
+        // m_eye_tex still holds the generated pair with its overlays: null
+        // sources and no overlay bake re-present it bit-identically.
+        fg.last_shown_generated = false;
+        ++fg.shown_gen;
+    } else {
         for (int e = 0; e < 2; ++e) {
             src[e] = m_scene_frame[e] >= 0 ? scene[e] : nullptr;
         }
@@ -2612,6 +3009,17 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                          fg.tier_restarts, fg.afr_crosscheck, fg.resolver.status());
         }
 
+        // Native cadence: scene-fresh vs present-only presents (they alternate
+        // while the skip runs), fresh frames without both eyes' draw records,
+        // present-only presents that bound the held UI, and the skip's health.
+        if (in.native && (fg.native_fresh != 0 || fg.native_po != 0)) {
+            spdlog::info("[Flat3D][native-fg] fresh={} present_only={} no_records={} held_ui={} cadence={} ready={} "
+                         "need={} missing={}",
+                         fg.native_fresh, fg.native_po, fg.native_no_records, fg.native_held_ui,
+                         in.cadence_on ? "on" : "off", fg.native_health.ready() ? "yes" : "no",
+                         fg.native_health.need(), fg.native_missing[0] != '\0' ? fg.native_missing : "-");
+        }
+
         // Motion capture health (DLSS copies per frame, UE velocity census).
         if (fg.active) {
             const auto dl = framegen::dlss_mv_ring().stats();
@@ -2641,6 +3049,10 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         fg.tier_restarts = 0;
         fg.no_record = 0;
         fg.afr_crosscheck = 0;
+        fg.native_fresh = 0;
+        fg.native_po = 0;
+        fg.native_no_records = 0;
+        fg.native_held_ui = 0;
         memset(fg.tier_count, 0, sizeof(fg.tier_count));
         fg.disp_ms_sum = 0.0;
         fg.disp_samples = 0;
@@ -2655,6 +3067,9 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         fg.published_tier[1] = fg.eye_tier[1];
         m_fg_status.active = fg.active;
         m_fg_status.state = FrameGen::state_text(fg.active ? fg.state : FrameGen::State::OFF);
+        if (fg.active && fg.state == FrameGen::State::NATIVE_WAIT && fg.native_missing[0] != '\0') {
+            m_fg_status.state += std::string{" - missing: "} + fg.native_missing;
+        }
         m_fg_status.depth = in.depth_name;
         m_fg_status.mv = std::string{"L: "} + FrameGen::tier_text(fg.eye_tier[0]) + ", R: " +
                          FrameGen::tier_text(fg.eye_tier[1]);

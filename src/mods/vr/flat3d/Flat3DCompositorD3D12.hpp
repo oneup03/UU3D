@@ -51,10 +51,10 @@ public:
     template <typename T> using ComPtr = Microsoft::WRL::ComPtr<T>;
 
     // Which pair a present shows. Only REAL occurs while frame generation is off;
-    // GENERATED (the interpolated pair in m_gen_tex) and PRESENT_ONLY (Native
-    // Stereo's skipped tick/draw: the real pair with a held UI copy, since canvas
-    // HUD is not redrawn on a skipped draw, so HUD classification and coverage are
-    // skipped too) are the later phases' cases.
+    // GENERATED = the interpolated pair in m_gen_tex; PRESENT_ONLY = Native
+    // Stereo's skipped tick/draw: the real pair from the scene cache with the UI
+    // copy held from the last scene-fresh present (canvas / AHUD UI is not
+    // redrawn on a skipped tick or draw), HUD classification and coverage skipped.
     enum class PresentKind : uint8_t { REAL = 0, GENERATED, PRESENT_ONLY };
 
     Flat3DCompositorD3D12();
@@ -62,7 +62,7 @@ public:
     Flat3DCompositorD3D12(const Flat3DCompositorD3D12&) = delete;
     Flat3DCompositorD3D12& operator=(const Flat3DCompositorD3D12&) = delete;
 
-    // --- Per-eye frame generation (AMD FSR 3.1: Synced Sequential and AFR) ---
+    // --- Per-eye frame generation (AMD FSR 3.1: Synced Sequential, AFR, Native) ---
     // Everything below is idle (nothing loaded, allocated or recorded) until
     // composite() is handed a FrameGenInput with armed = true.
     enum class FrameGenBackend : uint8_t { UNTRIED = 0, READY, FAILED };
@@ -72,6 +72,32 @@ public:
         // Cadence: true = plain AFR (one eye per present, each eye's history two
         // engine frames old), false = Synced Sequential.
         bool afr{false};
+        // Native Stereo cadence (both eyes every engine frame): scene-fresh
+        // presents dispatch both eyes and show the generated pair, present-only
+        // presents (the engine skipped that tick / draw) show the real pair with
+        // a held UI copy. cadence_on = the skip runs now
+        // (VR::flat3d_framegen_native_skip_wanted); off, nothing is dispatched
+        // and the inputs are only checked (framegen_native_ready()).
+        bool native{false};
+        bool cadence_on{false};
+        // Native Stereo Fix layout: the right eye comes from the scene-capture
+        // target (right_eye_src) and `depth` holds the RIGHT eye's single-width
+        // depth; the left eye's depth is depth_left (the DSV observer's
+        // first-pass copy).
+        bool nsf{false};
+        ID3D12Resource* depth_left{nullptr};
+        D3D12_RESOURCE_STATES depth_left_state{D3D12_RESOURCE_STATE_COMMON};
+        bool depth_left_trusted{false};
+        // Native: each view's sub-rectangle of `depth` (DLSS input depth per
+        // view; w == 0: the eye's half of a double-wide depth, or the whole of a
+        // single-width one).
+        uint32_t depth_rect_eye[2][4]{};
+        // Native: eyes whose motion vector tiers 1 / 2 may be used (with
+        // mv_tiers_allowed); a masked eye uses the camera tier and mv_masked_why
+        // says why (NSF right eye: its capture pass shares the left pass's
+        // engine inputs).
+        uint8_t mv_tier_eyes{0b11};
+        const char* mv_masked_why{""}; // static string
         uint8_t debug_show{0};   // 0 = normal, 1 = generated frames only, 2 = real frames only
         bool debug_view{false};  // FSR debug view in the generated output
         // The Flat3D depth source of THIS present (the draw this present shows)
@@ -101,6 +127,10 @@ public:
     void framegen_load(const wchar_t* dll_dir);
     // Cheap, any thread: the arming predicate reads this.
     FrameGenBackend framegen_backend() const { return (FrameGenBackend)m_fg_backend.load(std::memory_order_acquire); }
+    // Native: every input of both eyes has been there long enough for the skip
+    // to run (framegen::NativeHealth). Cheap, any thread (the game thread's skip
+    // gate reads it).
+    bool framegen_native_ready() const { return m_fg_native_ready.load(std::memory_order_acquire); }
 
     // Snapshot for the 3D Display page (any thread).
     struct FrameGenStatus {
@@ -250,7 +280,17 @@ private:
     // the overlay mask. Leaves heaps / root signatures / PSO changed.
     uint32_t framegen_present(ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12Resource* double_wide,
                               ID3D12Resource* right_eye_src, const Flat3DFrameParams& params,
-                              const FrameGenInput& in, uint32_t& alpha_fix_mask);
+                              const FrameGenInput& in, uint32_t& alpha_fix_mask, PresentKind& kind);
+    // The Native cadence of framegen_present (both eyes per fresh present,
+    // present-only presents show the real pair; kind says which).
+    uint32_t framegen_present_native(ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12Resource* double_wide,
+                                     ID3D12Resource* right_eye_src, const Flat3DFrameParams& params,
+                                     const FrameGenInput& in, uint32_t& alpha_fix_mask, PresentKind& kind);
+    // Copies the redirected UI (pre-clear) into m_hud_prev_ui, the same copy the
+    // HUD classification keeps as its previous-frame reference. Native frame
+    // generation binds it on present-only presents (canvas / AHUD UI is not
+    // redrawn on a skipped tick or draw). Returns false when no copy could be made.
+    bool snapshot_ui(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui_tex);
     // Writes alpha = 1 into the eyes of mask (generated eyes: FFX output alpha
     // is garbage). Graphics root signature must be bound.
     void framegen_force_alpha(ID3D12GraphicsCommandList* cmd, uint32_t mask);
@@ -280,6 +320,10 @@ private:
     // destroyed GPU idle). Null until frame generation first arms.
     std::unique_ptr<FrameGen> m_fg{};
     std::atomic<uint8_t> m_fg_backend{0}; // FrameGenBackend
+    std::atomic<bool> m_fg_native_ready{false};
+    // Native: the held UI copy (m_hud_prev_ui) holds the last scene-fresh
+    // present's UI and may be bound on a present-only present.
+    bool m_ui_hold_valid{false};
     mutable std::mutex m_fg_status_mtx{};
     FrameGenStatus m_fg_status{};
 

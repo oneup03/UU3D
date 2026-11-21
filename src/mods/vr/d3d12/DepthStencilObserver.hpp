@@ -53,6 +53,34 @@ public:
     // after it has used the snapshot for a frame.
     void request_ue5_rdg_depth_capture();
 
+    // Two-window capture (Flat3D frame generation, Native Stereo Fix). That
+    // layout renders the pair as two full scene passes per frame - the primary
+    // (left eye) first, then the capture pass (right eye) - and both take the
+    // same pooled scene depth, so the normal snapshot ends up holding the RIGHT
+    // eye. With this on, the same-frame (opening) depth windows of each frame
+    // are counted; both passes run the same renderer, so a frame with 2k windows
+    // is split at k, using the count of the previous frame that had any: the
+    // last window of the first half (the left pass's finished depth) is copied
+    // into the FIRST snapshot, the windows of the second half into the normal
+    // snapshot (last one wins = the right eye). A frame is split only when its
+    // reference count is even; the consumer trusts the split only when the
+    // frame it reads had exactly 2k windows (two_window_frame()). Frame
+    // boundaries are the consumer's re-arms (request_ue5_rdg_depth_capture,
+    // once per present). Off (default): nothing is counted or copied extra.
+    void set_two_window_capture(bool enabled);
+    bool two_window_capture() const { return m_two_window.load(std::memory_order_acquire); }
+    struct TwoWindowFrame {
+        uint32_t windows{0};          // opening windows counted since the last re-arm
+        uint32_t split{0};            // windows per pass used for them (0 = no split known)
+        uint64_t first_generation{0}; // bumped by every first-half copy (0 after a reset / resize)
+        uint64_t generation{0};       // captured_depth_generation()
+        bool verified() const { return split != 0 && windows == split * 2; }
+    };
+    // The frame recorded since the last re-arm (read it BEFORE re-arming).
+    TwoWindowFrame two_window_frame() const;
+    // The first-pass (left eye) copy of the two-window mode, null until one was made.
+    Microsoft::WRL::ComPtr<ID3D12Resource> captured_first_depth_snapshot() const;
+
     void on_depth_stencil_view_created(
         ID3D12Resource* resource,
         const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
@@ -68,18 +96,22 @@ private:
     static DXGI_FORMAT depth_srv_format(DXGI_FORMAT format);
 
     bool ensure_captured_depth_locked(ID3D12Device* device, const D3D12_RESOURCE_DESC& source_desc, std::string& reason);
+    bool ensure_first_depth_locked(ID3D12Device* device, const D3D12_RESOURCE_DESC& source_desc, std::string& reason);
     void retire_captured_depth_locked();
+    void reset_two_window_locked(); // m_capture_mutex held
     bool is_trace_candidate_compatible_locked(uintptr_t resource) const;
     bool try_adopt_depth_candidate_from_barrier(
         ID3D12Resource* resource,
         UINT transition_subresource,
         uint32_t& selected_array_slice);
+    // into_first: the two-window mode's first-pass copy instead of the normal one.
     bool capture_depth_before_restore_locked(
         ID3D12GraphicsCommandList* command_list,
         ID3D12Resource* source,
         D3D12_RESOURCE_STATES source_state,
         uint32_t source_array_slice,
-        UINT source_transition_subresource);
+        UINT source_transition_subresource,
+        bool into_first = false);
     void refresh_depth_trace_candidate_locked();
 
     struct DepthTraceCandidate {
@@ -126,5 +158,19 @@ private:
     uint64_t m_captured_depth_generation{};
     bool m_capture_success_logged{};
     bool m_capture_failure_logged{};
+
+    // Two-window mode (see set_two_window_capture). Window counts are atomics
+    // (recording threads add, the consumer's re-arm rotates them); the copy and
+    // its bookkeeping live under m_capture_mutex.
+    std::atomic<bool> m_two_window{false};
+    std::atomic<uint32_t> m_tw_windows{0};   // opening windows since the last re-arm
+    std::atomic<uint32_t> m_tw_split{0};     // windows per pass for the frame being recorded
+    uint32_t m_tw_reference{0};              // last non-zero frame count (consumer thread only)
+    ComPtr m_first_depth{};
+    uint64_t m_first_depth_width{};
+    uint32_t m_first_depth_height{};
+    DXGI_FORMAT m_first_depth_format{DXGI_FORMAT_UNKNOWN};
+    uint64_t m_first_depth_generation{};
+    bool m_two_window_logged{};
 };
 } // namespace d3d12
