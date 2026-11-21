@@ -289,6 +289,53 @@ jobs:
       #   shell: powershell
       # ---------------------------------------------------------------------------
 
+      # Flat3D frame generation runtime. The ~30 MB AMD-signed provider DLL is not
+      # tracked in git: it is taken from the pinned FidelityFX SDK tag (the same
+      # one dependencies/vendor/ffx-api/ was vendored from) and must match the
+      # SHA-256 below, so an SDK re-tag or a corrupt download fails the release
+      # instead of shipping an unknown binary. Only that one archive entry is
+      # extracted. Its license (MIT-listed in the SDK's license.md) ships beside it.
+      # Bump FFX_SDK_TAG, FFX_DLL_SHA256 and dependencies/vendor/ffx-api together.
+      - name: Cache FidelityFX frame generation runtime
+        id: ffx-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{github.workspace}}/ffx-cache
+          key: ffx-framegen-dx12-v2.4.0-e6843252f58b0341
+
+      - name: Bundle FidelityFX frame generation runtime
+        env:
+          FFX_SDK_TAG: v2.4.0
+          FFX_DLL_SHA256: E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6
+        run: |
+          $cache = "${{github.workspace}}/ffx-cache"
+          $dll = Join-Path $cache "amd_fidelityfx_framegeneration_dx12.dll"
+          New-Item -ItemType Directory -Force -Path $cache | Out-Null
+          if (-not (Test-Path $dll)) {
+            $zip = Join-Path $env:RUNNER_TEMP "ffx-sdk.zip"
+            $url = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/archive/refs/tags/$env:FFX_SDK_TAG.zip"
+            Write-Host "Downloading $url"
+            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+            try {
+              $entry = $archive.Entries | Where-Object { $_.FullName -like "*/Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_dx12.dll" } | Select-Object -First 1
+              if (-not $entry) { throw "amd_fidelityfx_framegeneration_dx12.dll not found in FidelityFX SDK $env:FFX_SDK_TAG" }
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dll, $true)
+            } finally {
+              $archive.Dispose()
+            }
+            Remove-Item -Force $zip
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 $dll).Hash
+          Write-Host "amd_fidelityfx_framegeneration_dx12.dll SHA256: $hash"
+          if ($hash -ne $env:FFX_DLL_SHA256) { throw "FidelityFX frame generation DLL hash mismatch (expected $env:FFX_DLL_SHA256)" }
+          Copy-Item -Force $dll ${{github.workspace}}/UU3D/
+          Copy-Item -Force $dll ${{github.workspace}}/UU3D/modern/
+          Copy-Item -Force ${{github.workspace}}/notes/dependencies/vendor/ffx-api/license.md ${{github.workspace}}/UU3D/LICENSE-AMD-FidelityFX.md
+          Write-Host "Bundled amd_fidelityfx_framegeneration_dx12.dll into both backends"
+        shell: powershell
+
       - name: Show final layout
         run: Get-ChildItem ${{github.workspace}}/UU3D -Recurse -File | ForEach-Object { $_.FullName.Replace("${{github.workspace}}/UU3D", "") }
         shell: powershell
