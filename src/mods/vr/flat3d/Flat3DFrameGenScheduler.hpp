@@ -47,12 +47,32 @@
 //     (no camera record, untrusted depth, backend refusal) discards only e's
 //     history (on_dispatch_failed_eye). A draw-less re-present of the same
 //     engine frame repeats the previous shown pair without a dispatch.
-//   Native / AFW: a fresh scene (new engine frame, backed by a frame-keyed
-//     draw record) following the previous fresh frame (F-1) with the expected
-//     present-only frames in between.
+//   Native / AFW: the engine skips every other tick or viewport draw while the
+//     cadence runs (cadence_on; NativeSkipGate below is the game-thread side),
+//     so presents alternate between scene-fresh and present-only. A present is
+//     scene-fresh only on an engine-frame change (new_engine_frame) and it is
+//     proven only by the frame-keyed draw records of BOTH eyes for its frame
+//     (record_valid) with both eyes ingested (refresh 0b11); a present-only
+//     frame has neither. A fresh frame generates when it follows the previous
+//     fresh frame with exactly factor - 1 present-only frames in between, no
+//     draw record lost since (drop serial), and the same engine-frame spacing as
+//     the fresh pair before it (the spacing is learned: 1 or 2 depending on
+//     whether the engine counts the skipped ticks). Otherwise both histories
+//     restart and the real pair is shown:
+//       - doubled fresh (two fresh frames with no present-only between them),
+//       - missed fresh (more present-only frames than the cadence has: a fresh
+//         frame never presented), a frame-spacing change, a dropped record,
+//       - a fresh frame without its draw records (missing evidence),
+//       - the cadence off (no skipping: nothing is dispatched at all).
+//     A present-only frame before any fresh frame is shown real and breaks
+//     nothing.
 //
 // Per-eye frame IDs rise by exactly one per dispatch of that eye and are never
 // reset (the reset flag is what restarts a history).
+//
+// Also here (D3D-free, replay-tested): NativeSkipGate, the game-thread skip of
+// every other engine tick / viewport draw, and SkipPresentMonitor, which tells
+// from present / draw / skip counts whether a skipped tick still presents.
 
 #include <cstdint>
 
@@ -72,9 +92,13 @@ struct PresentInput {
     bool synced_pair{false};      // Flat3DFrameParams::afr_synced_pair
     bool pair_second{false};      // Flat3DFrameParams::afr_pair_second
     // Synced: afr_pair_record_valid. AFR: the per-draw eye record for this
-    // present. Native / AFW: the frame-keyed draw record of a fresh frame.
+    // present. Native / AFW: the frame-keyed draw records of BOTH eyes for this
+    // present's frame.
     bool record_valid{false};
     bool new_engine_frame{false}; // false = re-present / present-only frame
+    // Native / AFW: the engine is skipping every other tick or draw (the
+    // present-only cadence runs). Off: nothing is dispatched.
+    bool cadence_on{false};
     uint32_t presenting_frame{0};
     uint32_t drop_serial{0};      // Flat3DFrameParams::afr_pair_drop_serial
     // The eye this present's draw rendered (0 = left). AFR: the refreshed eye.
@@ -220,6 +244,9 @@ private:
         m_pair_proven = false;
         m_present_only = 0;
         m_fresh_generated = false;
+        m_fresh_seen = false;
+        m_spacing = 0;
+        m_spacing_candidate = 0;
         m_last_shown = 0;
         return was_valid;
     }
@@ -333,10 +360,26 @@ private:
     }
 
     void on_native(const PresentInput& in, Decision& d) {
+        if (!in.cadence_on) {
+            // The engine is not skipping: every present is a full-rate real pair
+            // and there is no present-only frame to show the real pair on.
+            d.chain_break |= invalidate();
+            return;
+        }
+
         if (!in.new_engine_frame) {
-            // Present-only frame (skipped tick/draw). Factor 2 shows the real
-            // pair here; a higher factor shows the remaining generated frames.
+            // Present-only frame (skipped tick/draw). Before any fresh frame it is
+            // just the real pair. Factor 2 shows the real pair here; a higher
+            // factor shows the remaining generated frames. One more present-only
+            // frame than the cadence has = a fresh frame was missed.
+            if (!m_fresh_seen) {
+                return;
+            }
             ++m_present_only;
+            if (m_present_only > m_factor - 1) {
+                d.chain_break |= invalidate();
+                return;
+            }
             if (m_fresh_generated && m_present_only < m_factor - 1) {
                 d.show_generated = 0b11;
                 d.generated_index = (uint8_t)(m_present_only + 1);
@@ -344,26 +387,49 @@ private:
             return;
         }
 
+        // An engine-frame change without both eyes' draw records (or without both
+        // eyes ingested) is no evidence of a fresh scene.
         if (!in.record_valid || in.refresh_mask != 0b11u) {
             d.chain_break |= invalidate();
             return;
         }
 
         const uint32_t f = in.presenting_frame;
-        const bool consecutive = m_eyes[0].valid && m_eyes[1].valid && m_eyes[0].frame == f - 1 &&
-                                 m_eyes[1].frame == f - 1;
-        const bool chain = consecutive && m_present_only >= m_factor - 1;
+        const bool have = m_eyes[0].valid && m_eyes[1].valid && m_eyes[0].frame == m_eyes[1].frame &&
+                          newer(f, m_eyes[0].frame);
+        const uint32_t gap = have ? f - m_eyes[0].frame : 0;
+        // Exactly the expected present-only frames since the previous fresh one:
+        // 0 = doubled fresh, more = already broken at the extra present-only one.
+        const bool cadence_ok = have && m_present_only == m_factor - 1;
+        const bool serial_ok = have && in.drop_serial == m_serial;
+        const bool spacing_ok = have && (m_spacing == 0 || gap == m_spacing);
+        const bool history_ok = cadence_ok && serial_ok && spacing_ok;
 
-        feed(d, 0, f, !consecutive);
-        feed(d, 1, f, !consecutive);
+        feed(d, 0, f, !history_ok);
+        feed(d, 1, f, !history_ok);
 
-        if (chain) {
+        if (history_ok) {
             d.show_generated = 0b11;
             d.generated_index = 1;
         }
 
-        m_fresh_generated = chain;
+        // The spacing is learned from well-cadenced pairs of fresh frames only (a
+        // doubled or late fresh frame says nothing about it). A different gap is
+        // a glitch (a drawn frame never presented) the first time and adopted
+        // only when the next pair repeats it (the counter regime changed).
+        if (cadence_ok && serial_ok) {
+            if (m_spacing == 0 || gap == m_spacing || gap == m_spacing_candidate) {
+                m_spacing = gap;
+                m_spacing_candidate = 0;
+            } else {
+                m_spacing_candidate = gap;
+            }
+        }
+
+        m_fresh_generated = history_ok;
+        m_fresh_seen = true;
         m_present_only = 0;
+        m_serial = in.drop_serial;
     }
 
     Decision finish(Decision& d) {
@@ -415,14 +481,191 @@ private:
         uint32_t serial{0};
     };
     Stash m_stash{};
-    // Native / AFW: present-only frames since the last fresh one, and whether
-    // that fresh present generated (factor > 2 shows the rest on those frames).
+    // Native / AFW: present-only frames since the last fresh one, whether that
+    // fresh present generated (factor > 2 shows the rest on those frames),
+    // whether a fresh frame was seen since the last invalidate, and the learned
+    // engine-frame spacing of consecutive fresh frames (0 = not learned yet).
     uint32_t m_present_only{0};
     bool m_fresh_generated{false};
+    bool m_fresh_seen{false};
+    uint32_t m_spacing{0};
+    uint32_t m_spacing_candidate{0};
     // AFR: the generated-eye mask the last fresh present showed (re-presents
     // repeat it).
     uint8_t m_last_shown{0};
     Stats m_stats{};
+};
+
+// --- Native / AFW cadence, game-thread side ------------------------------------------
+// After every normal engine draw the next engine tick (or viewport draw, per the
+// Synced Sequential Method setting) is skipped, with no forced draw: the engine
+// runs at half the present rate and every other present is present-only. The
+// skip is armed only while frame generation is armed and healthy, and a skip
+// still pending when that ends is dropped, so the frame rate is never halved
+// for nothing. Game thread only (the tick hook, FViewport::Draw and
+// UGameViewportClient::Draw all run there).
+enum class SkipKind : uint8_t { NONE = 0, TICK, DRAW };
+
+class NativeSkipGate {
+public:
+    // After a normal (not skipped) draw: arm one skip of the next tick / draw of
+    // `kind` while wanted. Returns what is pending now.
+    SkipKind after_draw(bool wanted, SkipKind kind) {
+        m_pending = wanted ? kind : SkipKind::NONE;
+        if (m_pending != SkipKind::NONE) {
+            ++m_armed;
+        }
+        return m_pending;
+    }
+
+    // At the next engine tick (TICK) or viewport draw (DRAW): whether to skip
+    // it. Consumes a matching pending skip; one armed while frame generation was
+    // wanted but no longer is (disarm while pending) is dropped, not executed.
+    bool consume(SkipKind at, bool wanted) {
+        if (at == SkipKind::NONE || m_pending != at) {
+            return false;
+        }
+        m_pending = SkipKind::NONE;
+        if (!wanted) {
+            ++m_cancelled;
+            return false;
+        }
+        ++m_skipped;
+        return true;
+    }
+
+    // Drops a pending skip (the cadence was switched off between draws).
+    void cancel() {
+        if (m_pending != SkipKind::NONE) {
+            m_pending = SkipKind::NONE;
+            ++m_cancelled;
+        }
+    }
+
+    SkipKind pending() const { return m_pending; }
+    uint32_t armed() const { return m_armed; }
+    uint32_t skipped() const { return m_skipped; }
+    uint32_t cancelled() const { return m_cancelled; }
+
+private:
+    SkipKind m_pending{SkipKind::NONE};
+    uint32_t m_armed{0};
+    uint32_t m_skipped{0};
+    uint32_t m_cancelled{0};
+};
+
+// --- Native: may the skip run? (present-thread side) --------------------------------------
+// The skip halves the engine rate, so it runs only while frame generation can
+// actually use it. Fed every scene-fresh present while Native frame generation
+// is armed: whether every input of both eyes was there (both draw records,
+// trusted depth, camera records), whether the present showed a generated pair,
+// and whether the skip cadence was on. Not ready -> ready after `need`
+// consecutive fresh presents with all inputs (measured at the full rate, the
+// skip off). Ready -> not ready after kMissLimit consecutive fresh presents
+// missing an input, or kIdleLimit fresh presents in a row without a generated
+// pair (the evidence never chains in this title); each such drop doubles
+// `need` (up to kNeedMax) so a title that cannot sustain it stops toggling the
+// frame rate.
+class NativeHealth {
+public:
+    static constexpr uint32_t kNeedStart = 8;
+    static constexpr uint32_t kNeedMax = 512;
+    static constexpr uint32_t kMissLimit = 8;
+    static constexpr uint32_t kIdleLimit = 120;
+
+    bool on_fresh(bool inputs_ok, bool generated, bool cadence_on) {
+        if (!m_ready) {
+            m_streak = inputs_ok ? m_streak + 1 : 0;
+            if (m_streak >= m_need) {
+                m_ready = true;
+                m_misses = 0;
+                m_idle = 0;
+                ++m_transitions;
+            }
+            return m_ready;
+        }
+        if (!cadence_on) {
+            return m_ready; // the skip has not engaged yet: nothing to judge
+        }
+        m_misses = inputs_ok ? 0 : m_misses + 1;
+        m_idle = generated ? 0 : m_idle + 1;
+        if (m_misses >= kMissLimit || m_idle >= kIdleLimit) {
+            m_last_drop_idle = m_idle >= kIdleLimit;
+            m_ready = false;
+            m_streak = 0;
+            m_need = m_need * 2 > kNeedMax ? kNeedMax : m_need * 2;
+            ++m_transitions;
+        }
+        return m_ready;
+    }
+
+    // Disarm / method switch: back to the initial state.
+    void reset() { *this = NativeHealth{}; }
+
+    bool ready() const { return m_ready; }
+    uint32_t need() const { return m_need; }
+    uint32_t transitions() const { return m_transitions; }
+    bool last_drop_idle() const { return m_last_drop_idle; }
+
+private:
+    bool m_ready{false};
+    uint32_t m_need{kNeedStart};
+    uint32_t m_streak{0};
+    uint32_t m_misses{0};
+    uint32_t m_idle{0};
+    uint32_t m_transitions{0};
+    bool m_last_drop_idle{false};
+};
+
+// --- Does a skipped tick / draw still present? -----------------------------------------
+// The Native present-only frame exists only if the game presents on a skipped
+// tick or draw (Slate keeps presenting in most titles; unknown until a game runs
+// it). Fed one evaluation window at a time while the skip was active for the
+// whole window: presents that reached the hook, normal draws, and skips executed.
+// A skip that presents adds one present, so presents ~= draws + skips; without,
+// presents ~= draws. NO_PRESENT when fewer than a quarter of the skips presented
+// (which covers "presents do not exceed the drawn frames") in kStrikes
+// consecutive windows; it is latched for the session (the caller disarms Native
+// frame generation and stops skipping). PRESENTS once at least three quarters of
+// them did; anything in between keeps measuring. Windows with fewer than
+// kMinSkips skips are not judged.
+enum class SkipVerdict : uint8_t { MEASURING = 0, PRESENTS, NO_PRESENT };
+
+class SkipPresentMonitor {
+public:
+    static constexpr uint32_t kMinSkips = 30;
+    static constexpr uint32_t kStrikes = 2;
+
+    SkipVerdict on_window(uint32_t presents, uint32_t draws, uint32_t skips) {
+        if (m_verdict == SkipVerdict::NO_PRESENT) {
+            return m_verdict;
+        }
+        if (skips < kMinSkips || draws == 0) {
+            return m_verdict;
+        }
+        const uint64_t p4 = (uint64_t)presents * 4u;
+        const uint64_t d4 = (uint64_t)draws * 4u;
+        if (p4 < d4 + skips) {
+            if (++m_strikes >= kStrikes) {
+                m_verdict = SkipVerdict::NO_PRESENT;
+            }
+        } else if (p4 >= d4 + (uint64_t)skips * 3u) {
+            m_strikes = 0;
+            m_verdict = SkipVerdict::PRESENTS;
+        }
+        return m_verdict;
+    }
+
+    // The skip stopped (a window could not be completed): strikes do not carry
+    // over a gap. The NO_PRESENT latch stays.
+    void interrupt() { m_strikes = 0; }
+
+    SkipVerdict verdict() const { return m_verdict; }
+    uint32_t strikes() const { return m_strikes; }
+
+private:
+    SkipVerdict m_verdict{SkipVerdict::MEASURING};
+    uint32_t m_strikes{0};
 };
 
 } // namespace vrmod::flat3d::framegen

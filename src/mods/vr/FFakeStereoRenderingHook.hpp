@@ -18,6 +18,7 @@
 #include <sdk/UTexture.hpp>
 
 #include "IXRTrackingSystemHook.hpp"
+#include "flat3d/Flat3DFrameGenScheduler.hpp"
 
 #include "Mod.hpp"
 
@@ -657,6 +658,11 @@ private:
     // Sequential runs. Marks that draw's pair record (bit2) as ground truth for
     // the [Flat3D][sync-pair] forced_agree= diagnostic; nothing else reads it.
     bool m_in_forced_synced_draw{false};
+    // Flat3D Native Stereo frame generation: the skip of the tick / viewport
+    // draw after each normal draw (game thread). Separate from the two flags
+    // above (Synced Sequential and the cadence probe own those), and dropped at
+    // the skip site when frame generation is no longer armed and healthy.
+    vrmod::flat3d::framegen::NativeSkipGate m_fg_skip_gate{};
     void* m_last_destroyed_viewport{nullptr}; // used to check if the viewport is destroyed when we call FViewport::Draw again
     void** m_last_viewport_vtable{nullptr};
 

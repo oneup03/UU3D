@@ -50,6 +50,16 @@ public:
     // EvaluateFeature, and the render frame it was recorded in (-1 = none).
     std::atomic<uint32_t> fg_dlss_depth_rect[4]{};
     std::atomic<int> fg_dlss_depth_rect_frame{-1};
+    // The same per view of the frame (Native Stereo: one EvaluateFeature per
+    // view, named by its subrect position: left at x = 0, right at x >= half its
+    // width; Native Stereo Fix: by evaluate order, the primary pass = left eye).
+    std::atomic<uint32_t> fg_dlss_depth_rect_view[2][4]{};
+    std::atomic<int> fg_dlss_depth_rect_view_frame[2]{-1, -1};
+    // Evaluates seen since the present serial in fg_dlss_eval_serial (the NSF
+    // evaluate order above).
+    std::atomic<uint64_t> fg_dlss_eval_serial{0};
+    std::atomic<uint32_t> fg_dlss_eval_count{0};
+    std::atomic<uint32_t> fg_dlss_eval_views{0}; // Native: views named in that serial (bit per view)
 
     ID3D12Resource* rawDepthTex = NULL;
     ID3D12Resource* rawMotionVectorsTex = NULL;
@@ -627,11 +637,24 @@ public:
         FG_NOT_DX12,
         FG_BACKEND_PENDING,   // provider not loaded yet (loads on the next present)
         FG_BACKEND_FAILED,    // DLL missing / FFX error latched / resources failed
-        FG_METHOD_NATIVE,
+        FG_METHOD_NATIVE,     // unused since Native Stereo arms (kept for the enum's order)
         FG_METHOD_AFW,
         FG_EXTREME_COMPAT,
         FG_GAME_FRAMEGEN,     // the game's own frame generation is active (flat3d_game_framegen_cause)
         FG_SCREENSHOT,        // a 3D screenshot is being captured (real pairs only)
+        FG_NO_PRESENT_ON_SKIP, // Native: skipped ticks / draws do not present in this game (session latch)
+        FG_NSF_DEPTH_SOURCE,  // Native Stereo Fix: the left eye's depth needs the DSV Observer depth source
+        FG_NSF_LEFT_DEPTH,    // Native Stereo Fix: the DSV Observer cannot split the two scene passes
+    };
+    // Native Stereo Fix left-eye depth, as the D3D12 side last measured it
+    // (m_fg_nsf_left_depth): CHECKING until the DSV Observer reported a frame.
+    enum class Flat3DNsfLeftDepth : uint8_t {
+        CHECKING = 0,
+        OK,                 // the frame's two scene passes split into two verified captures
+        NO_CAPTURE,         // no DSV capture at all (no matching scene depth seen)
+        PREVIOUS_FRAME_ONLY, // only closing windows: the observer sees the previous frame's depth
+        ODD_WINDOWS,        // an odd number of same-frame depth windows: the passes differ
+        UNSTABLE,           // the window count changes from frame to frame
     };
     Flat3DFrameGenBlock flat3d_framegen_block() const;
     // The checks before the game's own frame generation (option, runtime, API,
@@ -659,6 +682,21 @@ public:
     bool flat3d_framegen_wants_afr_eye_records() const {
         return is_flat3d_framegen_requested() && is_flat3d_framegen_afr_cadence();
     }
+    // The Native cadence (Native Stereo incl. the Native Stereo Fix layout, not
+    // extreme compatibility): both eyes every engine frame; while armed and
+    // healthy the engine skips every other tick / draw and the presents in
+    // between are present-only.
+    bool is_flat3d_framegen_native_cadence() const { return is_using_native_stereo(); }
+    // Native with frame generation requested: the view-offset hook pushes one
+    // draw record per eye per frame (both eyes of a frame = the fresh-scene
+    // evidence), consumed in build_flat3d_frame_params.
+    bool flat3d_framegen_wants_native_eye_records() const {
+        return is_flat3d_framegen_requested() && is_flat3d_framegen_native_cadence();
+    }
+    // The Native skip runs now: armed, healthy (the D3D12 side has every input
+    // for both eyes) and not latched off. Game thread (the skip gate) and present
+    // thread (scheduler cadence_on, pacing). VR_Flat3D.cpp.
+    bool flat3d_framegen_native_skip_wanted() const;
     // Why FG_GAME_FRAMEGEN blocks (set by the neutraliser on the game thread).
     enum class GameFrameGenCause : uint8_t {
         NONE = 0,
@@ -692,10 +730,19 @@ public:
     // "Native" here is !is_using_afr(), so extreme-compat Native (which renders
     // as AFR) stays one eye per present.
     bool flat3d_presents_full_pairs() const { return !is_using_afr() || is_flat3d_framegen_armed(); }
+    // Native frame generation pacing (the skip runs): the generated and the real
+    // pair are submitted back to back (the present-only frame costs almost
+    // nothing), so the display queue must space them - No-Tear Fast and Use
+    // In-Game Setting present at interval 1 (No-Tear Fast with t.MaxFPS
+    // uncapped), Force On stays 1, Force 1/2 stays 2 + the vblank guard. Reverts
+    // the moment the skip stops.
+    bool flat3d_framegen_native_pacing() const { return flat3d_framegen_native_skip_wanted(); }
     // Debug cadence probe (Flat3D_FrameGenCadenceProbe): Flat3D + Native Stereo only.
     bool is_flat3d_framegen_probe_active() const {
         return m_flat3d_framegen_probe->value() && is_using_flat3d() && is_using_native_stereo();
     }
+    // Debug: the NSF left-eye depth copy feeds the depth readback (see the option).
+    bool flat3d_framegen_nsf_left_depth_probe() const { return m_flat3d_framegen_nsf_left_probe->value(); }
 
     bool is_using_native_stereo() const {
         return m_rendering_method->value() == RenderingMethod::NATIVE_STEREO &&
@@ -1715,8 +1762,8 @@ private:
     const ModCombo::Ptr m_flat3d_vsync{ ModCombo::create(generate_name("Flat3D_VSyncOverride"), s_flat3d_vsync_names, 2) };
     // Per-eye frame generation (AMD FSR 3.1, D3D12 only): each eye is
     // interpolated on its own before the 3D pack, so every present carries a
-    // complete new pair while the engine runs at half the pair rate. Synced
-    // Sequential only for now (is_flat3d_framegen_armed()).
+    // complete new pair. Native Stereo (incl. the Native Stereo Fix layout),
+    // Synced Sequential and Alternating/AFR; not AFW yet (is_flat3d_framegen_armed()).
     const ModToggle::Ptr m_flat3d_framegen{ ModToggle::create(generate_name("Flat3D_FrameGen"), false) };
     // Debug (advanced): 0 = normal, 1 = show generated frames only (each held
     // over the real present after it), 2 = show real frames only (the real pair
@@ -1740,6 +1787,21 @@ private:
     // or viewport draw (the Synced Sequential Method picks which) with no forced
     // redraw, and log whether the skipped frames still present. Off by default.
     const ModToggle::Ptr m_flat3d_framegen_probe{ ModToggle::create(generate_name("Flat3D_FrameGenCadenceProbe"), false, true) };
+    // Debug (advanced): Native Stereo Fix + frame generation + DSV Observer - the
+    // depth readback (crosshair / auto-convergence and the [Flat3D][depth-sample]
+    // probe line) samples the observer's first-pass copy as the LEFT eye, so the
+    // probe(uncorr/aim/mirror) trace shows whether the two-window split is right.
+    const ModToggle::Ptr m_flat3d_framegen_nsf_left_probe{ ModToggle::create(generate_name("Flat3D_FrameGenNsfLeftDepthProbe"), false, true) };
+    // Native Stereo frame generation, session latch: while the engine skipped
+    // every other tick / draw, the skipped frames did not present (the
+    // present-only frame does not exist in this game). Set once by the present
+    // thread (VR_Flat3D.cpp, SkipPresentMonitor); never cleared.
+    std::atomic<bool> m_fg_native_no_present{false};
+    // Native Stereo Fix: whether the left eye's depth can be captured (published
+    // by the D3D12 side every present while frame generation is requested;
+    // Flat3DNsfLeftDepth) and the same-frame depth window count behind it.
+    std::atomic<uint8_t> m_fg_nsf_left_depth{0};
+    std::atomic<uint32_t> m_fg_nsf_windows{0};
     // HDR swapchains (PQ/scRGB) wash out the SDR-defined 3D output modes and
     // color correction — ask the engine to switch HDR output off while on.
     const ModToggle::Ptr m_flat3d_force_sdr{ ModToggle::create(generate_name("Flat3D_ForceSDR"), true) };
@@ -2004,6 +2066,7 @@ public:
             *m_flat3d_framegen_debug_show,
             *m_flat3d_framegen_debug_view,
             *m_flat3d_framegen_probe,
+            *m_flat3d_framegen_nsf_left_probe,
             *m_flat3d_force_sdr,
             *m_flat3d_window_hold,
             *m_flat3d_keep_saved_video_settings,

@@ -142,6 +142,36 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
                 out[2] = std::min<uint32_t>(render_w != 0 ? render_w : tw, tw - out[0]);
                 out[3] = std::min<uint32_t>(render_h != 0 ? render_h : th, th - out[1]);
             };
+            // Which view of the frame this evaluate is (-1 = the frame's only
+            // one). Native Stereo evaluates once per view: named by the subrect
+            // position (the left view at x = 0, the right one at x >= half its
+            // width), never by parity. Native Stereo Fix renders the eyes as two
+            // scene passes that both evaluate at x = 0: the frame's first
+            // evaluate is the primary pass (left eye), later ones the capture pass.
+            const uint64_t eval_serial = vrmod::flat3d::framegen::present_serial();
+            uint32_t eval_ordinal = 0;
+            if (vr->fg_dlss_eval_serial.exchange(eval_serial, std::memory_order_acq_rel) == eval_serial) {
+                eval_ordinal = vr->fg_dlss_eval_count.fetch_add(1, std::memory_order_acq_rel) + 1;
+            } else {
+                vr->fg_dlss_eval_count.store(0, std::memory_order_release);
+                vr->fg_dlss_eval_views.store(0, std::memory_order_release);
+            }
+            int view = -1;
+            if (vr->is_using_native_stereo()) {
+                if (vr->is_native_stereo_fix_enabled()) {
+                    view = eval_ordinal == 0 ? 0 : 1;
+                } else {
+                    const uint32_t vx = depth != nullptr ? depth_x : mv_x;
+                    view = (render_w != 0 && vx >= render_w / 2) ? 1 : 0;
+                    // A second evaluate at the same position in one frame (an
+                    // integration that reports no per-view subrect) cannot be
+                    // named: neither its vectors nor its rectangle are used.
+                    const uint32_t bit = 1u << view;
+                    if ((vr->fg_dlss_eval_views.fetch_or(bit, std::memory_order_acq_rel) & bit) != 0) {
+                        view = -2;
+                    }
+                }
+            }
             if (depth != nullptr) {
                 uint32_t r[4]{};
                 region(depth->GetDesc(), depth_x, depth_y, r);
@@ -149,15 +179,22 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
                     vr->fg_dlss_depth_rect[i].store(r[i], std::memory_order_relaxed);
                 }
                 vr->fg_dlss_depth_rect_frame.store(render_frame_count, std::memory_order_release);
+                if (view >= 0) {
+                    for (int i = 0; i < 4; ++i) {
+                        vr->fg_dlss_depth_rect_view[view][i].store(r[i], std::memory_order_relaxed);
+                    }
+                    vr->fg_dlss_depth_rect_view_frame[view].store(render_frame_count, std::memory_order_release);
+                }
             }
             auto& ring = vrmod::flat3d::framegen::dlss_mv_ring();
-            if (ring.enabled() && motionVectors != nullptr) {
+            if (ring.enabled() && motionVectors != nullptr && view != -2) {
                 uint32_t r[4]{};
                 region(motionVectors->GetDesc(), mv_x, mv_y, r);
                 // DLSS inputs are evaluated in NON_PIXEL_SHADER_RESOURCE (same
-                // assumption as the depth copy above).
+                // assumption as the depth copy above). NSF: the first evaluate of
+                // the frame (left eye) is kept, a later one is the capture pass.
                 ring.capture(InCmdList, motionVectors, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, r[0], r[1], r[2],
-                             r[3], (uint32_t)render_frame_count, mvScale);
+                             r[3], (uint32_t)render_frame_count, mvScale, view);
                 static bool s_logged = false;
                 if (!s_logged) {
                     s_logged = true;

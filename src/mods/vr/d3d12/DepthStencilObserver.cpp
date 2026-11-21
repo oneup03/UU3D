@@ -58,7 +58,17 @@ void DepthStencilCaptureObserver::reset() {
         m_capture_success_logged = false;
         m_capture_failure_logged = false;
         m_capture_failure_reason.clear();
+        m_first_depth.Reset();
+        m_first_depth_width = 0;
+        m_first_depth_height = 0;
+        m_first_depth_format = DXGI_FORMAT_UNKNOWN;
+        m_first_depth_generation = 0;
+        m_tw_windows.store(0, std::memory_order_release);
+        m_tw_split.store(0, std::memory_order_release);
+        m_tw_reference = 0;
+        m_two_window_logged = false;
     }
+    m_two_window.store(false, std::memory_order_release);
     m_capture_opening_budget.store(0, std::memory_order_release);
     m_opening_capture_seen.store(false, std::memory_order_release);
     {
@@ -112,6 +122,7 @@ void DepthStencilCaptureObserver::set_depth_trace_expected_extent(uint32_t width
         m_capture_success_logged = false;
         m_capture_failure_logged = false;
         m_capture_failure_reason.clear();
+        reset_two_window_locked();
         m_ue5_rdg_depth_capture_requested.store(
             m_ue5_rdg_depth_capture_enabled.load(std::memory_order_acquire),
             std::memory_order_release);
@@ -142,6 +153,7 @@ void DepthStencilCaptureObserver::set_ue5_rdg_depth_capture_enabled(bool enabled
         m_capture_success_logged = false;
         m_capture_failure_logged = false;
         m_capture_failure_reason.clear();
+        reset_two_window_locked();
         SPDLOG_INFO("[DepthObserver][DSV/RDG capture] disabled; released the owned depth copy");
         return;
     }
@@ -153,9 +165,67 @@ void DepthStencilCaptureObserver::set_ue5_rdg_depth_capture_enabled(bool enabled
 
 void DepthStencilCaptureObserver::request_ue5_rdg_depth_capture() {
     if (m_ue5_rdg_depth_capture_enabled.load(std::memory_order_acquire)) {
+        if (m_two_window.load(std::memory_order_acquire)) {
+            // Frame boundary: the windows counted since the last re-arm become the
+            // reference for the next frame's split. Present-only frames (no scene
+            // rendered) count none and leave the reference alone.
+            const auto windows = m_tw_windows.exchange(0, std::memory_order_acq_rel);
+            if (windows != 0 && windows != m_tw_reference) {
+                SPDLOG_INFO("[DepthObserver][two-window] {} same-frame depth windows per frame (was {}){}", windows,
+                            m_tw_reference,
+                            (windows % 2) == 0 ? "; splitting them between the two scene passes"
+                                               : "; odd count - no split (the passes differ)");
+                m_tw_reference = windows;
+            }
+            const auto split = (m_tw_reference >= 2 && (m_tw_reference % 2) == 0) ? m_tw_reference / 2 : 0u;
+            m_tw_split.store(split, std::memory_order_release);
+        }
         m_ue5_rdg_depth_capture_requested.store(true, std::memory_order_release);
         m_capture_opening_budget.store(CAPTURE_OPENING_BUDGET_PER_FRAME, std::memory_order_release);
     }
+}
+
+void DepthStencilCaptureObserver::set_two_window_capture(bool enabled) {
+    const auto previous = m_two_window.exchange(enabled, std::memory_order_acq_rel);
+    if (previous == enabled) {
+        return;
+    }
+    {
+        std::scoped_lock _{m_capture_mutex};
+        reset_two_window_locked();
+    }
+    SPDLOG_INFO("[DepthObserver][two-window] {}", enabled
+        ? "on: counting same-frame depth windows to split the two scene passes (Native Stereo Fix)"
+        : "off");
+}
+
+void DepthStencilCaptureObserver::reset_two_window_locked() {
+    if (m_first_depth != nullptr) {
+        // A consumer may still sample it (see m_retired_captured_depths).
+        m_retired_captured_depths.emplace_back(std::move(m_first_depth));
+    }
+    m_first_depth_width = 0;
+    m_first_depth_height = 0;
+    m_first_depth_format = DXGI_FORMAT_UNKNOWN;
+    m_first_depth_generation = 0;
+    m_tw_windows.store(0, std::memory_order_release);
+    m_tw_split.store(0, std::memory_order_release);
+    m_tw_reference = 0;
+}
+
+DepthStencilCaptureObserver::TwoWindowFrame DepthStencilCaptureObserver::two_window_frame() const {
+    TwoWindowFrame f{};
+    f.windows = m_tw_windows.load(std::memory_order_acquire);
+    f.split = m_tw_split.load(std::memory_order_acquire);
+    std::scoped_lock _{m_capture_mutex};
+    f.first_generation = m_first_depth_generation;
+    f.generation = m_captured_depth_generation;
+    return f;
+}
+
+Microsoft::WRL::ComPtr<ID3D12Resource> DepthStencilCaptureObserver::captured_first_depth_snapshot() const {
+    std::scoped_lock _{m_capture_mutex};
+    return m_first_depth;
 }
 
 void DepthStencilCaptureObserver::retire_captured_depth_locked() {
@@ -519,12 +589,78 @@ bool DepthStencilCaptureObserver::ensure_captured_depth_locked(
     return true;
 }
 
+// Same as ensure_captured_depth_locked, for the two-window mode's first-pass copy.
+bool DepthStencilCaptureObserver::ensure_first_depth_locked(
+    ID3D12Device* device,
+    const D3D12_RESOURCE_DESC& source_desc,
+    std::string& reason)
+{
+    if (device == nullptr || source_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        source_desc.Width == 0 || source_desc.Height == 0 ||
+        source_desc.Width > 32768 || source_desc.Height > 32768 ||
+        source_desc.SampleDesc.Count != 1 || source_desc.DepthOrArraySize == 0 ||
+        source_desc.MipLevels != 1 || depth_srv_format(source_desc.Format) == DXGI_FORMAT_UNKNOWN) {
+        reason = "selected DSV resource is not a single-mip non-MSAA shader-readable depth texture";
+        return false;
+    }
+
+    if (m_first_depth != nullptr &&
+        m_first_depth_width == source_desc.Width &&
+        m_first_depth_height == source_desc.Height &&
+        m_first_depth_format == source_desc.Format) {
+        return true;
+    }
+
+    if (m_first_depth != nullptr) {
+        m_retired_captured_depths.emplace_back(std::move(m_first_depth));
+    }
+    m_first_depth_width = 0;
+    m_first_depth_height = 0;
+    m_first_depth_format = DXGI_FORMAT_UNKNOWN;
+    m_first_depth_generation = 0;
+
+    D3D12_HEAP_PROPERTIES heap_props{};
+    heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    auto destination_desc = source_desc;
+    destination_desc.DepthOrArraySize = 1;
+    destination_desc.Flags &= ~(
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+        D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+    destination_desc.Alignment = 0;
+
+    ComPtr captured{};
+    const auto create_result = device->CreateCommittedResource(
+            &heap_props,
+            D3D12_HEAP_FLAG_NONE,
+            &destination_desc,
+            CAPTURED_DEPTH_SHADER_READ,
+            nullptr,
+            IID_PPV_ARGS(&captured));
+    if (FAILED(create_result)) {
+        char text[64]{};
+        sprintf_s(text, "CreateCommittedResource failed 0x%08X", static_cast<uint32_t>(create_result));
+        reason = text;
+        return false;
+    }
+
+    captured->SetName(L"Flat3D DSV/RDG Depth Copy (first pass)");
+    m_first_depth = std::move(captured);
+    m_first_depth_width = source_desc.Width;
+    m_first_depth_height = source_desc.Height;
+    m_first_depth_format = source_desc.Format;
+    return true;
+}
+
 bool DepthStencilCaptureObserver::capture_depth_before_restore_locked(
     ID3D12GraphicsCommandList* command_list,
     ID3D12Resource* source,
     D3D12_RESOURCE_STATES source_state,
     uint32_t source_array_slice,
-    UINT source_transition_subresource)
+    UINT source_transition_subresource,
+    bool into_first)
 {
     // Same read-window predicate as on_resource_barriers: UE5 RDG hands us a
     // bare NPSR state while UE4 closes its window from the combined
@@ -573,10 +709,12 @@ bool DepthStencilCaptureObserver::capture_depth_before_restore_locked(
     }
 
     std::string allocation_reason{};
-    if (!ensure_captured_depth_locked(device.Get(), source_desc, allocation_reason)) {
+    if (into_first ? !ensure_first_depth_locked(device.Get(), source_desc, allocation_reason)
+                   : !ensure_captured_depth_locked(device.Get(), source_desc, allocation_reason)) {
         m_capture_failure_reason = std::move(allocation_reason);
         return false;
     }
+    ID3D12Resource* const destination = into_first ? m_first_depth.Get() : m_captured_depth.Get();
 
     // This is recorded immediately before the engine's NPSR -> DEPTH_WRITE
     // transition. UE5.7 can transition one array slice at a time, so preserve
@@ -590,7 +728,7 @@ bool DepthStencilCaptureObserver::capture_depth_before_restore_locked(
     barriers[0].Transition.Subresource = source_transition_subresource;
     barriers[0].Transition.StateBefore = source_state;
     barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    barriers[1].Transition.pResource = m_captured_depth.Get();
+    barriers[1].Transition.pResource = destination;
     barriers[1].Transition.Subresource = 0;
     barriers[1].Transition.StateBefore = CAPTURED_DEPTH_SHADER_READ;
     barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -601,7 +739,7 @@ bool DepthStencilCaptureObserver::capture_depth_before_restore_locked(
     source_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     source_location.SubresourceIndex = source_subresource;
     D3D12_TEXTURE_COPY_LOCATION destination_location{};
-    destination_location.pResource = m_captured_depth.Get();
+    destination_location.pResource = destination;
     destination_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     destination_location.SubresourceIndex = 0;
     command_list->CopyTextureRegion(&destination_location, 0, 0, 0, &source_location, nullptr);
@@ -612,7 +750,11 @@ bool DepthStencilCaptureObserver::capture_depth_before_restore_locked(
     barriers[1].Transition.StateAfter = CAPTURED_DEPTH_SHADER_READ;
     command_list->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
 
-    ++m_captured_depth_generation;
+    if (into_first) {
+        ++m_first_depth_generation;
+    } else {
+        ++m_captured_depth_generation;
+    }
     return true;
 }
 
@@ -712,12 +854,26 @@ void DepthStencilCaptureObserver::on_resource_barriers(
                 continue;
             }
 
+            bool into_first = false;
             if (opening_capture_window) {
+                // Two-window mode: number the frame's same-frame windows; with a
+                // known split, the last window of the first scene pass goes into
+                // the first-pass copy, the earlier ones of that pass are skipped,
+                // and the second pass's windows refresh the normal copy below.
+                if (m_two_window.load(std::memory_order_acquire)) {
+                    const auto index = m_tw_windows.fetch_add(1, std::memory_order_acq_rel);
+                    const auto split = m_tw_split.load(std::memory_order_acquire);
+                    if (split != 0 && index + 1 < split) {
+                        continue;
+                    }
+                    into_first = split != 0 && index + 1 == split;
+                }
                 // Same-frame refreshes are bounded per consumer re-arm; the
-                // last depth-write pass before Present wins.
+                // last depth-write pass before Present wins. (The first-pass copy
+                // is one per frame by construction.)
                 auto budget = m_capture_opening_budget.load(std::memory_order_acquire);
-                bool acquired = false;
-                while (budget != 0 &&
+                bool acquired = into_first;
+                while (!acquired && budget != 0 &&
                     !(acquired = m_capture_opening_budget.compare_exchange_weak(
                         budget, budget - 1, std::memory_order_acq_rel))) {
                 }
@@ -744,8 +900,14 @@ void DepthStencilCaptureObserver::on_resource_barriers(
                     barrier.Transition.pResource,
                     before,
                     candidate_slice,
-                    barrier.Transition.Subresource);
-                generation = m_captured_depth_generation;
+                    barrier.Transition.Subresource,
+                    into_first);
+                generation = into_first ? m_first_depth_generation : m_captured_depth_generation;
+                if (captured && into_first && !m_two_window_logged) {
+                    m_two_window_logged = true;
+                    SPDLOG_INFO("[DepthObserver][two-window] first scene pass depth captured (window {} of the frame)",
+                                m_tw_split.load(std::memory_order_acquire));
+                }
                 if (captured && !m_capture_success_logged) {
                     m_capture_success_logged = true;
                     log_success = true;

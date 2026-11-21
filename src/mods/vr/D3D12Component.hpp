@@ -324,8 +324,20 @@ private:
     // present (a snapshot is this frame's only if the generation moved since).
     uint64_t m_flat3d_fg_dsv_generation{0};
     uint64_t m_flat3d_fg_timestamp_hz{0};
+    // Native frame generation: the DSV observer generations (normal / first-pass
+    // copy) at the last scene-fresh present - a Native snapshot is this frame's
+    // when it moved since the previous fresh present, present-only frames in
+    // between capture nothing. NSF left-depth verdict bookkeeping.
+    uint64_t m_flat3d_fg_dsv_fresh_generation{0};
+    uint64_t m_flat3d_fg_dsv_first_generation{0};
+    uint32_t m_flat3d_fg_nsf_last_windows{0};
+    std::chrono::steady_clock::time_point m_flat3d_fg_nsf_bad_since{};
 
 public:
+    // Native frame generation inputs ready (the skip may run). Any thread.
+    bool get_flat3d_framegen_native_ready() const {
+        return m_flat3d_compositor.framegen_native_ready();
+    }
     // Diagnostic string for the 3D Display page's DSV Observer status line.
     std::string get_flat3d_depth_trace_summary() const {
         return m_flat3d_depth_observer.depth_trace_summary();

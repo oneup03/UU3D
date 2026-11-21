@@ -7420,6 +7420,19 @@ void* FFakeStereoRenderingHook::engine_tick_hook(sdk::UGameEngine* engine, float
         return nullptr;
     }
 
+    // Flat3D Native frame generation: the tick after a normal draw is skipped
+    // (its delta folds into the next tick, like above) while frame generation is
+    // armed and healthy; a skip still pending when that ended is dropped.
+    if (hook->m_fg_skip_gate.pending() == vrmod::flat3d::framegen::SkipKind::TICK &&
+        hook->m_fg_skip_gate.consume(vrmod::flat3d::framegen::SkipKind::TICK,
+                                     VR::get()->flat3d_framegen_native_skip_wanted())) {
+        if (auto* f = VR::get()->get_flat3d_runtime(); f != nullptr) {
+            f->fg_native_skips.fetch_add(1, std::memory_order_relaxed);
+        }
+        hook->m_ignored_engine_delta = delta;
+        return nullptr;
+    }
+
     // Dumper mode: skip the imgui-frame + engine-thread-enable logic. ImGui
     // needs a D3D device + swapchain that we never installed, and
     // enable_engine_thread is a VR-only optimization. The mod fan-out below
@@ -9155,6 +9168,16 @@ void FFakeStereoRenderingHook::viewport_draw_hook(void* viewport, bool should_pr
         return;
     }
 
+    // Flat3D Native frame generation, Skip Draw variant (see the tick hook).
+    if (g_hook->m_fg_skip_gate.pending() == vrmod::flat3d::framegen::SkipKind::DRAW &&
+        g_hook->m_fg_skip_gate.consume(vrmod::flat3d::framegen::SkipKind::DRAW,
+                                       VR::get()->flat3d_framegen_native_skip_wanted())) {
+        if (auto* f = VR::get()->get_flat3d_runtime(); f != nullptr) {
+            f->fg_native_skips.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
+
     auto vr = VR::get();
 
     if (!vr->is_hmd_active()) {
@@ -9466,11 +9489,16 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
     call_orig();
 
     // Perform synced eye rendering (synced AFR). The frame generation cadence
-    // probe's Skip Draw variant needs the same pass-through FViewport::Draw hook
-    // (the only consumer of m_ignore_next_viewport_draw), so it installs it too.
+    // probe's Skip Draw variant and Native frame generation's (both skip the
+    // viewport draw after a normal one) need the same pass-through
+    // FViewport::Draw hook (the only consumer of the draw skips), so they install
+    // it too.
+    const bool fg_native_skip = in_engine_tick &&
+                                vr->flat3d_framegen_wants_native_eye_records() &&
+                                vr->flat3d_framegen_native_skip_wanted();
     if (in_engine_tick &&
         (vr->is_using_synchronized_afr() ||
-         (vr->is_flat3d_framegen_probe_active() &&
+         ((vr->is_flat3d_framegen_probe_active() || fg_native_skip) &&
           vr->get_synced_sequential_method() == VR::SyncedSequentialMethod::SKIP_DRAW))) {
         static bool hooked_viewport_draw = false;
 
@@ -9561,8 +9589,9 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
     // with NO forced redraw: the world simply runs at half rate, and the
     // [Flat3D][framegen-probe] line shows whether a skipped tick still reaches
     // Present. Not synced AFR: nothing is drawn twice, this only arms the same skip
-    // flags after each normal draw.
-    if (in_engine_tick && vr->is_flat3d_framegen_probe_active()) {
+    // flags after each normal draw. It stands aside while Native frame generation
+    // runs its own skip (below), so the two never skip twice in a row.
+    if (in_engine_tick && vr->is_flat3d_framegen_probe_active() && !fg_native_skip) {
         if (auto* f = vr->get_flat3d_runtime(); f != nullptr) {
             f->fg_probe_draws.fetch_add(1, std::memory_order_relaxed);
 
@@ -9574,6 +9603,28 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
             } else {
                 g_hook->m_ignore_next_engine_tick = true;
                 f->fg_probe_skips.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // Native Stereo frame generation (Flat3D): after every normal draw, skip the
+    // next engine tick - or viewport draw, per the Synced Sequential Method - with
+    // NO forced redraw, while frame generation is armed and healthy
+    // (flat3d_framegen_native_skip_wanted). The world runs at half the present
+    // rate; the present of a skipped tick / draw shows the real pair while the
+    // other one shows the generated pair. The skip sites re-check the predicate,
+    // so a disarm while a skip is pending drops it. Not synced AFR: nothing is
+    // drawn twice. Option off: wants_native_eye_records() is false, nothing runs.
+    if (in_engine_tick && vr->flat3d_framegen_wants_native_eye_records()) {
+        const auto kind = vr->get_synced_sequential_method() == VR::SyncedSequentialMethod::SKIP_DRAW
+                              ? vrmod::flat3d::framegen::SkipKind::DRAW
+                              : vrmod::flat3d::framegen::SkipKind::TICK;
+        // The draw skip is consumed only by the FViewport::Draw hook.
+        const bool can_skip = kind == vrmod::flat3d::framegen::SkipKind::TICK || (bool)g_hook->m_viewport_draw_hook;
+        g_hook->m_fg_skip_gate.after_draw(fg_native_skip && can_skip, kind);
+        if (fg_native_skip) {
+            if (auto* f = vr->get_flat3d_runtime(); f != nullptr) {
+                f->fg_native_draws.fetch_add(1, std::memory_order_relaxed);
             }
         }
     }
@@ -12042,6 +12093,32 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
                 // to naive rather than consume stale, misaligning values.
                 f->pair_second_fifo.clear();
                 f->pair_overflow_count++; // frame generation record-drop serial
+            }
+        }
+    } else if (!is_full_pass && vr->is_using_flat3d() && vr->flat3d_framegen_wants_native_eye_records()) {
+        // Native Stereo with frame generation requested: one draw record per eye
+        // per engine frame (bit1 = the eye this view renders), keyed by the same
+        // clock as the camera ring below. Both eyes of a frame = the evidence of a
+        // scene-fresh present (build_flat3d_frame_params). An engine may compute
+        // a view's offset more than once per frame (deprojection, HUD): one
+        // record per (frame, eye), so the FIFO depth stays two per frame.
+        if (auto* f = vr->get_flat3d_runtime(); f != nullptr) {
+            const uint8_t flags = (uint8_t)(((uint8_t)true_index & 1u) << 1);
+            std::scoped_lock _{f->pair_mtx};
+            bool seen = false;
+            for (const auto& r : f->pair_second_fifo) {
+                if (r.frame == (uint32_t)g_frame_count && r.flags == flags) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                f->pair_push_count++;
+                f->pair_second_fifo.push_back({(uint32_t)g_frame_count, flags});
+                if (f->pair_second_fifo.size() > 8) {
+                    f->pair_second_fifo.clear();
+                    f->pair_overflow_count++; // frame generation record-drop serial
+                }
             }
         }
     }

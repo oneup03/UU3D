@@ -437,10 +437,12 @@ MotionRing& velocity_ring() {
 }
 
 bool MotionRing::capture(ID3D12GraphicsCommandList* cmd, ID3D12Resource* src, D3D12_RESOURCE_STATES src_state,
-                         uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t frame, const float scale[2]) {
+                         uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t frame, const float scale[2], int view,
+                         bool keep_first) {
     if (cmd == nullptr || src == nullptr || w == 0 || h == 0) {
         return false;
     }
+    const int8_t view_key = (int8_t)(view < 0 ? -1 : (view > 1 ? 1 : view));
 
     const auto sd = src->GetDesc();
     const DXGI_FORMAT srv = motion_srv_format(sd.Format, m_unorm);
@@ -473,14 +475,18 @@ bool MotionRing::capture(ID3D12GraphicsCommandList* cmd, ID3D12Resource* src, D3
 
     const uint64_t serial = present_serial();
 
-    // Same (frame, serial) again (the target was transitioned twice this frame):
-    // overwrite, the later copy is the more complete one. Otherwise the oldest slot.
+    // Same (frame, serial, view) again (the target was transitioned twice this
+    // frame): overwrite, the later copy is the more complete one (keep_first: the
+    // first one is the wanted one, nothing is recorded). Otherwise the oldest slot.
     Slot* slot = nullptr;
     for (auto& s : m_slots) {
-        if (s.valid && s.cap.frame == frame && s.cap.serial == serial) {
+        if (s.valid && s.cap.frame == frame && s.cap.serial == serial && s.cap.view == view_key) {
             slot = &s;
             break;
         }
+    }
+    if (slot != nullptr && keep_first) {
+        return false;
     }
     if (slot == nullptr) {
         slot = &m_slots[0];
@@ -575,6 +581,7 @@ bool MotionRing::capture(ID3D12GraphicsCommandList* cmd, ID3D12Resource* src, D3
     slot->cap.scale[1] = scale != nullptr ? scale[1] : 1.0f;
     slot->cap.frame = frame;
     slot->cap.serial = serial;
+    slot->cap.view = view_key;
     slot->valid = true;
     slot->seq = m_seq;
 
@@ -584,13 +591,13 @@ bool MotionRing::capture(ID3D12GraphicsCommandList* cmd, ID3D12Resource* src, D3
     return true;
 }
 
-bool MotionRing::find(uint32_t frame, MotionCapture& out) const {
+bool MotionRing::find(uint32_t frame, MotionCapture& out, int view) const {
     std::scoped_lock lock{m_mtx};
     const uint64_t serial = present_serial();
     const Slot* best = nullptr;
     for (const auto& s : m_slots) {
         if (s.valid && s.tex != nullptr && s.cap.frame == frame && s.cap.serial == serial &&
-            (best == nullptr || s.seq > best->seq)) {
+            (view < 0 || s.cap.view == (int8_t)view) && (best == nullptr || s.seq > best->seq)) {
             best = &s;
         }
     }
@@ -599,6 +606,11 @@ bool MotionRing::find(uint32_t frame, MotionCapture& out) const {
     }
     out = best->cap;
     return true;
+}
+
+bool MotionRing::has(uint32_t frame, int view) const {
+    MotionCapture unused{};
+    return find(frame, unused, view);
 }
 
 MotionRing::Stats MotionRing::stats() const {
@@ -694,21 +706,29 @@ void VelocityHarvest::on_barriers(ID3D12GraphicsCommandList* cmd, uint32_t count
         const bool aspect_ok = std::fabs(va - ta) <= 0.02 * ta;
         const bool scale_ok = desc.Height >= cfg.target_h / 5 && (double)desc.Height <= (double)cfg.target_h * 1.02;
         const bool match = aspect_ok && scale_ok;
-        const uint32_t vw = cfg.eyes_in_target == 2 ? (uint32_t)(desc.Width / 2) : (uint32_t)desc.Width;
+        // Native Stereo: both views side by side, copied whole (the present side
+        // crops each eye's half). AFR family: the view in the left half.
+        const uint32_t vw = (cfg.eyes_in_target == 2 && !cfg.both_views) ? (uint32_t)(desc.Width / 2)
+                                                                         : (uint32_t)desc.Width;
         const uint32_t vh = desc.Height;
 
         bool other_resource = false;
+        bool already_first = false;
         {
             std::scoped_lock lock{m_mtx};
             // One velocity target per frame: the first one matched this frame
             // (UE's velocity pass ends early in the frame). A later transition of
-            // the SAME target re-captures it (the more complete copy); another
-            // same-shaped target in that frame (a post-process buffer) is ignored.
+            // the SAME target re-captures it (the more complete copy) unless
+            // first_only (Native Stereo Fix: that later transition is the capture
+            // pass of the other eye); another same-shaped target in that frame (a
+            // post-process buffer) is ignored.
             const uint64_t serial = present_serial();
-            if (match && m_frame_valid && m_frame == frame && m_frame_serial == serial &&
-                m_frame_resource != b.Transition.pResource) {
+            const bool same_frame = m_frame_valid && m_frame == frame && m_frame_serial == serial;
+            if (match && same_frame && m_frame_resource != b.Transition.pResource) {
                 other_resource = true;
                 ++m_census.other_targets;
+            } else if (match && same_frame && cfg.first_only) {
+                already_first = true;
             } else if (match) {
                 m_frame_valid = true;
                 m_frame = frame;
@@ -729,7 +749,7 @@ void VelocityHarvest::on_barriers(ID3D12GraphicsCommandList* cmd, uint32_t count
             // (16 lines at most), so a log shows what this game transitions.
             const uint64_t key = ((uint64_t)desc.Width << 40) ^ ((uint64_t)desc.Height << 24) ^
                                  ((uint64_t)desc.Format << 16) ^ ((uint64_t)before << 8) ^ (uint64_t)after ^
-                                 (match ? (other_resource ? 0x2ull : 0x1ull) << 62 : 0ull);
+                                 (match ? (other_resource ? 0x2ull : already_first ? 0x3ull : 0x1ull) << 62 : 0ull);
             if (m_logged < kCensusLines &&
                 std::find(m_logged_keys, m_logged_keys + m_logged, key) == m_logged_keys + m_logged) {
                 m_logged_keys[m_logged++] = key;
@@ -743,14 +763,16 @@ void VelocityHarvest::on_barriers(ID3D12GraphicsCommandList* cmd, uint32_t count
                         cfg.target_w, cfg.target_h, (uint32_t)cfg.eyes_in_target,
                         !match            ? (!aspect_ok ? "rejected (aspect)" : "rejected (size)")
                         : other_resource  ? "ignored (another target already captured this frame)"
+                        : already_first   ? "ignored (first capture of the frame kept - the later pass is the other eye)"
+                        : cfg.both_views  ? "captured (both views copied)"
                                           : "captured (view region copied)");
         }
-        if (!match || vw == 0 || other_resource) {
+        if (!match || vw == 0 || other_resource || already_first) {
             continue;
         }
 
         const float one[2]{1.0f, 1.0f};
-        velocity_ring().capture(cmd, b.Transition.pResource, after, 0, 0, vw, vh, frame, one);
+        velocity_ring().capture(cmd, b.Transition.pResource, after, 0, 0, vw, vh, frame, one, -1, cfg.first_only);
     }
 }
 
