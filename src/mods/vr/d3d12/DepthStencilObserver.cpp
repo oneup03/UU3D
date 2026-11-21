@@ -174,6 +174,11 @@ bool DepthStencilCaptureObserver::has_captured_depth() const {
     return m_captured_depth != nullptr;
 }
 
+uint64_t DepthStencilCaptureObserver::captured_depth_generation() const {
+    std::scoped_lock _{m_capture_mutex};
+    return m_captured_depth_generation;
+}
+
 void DepthStencilCaptureObserver::refresh_depth_trace_candidate_locked() {
     // Once a live barrier has identified the rotating RDG depth pool, its
     // transition is more authoritative than later descriptor creation. Keep

@@ -1,0 +1,739 @@
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include "mods/vr/flat3d/Flat3DFrameGenScheduler.hpp"
+
+namespace {
+namespace fg = vrmod::flat3d::framegen;
+using fg::Action;
+using fg::Method;
+
+// Drives one Scheduler and checks the per-decision invariants on EVERY step:
+// per-eye frame IDs rise by exactly one per dispatch of that eye (0 when not
+// dispatched), reset is a subset of dispatch, a generated eye is shown iff the
+// action is GENERATE (with a generated index), and a restarted history is
+// never shown generated in the same present.
+struct Replay {
+    fg::Scheduler s;
+    int& failures;
+    uint64_t last_id[2]{};
+    uint32_t dispatched[2]{};
+
+    explicit Replay(int& f, uint32_t factor = 2) : s{factor}, failures{f} {}
+
+    void fail(const std::string& what) {
+        ++failures;
+        std::cerr << "FAILED: " << what << '\n';
+    }
+
+    fg::Decision step(const fg::PresentInput& in, const char* what) {
+        const auto d = s.on_present(in);
+        for (int eye = 0; eye < 2; ++eye) {
+            if ((d.dispatch >> eye) & 1u) {
+                if (d.frame_id[eye] != last_id[eye] + 1) {
+                    fail(std::string(what) + ": frame id not consecutive for eye " + std::to_string(eye));
+                }
+                last_id[eye] = d.frame_id[eye];
+                ++dispatched[eye];
+            } else if (d.frame_id[eye] != 0) {
+                fail(std::string(what) + ": frame id set without a dispatch");
+            }
+        }
+        if ((d.reset & ~d.dispatch) != 0) {
+            fail(std::string(what) + ": reset outside dispatch");
+        }
+        const bool gen = d.action == Action::GENERATE;
+        if (gen != (d.show_generated != 0) || gen != (d.generated_index != 0)) {
+            fail(std::string(what) + ": GENERATE / show_generated / generated_index disagree");
+        }
+        if (d.generated_index >= s.factor()) {
+            fail(std::string(what) + ": generated index beyond the factor");
+        }
+        if (d.show_generated != 0 && d.reset != 0) {
+            fail(std::string(what) + ": shows generated together with a reset");
+        }
+        return d;
+    }
+};
+
+// --- input builders --------------------------------------------------------
+// Synced Sequential (P3R-class clock: every draw advances the frame number,
+// so a pair-first stash sits at f and its pair-second at f + 1). The eye order
+// of consecutive pairs swaps (L,R then R,L): the stash eye of the pair whose
+// stash present sits at frame f is ((f / 2) & 1), the publish eye the other.
+int stash_eye_at(uint32_t frame) {
+    return (int)((frame / 2u) & 1u);
+}
+
+fg::PresentInput synced_held(uint32_t frame, uint32_t serial = 0) {
+    fg::PresentInput in{};
+    in.method = Method::SYNCED;
+    in.armed = true;
+    in.synced_pair = true;
+    in.pair_second = false;
+    in.record_valid = true;
+    in.new_engine_frame = true;
+    in.presenting_frame = frame;
+    in.drop_serial = serial;
+    in.fresh_eye = (uint8_t)stash_eye_at(frame);
+    in.refresh_mask = 0;
+    return in;
+}
+
+// The publish present that completes the stash at frame - 1.
+fg::PresentInput synced_pair(uint32_t frame, uint32_t serial = 0) {
+    auto in = synced_held(frame, serial);
+    in.pair_second = true;
+    in.fresh_eye = (uint8_t)(1 - stash_eye_at(frame - 1));
+    in.refresh_mask = 0b11;
+    return in;
+}
+
+// FIFO empty: pair_second defaults to true with no record behind it.
+fg::PresentInput synced_naive(uint32_t frame, uint32_t refresh, uint32_t serial = 0) {
+    auto in = synced_pair(frame, serial);
+    in.record_valid = false;
+    in.refresh_mask = refresh;
+    return in;
+}
+
+// Static camera: every record matches, so every present publishes one eye.
+fg::PresentInput synced_single(uint32_t frame, int eye, uint32_t serial = 0) {
+    auto in = synced_pair(frame, serial);
+    in.fresh_eye = (uint8_t)eye;
+    in.refresh_mask = 1u << eye;
+    return in;
+}
+
+uint8_t bit(int eye) {
+    return (uint8_t)(1u << eye);
+}
+
+fg::PresentInput afr(uint32_t frame, int eye) {
+    fg::PresentInput in{};
+    in.method = Method::AFR;
+    in.armed = true;
+    in.record_valid = true;
+    in.new_engine_frame = true;
+    in.presenting_frame = frame;
+    in.fresh_eye = (uint8_t)eye;
+    in.refresh_mask = 1u << eye;
+    return in;
+}
+
+fg::PresentInput afr_repeat(uint32_t frame, int eye) {
+    auto in = afr(frame, eye);
+    in.new_engine_frame = false;
+    return in;
+}
+
+fg::PresentInput native_fresh(uint32_t frame, Method method = Method::NATIVE) {
+    fg::PresentInput in{};
+    in.method = method;
+    in.armed = true;
+    in.record_valid = true;
+    in.new_engine_frame = true;
+    in.presenting_frame = frame;
+    in.refresh_mask = 0b11;
+    return in;
+}
+
+fg::PresentInput native_po(uint32_t frame, Method method = Method::NATIVE) {
+    auto in = native_fresh(frame, method);
+    in.new_engine_frame = false;
+    return in;
+}
+
+void test_synced(int& failures) {
+    const auto expect = [&](bool condition, const char* message) {
+        if (!condition) { ++failures; std::cerr << "FAILED: " << message << '\n'; }
+    };
+
+    // 1. Happy path, one dispatch per present: the stash present dispatches the
+    // stashed eye, the publish present the other one. The first proven pair
+    // restarts both histories, every later proven pair generates; stash
+    // presents show the real pair.
+    {
+        Replay r{failures};
+        auto d = r.step(synced_held(100), "synced happy held 0");
+        expect(d.action == Action::RESET && d.dispatch == bit(stash_eye_at(100)) && d.reset == d.dispatch &&
+                   !d.chain_break,
+               "synced: first stash restarts the stashed eye only");
+        d = r.step(synced_pair(101), "synced happy pair 0");
+        expect(d.action == Action::RESET && d.dispatch == bit(1 - stash_eye_at(100)) && d.reset == d.dispatch &&
+                   !d.chain_break,
+               "synced: first proven pair restarts the other eye");
+        d = r.step(synced_held(102), "synced happy held 1");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == bit(stash_eye_at(102)) && d.reset == 0,
+               "synced: stash after a proven pair dispatches its eye, shows real");
+        d = r.step(synced_pair(103), "synced happy pair 1");
+        expect(d.action == Action::GENERATE && d.show_generated == 0b11 && d.generated_index == 1 &&
+                   d.dispatch == bit(1 - stash_eye_at(102)) && d.reset == 0,
+               "synced: second proven pair generates both eyes");
+        for (uint32_t k = 0; k < 5; ++k) {
+            d = r.step(synced_held(104 + 2 * k), "synced happy held n");
+            expect(d.action == Action::SHOW_REAL && d.dispatch == bit(stash_eye_at(104 + 2 * k)) && d.reset == 0,
+                   "synced: steady stash dispatches one eye, shows real");
+            d = r.step(synced_pair(105 + 2 * k), "synced happy pair n");
+            expect(d.action == Action::GENERATE && d.reset == 0 && (d.dispatch == 0b01 || d.dispatch == 0b10),
+                   "synced: steady pair generates with one dispatch");
+        }
+        const auto st = r.s.consume_stats();
+        expect(st.presents == 14 && st.generated == 6 && st.real == 8 && st.dispatches == 14 && st.resets == 2 &&
+                   st.chain_breaks == 0 && st.idle == 0,
+               "synced: happy-path stats");
+        const auto again = r.s.consume_stats();
+        expect(again.presents == 0 && again.dispatches == 0, "stats reset on consume");
+    }
+
+    // 1b. Hogwarts-class clock (the forced draw keeps the frame number): stash
+    // and publish share the presenting frame; pairs still chain.
+    {
+        Replay r{failures};
+        bool generated = false;
+        for (uint32_t k = 0; k < 4; ++k) {
+            auto held = synced_held(200 + k);
+            held.fresh_eye = (uint8_t)(k & 1u);
+            auto pair = held;
+            pair.pair_second = true;
+            pair.new_engine_frame = false;
+            pair.fresh_eye = (uint8_t)(1u - (k & 1u));
+            pair.refresh_mask = 0b11;
+            auto d = r.step(held, "hogwarts held");
+            expect(d.dispatch == bit(held.fresh_eye), "hogwarts: stash dispatches its eye");
+            d = r.step(pair, "hogwarts pair");
+            expect(d.dispatch == bit(pair.fresh_eye), "hogwarts: publish dispatches the other eye");
+            if (k >= 1) {
+                expect(d.action == Action::GENERATE, "hogwarts: generates from the second pair on");
+            }
+            generated |= d.action == Action::GENERATE;
+        }
+        expect(generated, "hogwarts: generated");
+    }
+
+    // 2. Static camera: single-eye publishes break the chain once, then idle
+    // with no dispatch; motion onset re-proves (restart, then generate).
+    {
+        Replay r{failures};
+        r.step(synced_held(10), "static h0");
+        r.step(synced_pair(11), "static p0");
+        r.step(synced_held(12), "static h1");
+        auto d = r.step(synced_pair(13), "static p1");
+        expect(d.action == Action::GENERATE, "static: generating before the camera stops");
+        d = r.step(synced_single(14, 0), "static s0");
+        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0, "static: first single-eye publish breaks");
+        d = r.step(synced_single(15, 1), "static s1");
+        expect(d.action == Action::SHOW_REAL && !d.chain_break && d.dispatch == 0, "static: then idles");
+        d = r.step(synced_single(16, 0), "static s2");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0, "static: keeps idling");
+        d = r.step(synced_held(17), "static motion h");
+        expect(d.action == Action::RESET && d.dispatch == bit(stash_eye_at(17)) && d.reset == d.dispatch,
+               "static: motion onset restarts the stashed eye");
+        d = r.step(synced_pair(18), "static motion p");
+        expect(d.action == Action::RESET && d.dispatch == bit(1 - stash_eye_at(17)) && d.reset == d.dispatch,
+               "static: motion onset restarts the other eye");
+        r.step(synced_held(19), "static motion h2");
+        d = r.step(synced_pair(20), "static motion p2");
+        expect(d.action == Action::GENERATE, "static: generates again after re-proof");
+    }
+
+    // 3. FIFO overflow: the serial moves and the presents lose their records.
+    {
+        Replay r{failures};
+        r.step(synced_held(10), "overflow h0");
+        r.step(synced_pair(11), "overflow p0");
+        r.step(synced_held(12), "overflow h1");
+        r.step(synced_pair(13), "overflow p1");
+        auto d = r.step(synced_naive(14, 0b11, 1), "overflow naive pair");
+        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0, "overflow: naive publish breaks");
+        d = r.step(synced_naive(15, 0b01, 1), "overflow naive single");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0, "overflow: no dispatch without records");
+        d = r.step(synced_held(16, 1), "overflow reproof h0");
+        expect(d.action == Action::RESET && d.reset == d.dispatch && d.dispatch != 0, "overflow: re-proof restarts the stash eye");
+        d = r.step(synced_pair(17, 1), "overflow reproof p0");
+        expect(d.action == Action::RESET && d.reset == d.dispatch && d.dispatch != 0, "overflow: re-proof restarts");
+        r.step(synced_held(18, 1), "overflow reproof h1");
+        d = r.step(synced_pair(19, 1), "overflow reproof p1");
+        expect(d.action == Action::GENERATE, "overflow: generates under the new serial");
+    }
+
+    // 4. Dropped records (serial moves, records keep coming): the next pair
+    // dispatches with a restart and shows real, the one after generates.
+    {
+        Replay r{failures};
+        r.step(synced_held(10), "drop h0");
+        r.step(synced_pair(11), "drop p0");
+        r.step(synced_held(12), "drop h1");
+        r.step(synced_pair(13), "drop p1");
+        auto d = r.step(synced_held(14, 3), "drop h2");
+        expect(d.action == Action::RESET && d.dispatch == bit(stash_eye_at(14)) && d.reset == d.dispatch &&
+                   d.chain_break,
+               "drop: serial change restarts the stashed eye");
+        d = r.step(synced_pair(15, 3), "drop p2");
+        expect(d.action == Action::RESET && d.dispatch == bit(1 - stash_eye_at(14)) && d.reset == d.dispatch &&
+                   d.show_generated == 0 && d.chain_break,
+               "drop: serial change restarts the other eye, real pair shown");
+        r.step(synced_held(16, 3), "drop h3");
+        d = r.step(synced_pair(17, 3), "drop p3");
+        expect(d.action == Action::GENERATE && d.reset == 0, "drop: next pair generates");
+    }
+
+    // 5. Anti-freeze: a stash already held when another pair-first record
+    // arrives publishes both eyes without pair evidence.
+    {
+        Replay r{failures};
+        r.step(synced_held(10), "antifreeze h0");
+        r.step(synced_pair(11), "antifreeze p0");
+        r.step(synced_held(12), "antifreeze h1");
+        r.step(synced_pair(13), "antifreeze p1");
+        r.step(synced_held(14), "antifreeze h2");
+        auto in = synced_held(15);
+        in.refresh_mask = 0b11; // record says pair-first, compositor published anyway
+        auto d = r.step(in, "antifreeze publish");
+        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0, "antifreeze: publish breaks the chain");
+        d = r.step(synced_single(16, 1), "antifreeze single pair-second");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0, "antifreeze: single-eye pair-second stays real");
+        r.step(synced_held(17), "antifreeze h3");
+        d = r.step(synced_pair(18), "antifreeze p3");
+        expect(d.action == Action::RESET && d.reset == d.dispatch && d.dispatch != 0, "antifreeze: re-proof restarts");
+        r.step(synced_held(19), "antifreeze h4");
+        d = r.step(synced_pair(20), "antifreeze p4");
+        expect(d.action == Action::GENERATE, "antifreeze: generates after re-proof");
+    }
+
+    // 7c. Synced re-present evidence: a record-less publish breaks, a
+    // record-less refresh-0 present is neutral.
+    {
+        Replay r{failures};
+        r.step(synced_held(10), "synced rp h0");
+        r.step(synced_pair(11), "synced rp p0");
+        r.step(synced_held(12), "synced rp h1");
+        r.step(synced_pair(13), "synced rp p1");
+        r.step(synced_held(14), "synced rp h2");
+        auto neutral = synced_held(14);
+        neutral.record_valid = false;
+        auto d = r.step(neutral, "synced rp neutral");
+        expect(d.action == Action::SHOW_REAL && !d.chain_break && d.dispatch == 0, "synced: record-less refresh 0 is neutral");
+        d = r.step(synced_pair(15), "synced rp p2");
+        expect(d.action == Action::GENERATE, "synced: chain survives a neutral present");
+        d = r.step(synced_naive(16, 0b01), "synced rp naive");
+        expect(d.action == Action::RESET && d.chain_break, "synced: record-less publish breaks");
+    }
+
+    // 9c. Loss of evidence (synced): naive pair publish mid-chain.
+    {
+        Replay r{failures};
+        r.step(synced_held(10), "synced loss h0");
+        r.step(synced_pair(11), "synced loss p0");
+        r.step(synced_held(12), "synced loss h1");
+        r.step(synced_pair(13), "synced loss p1");
+        r.step(synced_held(14), "synced loss h2");
+        auto d = r.step(synced_naive(15, 0b11), "synced loss naive");
+        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0, "synced: naive publish breaks");
+        r.step(synced_held(16), "synced loss h3");
+        d = r.step(synced_pair(17), "synced loss p3");
+        expect(d.action == Action::RESET && d.reset == d.dispatch && d.dispatch != 0, "synced: resume needs re-proof");
+    }
+
+    // A pair-second record without the stash present in front of it is no
+    // pair: no dispatch, no generation.
+    {
+        Replay r{failures};
+        r.step(synced_held(10), "synced nohold h0");
+        r.step(synced_pair(11), "synced nohold p0");
+        const auto d = r.step(synced_pair(12), "synced nohold p1");
+        expect(d.action != Action::GENERATE && d.dispatch == 0 && d.chain_break,
+               "synced: back-to-back pairs never generate");
+    }
+
+    // Same-eye pair (both draws rendered one eye): broken, never generated.
+    {
+        Replay r{failures};
+        r.step(synced_held(10), "same-eye h0");
+        r.step(synced_pair(11), "same-eye p0");
+        r.step(synced_held(12), "same-eye h1");
+        auto in = synced_pair(13);
+        in.fresh_eye = (uint8_t)stash_eye_at(12); // the stashed eye again
+        const auto d = r.step(in, "same-eye p1");
+        expect(d.action == Action::RESET && d.dispatch == 0 && d.chain_break, "synced: same-eye pair breaks");
+    }
+
+    // A failed dispatch (no depth / camera / backend refused) discards both
+    // histories; the pair it belonged to does not generate.
+    {
+        Replay r{failures};
+        r.step(synced_held(10), "fail h0");
+        r.step(synced_pair(11), "fail p0");
+        r.step(synced_held(12), "fail h1");
+        r.step(synced_pair(13), "fail p1");
+        auto d = r.step(synced_held(14), "fail h2");
+        expect(d.dispatch != 0, "fail: stash dispatch requested");
+        r.s.on_dispatch_failed();
+        d = r.step(synced_pair(15), "fail p2");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0 && !d.chain_break,
+               "fail: the pair of a failed stash is not proven, nothing dispatched");
+        d = r.step(synced_held(16), "fail h3");
+        expect(d.action == Action::RESET && d.reset == d.dispatch && d.dispatch != 0, "fail: next stash restarts");
+        r.step(synced_pair(17), "fail p3");
+        r.step(synced_held(18), "fail h4");
+        d = r.step(synced_pair(19), "fail p4");
+        expect(d.action == Action::GENERATE, "fail: generates after re-proof");
+        const auto st = r.s.consume_stats();
+        expect(st.failed == 1 && st.chain_breaks == 1, "fail: counted once, one chain break");
+    }
+
+    // The interpolator restarted the stashed eye on its own (camera jump):
+    // that pair shows real, the next one generates.
+    {
+        Replay r{failures};
+        r.step(synced_held(10), "jump h0");
+        r.step(synced_pair(11), "jump p0");
+        r.step(synced_held(12), "jump h1");
+        r.step(synced_pair(13), "jump p1");
+        r.step(synced_held(14), "jump h2");
+        r.s.on_history_restarted(stash_eye_at(14));
+        auto d = r.step(synced_pair(15), "jump p2");
+        expect(d.action == Action::SHOW_REAL && d.dispatch != 0 && d.reset == 0,
+               "jump: pair with a restarted stash eye dispatches, shows real");
+        r.step(synced_held(16), "jump h3");
+        d = r.step(synced_pair(17), "jump p3");
+        expect(d.action == Action::GENERATE, "jump: next pair generates");
+    }
+
+    // Records lost between the stash and its publish: not a pair.
+    {
+        Replay r{failures};
+        r.step(synced_held(10), "split drop h0");
+        r.step(synced_pair(11), "split drop p0");
+        r.step(synced_held(12), "split drop h1");
+        const auto d = r.step(synced_pair(13, 1), "split drop p1");
+        expect(d.action == Action::RESET && d.dispatch == 0 && d.chain_break, "synced: serial moved inside the pair");
+    }
+}
+
+void test_afr(int& failures) {
+    const auto expect = [&](bool condition, const char* message) {
+        if (!condition) { ++failures; std::cerr << "FAILED: " << message << '\n'; }
+    };
+
+    // 6. AFR with a frame gap.
+    {
+        Replay r{failures};
+        auto d = r.step(afr(10, 0), "afr 10");
+        expect(d.action == Action::RESET && d.dispatch == 0b01 && d.reset == 0b01, "afr: first left eye restarts");
+        d = r.step(afr(11, 1), "afr 11");
+        expect(d.action == Action::RESET && d.dispatch == 0b10 && d.reset == 0b10, "afr: first right eye restarts");
+        d = r.step(afr(12, 0), "afr 12");
+        expect(d.action == Action::GENERATE && d.show_generated == 0b01 && d.dispatch == 0b01 && d.reset == 0,
+               "afr: left generated at 11 beside real right 11");
+        d = r.step(afr(13, 1), "afr 13");
+        expect(d.action == Action::GENERATE && d.show_generated == 0b10, "afr: right generated at 12 beside real left 12");
+        // frame 14 never presents
+        d = r.step(afr(15, 1), "afr 15");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0b10 && d.reset == 0 && !d.chain_break,
+               "afr: right history still spaced, other eye stale -> real, no reset");
+        d = r.step(afr(16, 0), "afr 16");
+        expect(d.action == Action::RESET && d.reset == 0b01 && d.chain_break, "afr: left history broken by the gap");
+        d = r.step(afr(17, 1), "afr 17");
+        expect(d.action == Action::GENERATE && d.show_generated == 0b10, "afr: generates again after the gap");
+    }
+
+    // 7a. AFR re-present repeats the shown pair without dispatching.
+    {
+        Replay r{failures};
+        r.step(afr(10, 0), "afr rp 10");
+        r.step(afr(11, 1), "afr rp 11");
+        auto d = r.step(afr(12, 0), "afr rp 12");
+        expect(d.action == Action::GENERATE && d.show_generated == 0b01, "afr rp: generating");
+        d = r.step(afr_repeat(12, 0), "afr rp 12 again");
+        expect(d.action == Action::GENERATE && d.show_generated == 0b01 && d.dispatch == 0,
+               "afr rp: re-present repeats the shown mask, no dispatch");
+        d = r.step(afr(13, 1), "afr rp 13");
+        expect(d.action == Action::GENERATE && d.show_generated == 0b10 && d.reset == 0,
+               "afr rp: chain intact after a re-present");
+    }
+
+    // 9b. AFR loses its eye record.
+    {
+        Replay r{failures};
+        r.step(afr(10, 0), "afr loss 10");
+        r.step(afr(11, 1), "afr loss 11");
+        r.step(afr(12, 0), "afr loss 12");
+        auto in = afr(13, 1);
+        in.record_valid = false;
+        auto d = r.step(in, "afr loss 13");
+        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0, "afr: no record breaks, no dispatch");
+        d = r.step(afr(14, 0), "afr loss 14");
+        expect(d.action == Action::RESET && d.reset == 0b01, "afr: resume restarts left");
+        d = r.step(afr(15, 1), "afr loss 15");
+        expect(d.action == Action::RESET && d.reset == 0b10, "afr: resume restarts right");
+        d = r.step(afr(16, 0), "afr loss 16");
+        expect(d.action == Action::GENERATE, "afr: generates after re-proof");
+    }
+
+    // A refresh mask that is not the fresh eye's (compositor did something
+    // else) is no evidence.
+    {
+        Replay r{failures};
+        r.step(afr(10, 0), "afr mask 10");
+        r.step(afr(11, 1), "afr mask 11");
+        auto in = afr(12, 0);
+        in.refresh_mask = 0b11;
+        const auto d = r.step(in, "afr mask 12");
+        expect(d.action == Action::RESET && d.dispatch == 0, "afr: unexpected refresh mask breaks");
+    }
+}
+
+void test_native(int& failures) {
+    const auto expect = [&](bool condition, const char* message) {
+        if (!condition) { ++failures; std::cerr << "FAILED: " << message << '\n'; }
+    };
+
+    // 8. Fresh / present-only alternation, Native and AFW alike.
+    for (const auto method : {Method::NATIVE, Method::AFW}) {
+        Replay r{failures};
+        auto d = r.step(native_fresh(100, method), "native 100");
+        expect(d.action == Action::RESET && d.dispatch == 0b11 && d.reset == 0b11, "native: first fresh restarts");
+        d = r.step(native_po(100, method), "native po 100");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0, "native: present-only shows real");
+        d = r.step(native_fresh(101, method), "native 101");
+        expect(d.action == Action::GENERATE && d.show_generated == 0b11 && d.generated_index == 1 && d.reset == 0,
+               "native: fresh after a present-only generates");
+        d = r.step(native_po(101, method), "native po 101");
+        expect(d.action == Action::SHOW_REAL, "native: present-only shows the real pair");
+        d = r.step(native_fresh(102, method), "native 102");
+        expect(d.action == Action::GENERATE, "native: steady alternation generates");
+        d = r.step(native_fresh(103, method), "native 103 (no present-only)");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0b11 && d.reset == 0,
+               "native: two fresh in a row dispatch without reset, show real");
+        r.step(native_po(103, method), "native po 103");
+        d = r.step(native_fresh(104, method), "native 104");
+        expect(d.action == Action::GENERATE, "native: back to generating");
+        r.step(native_po(104, method), "native po 104");
+        d = r.step(native_fresh(106, method), "native 106 (gap)");
+        expect(d.action == Action::RESET && d.reset == 0b11 && d.chain_break, "native: frame gap restarts");
+    }
+
+    // 7b. Two present-only frames in a row are both real; the next fresh
+    // still generates.
+    {
+        Replay r{failures};
+        r.step(native_fresh(100), "native rp 100");
+        r.step(native_po(100), "native rp po");
+        r.step(native_fresh(101), "native rp 101");
+        auto d = r.step(native_po(101), "native rp po a");
+        expect(d.action == Action::SHOW_REAL, "native rp: first present-only real");
+        d = r.step(native_po(101), "native rp po b");
+        expect(d.action == Action::SHOW_REAL, "native rp: second present-only real");
+        d = r.step(native_fresh(102), "native rp 102");
+        expect(d.action == Action::GENERATE, "native rp: next fresh generates");
+    }
+
+    // 9a. Native fresh frame without its draw record.
+    {
+        Replay r{failures};
+        r.step(native_fresh(100), "native loss 100");
+        r.step(native_po(100), "native loss po0");
+        r.step(native_fresh(101), "native loss 101");
+        r.step(native_po(101), "native loss po1");
+        auto in = native_fresh(102);
+        in.record_valid = false;
+        auto d = r.step(in, "native loss 102");
+        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0, "native: no record breaks, no dispatch");
+        r.step(native_po(102), "native loss po2");
+        d = r.step(native_fresh(103), "native loss 103");
+        expect(d.action == Action::RESET && d.reset == 0b11, "native: resume needs a restart");
+        r.step(native_po(103), "native loss po3");
+        d = r.step(native_fresh(104), "native loss 104");
+        expect(d.action == Action::GENERATE, "native: generates after re-proof");
+    }
+}
+
+void test_resets(int& failures) {
+    const auto expect = [&](bool condition, const char* message) {
+        if (!condition) { ++failures; std::cerr << "FAILED: " << message << '\n'; }
+    };
+
+    // 10a. request_reset under AFR: each eye's next dispatch restarts once.
+    {
+        Replay r{failures};
+        r.step(afr(10, 0), "afr reset 10");
+        r.step(afr(11, 1), "afr reset 11");
+        r.step(afr(12, 0), "afr reset 12");
+        r.step(afr(13, 1), "afr reset 13");
+        r.s.request_reset();
+        auto d = r.step(afr(14, 0), "afr reset 14");
+        expect(d.action == Action::RESET && d.reset == 0b01 && d.chain_break, "afr reset: left restarts");
+        d = r.step(afr(15, 1), "afr reset 15");
+        expect(d.action == Action::RESET && d.reset == 0b10, "afr reset: right restarts");
+        d = r.step(afr(16, 0), "afr reset 16");
+        expect(d.action == Action::GENERATE && d.reset == 0, "afr reset: then generates");
+        d = r.step(afr(17, 1), "afr reset 17");
+        expect(d.action == Action::GENERATE && d.reset == 0, "afr reset: both eyes generate again");
+    }
+
+    // 10b. request_reset under Native.
+    {
+        Replay r{failures};
+        r.step(native_fresh(100), "native reset 100");
+        r.step(native_po(100), "native reset po0");
+        r.step(native_fresh(101), "native reset 101");
+        r.s.request_reset();
+        auto d = r.step(native_po(101), "native reset po1");
+        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0, "native reset: discarded at the next present");
+        d = r.step(native_fresh(102), "native reset 102");
+        expect(d.action == Action::RESET && d.reset == 0b11 && !d.chain_break, "native reset: next fresh restarts");
+        r.step(native_po(102), "native reset po2");
+        d = r.step(native_fresh(103), "native reset 103");
+        expect(d.action == Action::GENERATE, "native reset: then generates");
+    }
+
+    // 10c. Method switch Synced -> Native.
+    {
+        Replay r{failures};
+        r.step(synced_held(10), "switch h0");
+        r.step(synced_pair(11), "switch p0");
+        r.step(synced_held(12), "switch h1");
+        r.step(synced_pair(13), "switch p1");
+        auto d = r.step(native_fresh(14), "switch native 14");
+        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0b11 && d.reset == 0b11,
+               "switch: chain break + restarted dispatch");
+        r.step(native_po(14), "switch po");
+        d = r.step(native_fresh(15), "switch native 15");
+        expect(d.action == Action::GENERATE, "switch: native generates after its own proof");
+    }
+
+    // 10d. Disarm and re-arm.
+    {
+        Replay r{failures};
+        r.step(native_fresh(100), "disarm 100");
+        r.step(native_po(100), "disarm po0");
+        r.step(native_fresh(101), "disarm 101");
+        auto off = native_po(101);
+        off.armed = false;
+        auto d = r.step(off, "disarm off 1");
+        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0, "disarm: one RESET");
+        off = native_fresh(102);
+        off.armed = false;
+        d = r.step(off, "disarm off 2");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0, "disarm: then real, no dispatch");
+        d = r.step(native_fresh(103), "rearm 103");
+        expect(d.action == Action::RESET && d.reset == 0b11, "rearm: restart dispatch");
+    }
+
+    // 10e. Leaving synced (the method stays, the pair lock goes).
+    {
+        Replay r{failures};
+        r.step(synced_held(10), "leave h0");
+        r.step(synced_pair(11), "leave p0");
+        r.step(synced_held(12), "leave h1");
+        r.step(synced_pair(13), "leave p1");
+        auto in = synced_pair(14);
+        in.synced_pair = false;
+        auto d = r.step(in, "leave unsynced 1");
+        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0, "leave: chain break");
+        d = r.step(in, "leave unsynced 2");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0, "leave: then real");
+    }
+}
+
+void test_monotonic_and_factor(int& failures) {
+    const auto expect = [&](bool condition, const char* message) {
+        if (!condition) { ++failures; std::cerr << "FAILED: " << message << '\n'; }
+    };
+
+    // 11. One long replay across everything: the Replay invariants enforce
+    // consecutive per-eye IDs through resets, disarm and method switches.
+    {
+        Replay r{failures};
+        uint32_t f = 1000;
+        for (int k = 0; k < 4; ++k) {
+            r.step(synced_held(f++), "long synced h");
+            r.step(synced_pair(f++), "long synced p");
+        }
+        r.step(synced_single(f++, 0), "long static");
+        r.step(synced_naive(f++, 0b11, 7), "long overflow");
+        for (int k = 0; k < 6; ++k) {
+            r.step(afr(f, (int)(f & 1u)), "long afr");
+            ++f;
+        }
+        r.s.request_reset();
+        for (int k = 0; k < 4; ++k) {
+            r.step(afr(f, (int)(f & 1u)), "long afr after reset");
+            ++f;
+        }
+        for (int k = 0; k < 4; ++k) {
+            r.step(native_fresh(f), "long native");
+            r.step(native_po(f++), "long native po");
+        }
+        auto off = native_fresh(f++);
+        off.armed = false;
+        r.step(off, "long disarm");
+        for (int k = 0; k < 3; ++k) {
+            r.step(native_fresh(f, Method::AFW), "long afw");
+            r.step(native_po(f++, Method::AFW), "long afw po");
+        }
+        for (int k = 0; k < 3; ++k) {
+            r.step(synced_held(f++, 7), "long synced again h");
+            r.step(synced_pair(f++, 7), "long synced again p");
+        }
+
+        // synced 4 pairs (8 eye dispatches) + afr 6 + 4 (5 each eye) +
+        // native 4 fresh (8) + afw 3 fresh (6) + synced 3 pairs (6).
+        expect(r.dispatched[0] == 4 + 5 + 4 + 3 + 3 && r.dispatched[1] == 4 + 5 + 4 + 3 + 3,
+               "long: per-eye dispatch counts");
+        expect(r.last_id[0] == r.dispatched[0] && r.last_id[1] == r.dispatched[1],
+               "long: frame IDs never reset (one per dispatch, from 1)");
+        const auto st = r.s.consume_stats();
+        expect(st.dispatches == r.dispatched[0] + r.dispatched[1], "long: stats count every eye dispatch");
+        expect(st.generated + st.real == st.presents, "long: every present is generated or real");
+    }
+
+    // 12. Generation factor as a parameter: Native at 3x shows both generated
+    // frames; Synced and AFR (whose cadence is fixed at 2x) never generate.
+    {
+        Replay r{failures, 3};
+        auto d = r.step(native_fresh(100), "x3 100");
+        expect(d.action == Action::RESET, "x3: first fresh restarts");
+        expect(r.step(native_po(100), "x3 po a").action == Action::SHOW_REAL, "x3: present-only before proof real");
+        expect(r.step(native_po(100), "x3 po b").action == Action::SHOW_REAL, "x3: second present-only real");
+        d = r.step(native_fresh(101), "x3 101");
+        expect(d.action == Action::GENERATE && d.generated_index == 1 && d.dispatch == 0b11,
+               "x3: fresh shows generated frame 1");
+        d = r.step(native_po(101), "x3 po c");
+        expect(d.action == Action::GENERATE && d.generated_index == 2 && d.dispatch == 0,
+               "x3: present-only shows generated frame 2, no dispatch");
+        d = r.step(native_po(101), "x3 po d");
+        expect(d.action == Action::SHOW_REAL, "x3: last present-only shows real");
+        d = r.step(native_fresh(102), "x3 102");
+        expect(d.action == Action::GENERATE && d.generated_index == 1, "x3: steady");
+    }
+    {
+        Replay r{failures, 3};
+        bool generated = false;
+        uint32_t dispatches = 0;
+        for (uint32_t k = 0; k < 4; ++k) {
+            generated |= r.step(synced_held(10 + 2 * k), "x3 synced h").action == Action::GENERATE;
+            const auto d = r.step(synced_pair(11 + 2 * k), "x3 synced p");
+            generated |= d.action == Action::GENERATE;
+            dispatches += d.dispatch;
+        }
+        for (uint32_t n = 20; n < 28; ++n) {
+            const auto d = r.step(afr(n, (int)(n & 1u)), "x3 afr");
+            generated |= d.action == Action::GENERATE;
+            dispatches += d.dispatch;
+        }
+        expect(!generated && dispatches == 0, "x3: synced and AFR never generate or dispatch");
+    }
+}
+} // namespace
+
+int test_flat3d_framegen_scheduler() {
+    int failures{};
+    test_synced(failures);
+    test_afr(failures);
+    test_native(failures);
+    test_resets(failures);
+    test_monotonic_and_factor(failures);
+    return failures;
+}

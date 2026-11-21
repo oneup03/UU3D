@@ -50,3 +50,8 @@ src/mods/vr/shaders/Compiled/*.pdb
 
 # Shipped AFW plugin (bundled by the release workflow; see dev-release.yml)
 !dependencies/PDAFWPlugin.dll
+
+# dependencies/amd_fidelityfx_framegeneration_dx12.dll (AMD FidelityFX frame
+# generation runtime, ~30 MB) is deliberately NOT tracked: the release workflow
+# fetches it from the pinned FidelityFX SDK tag and checks its SHA-256 (see
+# dependencies/vendor/ffx-api/SOURCE.txt). A local copy there stays ignored.

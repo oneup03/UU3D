@@ -36,6 +36,14 @@ public:
     std::string depth_trace_summary() const;
     Microsoft::WRL::ComPtr<ID3D12Resource> captured_depth_snapshot() const;
     bool has_captured_depth() const;
+    // Bumped by every verified capture (0 after a reset / resize). A consumer
+    // that sees it unchanged since its previous frame holds an older snapshot.
+    uint64_t captured_depth_generation() const;
+    // Opening windows were seen, so snapshots hold the depth written THIS frame;
+    // closing-window snapshots hold the previous frame's depth.
+    bool captures_same_frame_depth() const {
+        return m_opening_capture_seen.load(std::memory_order_acquire);
+    }
 
     // Match a DSV/RDG candidate against the presentation source extent.
     void set_depth_trace_expected_extent(uint32_t width, uint32_t height);

@@ -511,10 +511,24 @@ private:
     // D3D12Hook depth-stencil observer (no engine hook). See DepthStencilObserver.
     d3d12::DepthStencilCaptureObserver m_flat3d_depth_observer{};
 
+    // Frame generation: the DSV observer's capture generation seen by the last
+    // present (a snapshot is this frame's only if the generation moved since).
+    uint64_t m_flat3d_fg_dsv_generation{0};
+    uint64_t m_flat3d_fg_timestamp_hz{0};
+
 public:
     // Diagnostic string for the 3D Display page's DSV Observer status line.
     std::string get_flat3d_depth_trace_summary() const {
         return m_flat3d_depth_observer.depth_trace_summary();
+    }
+
+    // Per-eye frame generation (Flat3D, D3D12): backend state for the arming
+    // predicate (cheap, any thread) and the 3D Display page's status block.
+    flat3d::Flat3DCompositorD3D12::FrameGenBackend get_flat3d_framegen_backend() const {
+        return m_flat3d_compositor.framegen_backend();
+    }
+    flat3d::Flat3DCompositorD3D12::FrameGenStatus get_flat3d_framegen_status() const {
+        return m_flat3d_compositor.framegen_status();
     }
 
 private:

@@ -32,6 +32,7 @@
 #include <utility/String.hpp>
 
 #include <sdk/CVar.hpp>
+#include <sdk/ConsoleManager.hpp>
 #include <sdk/FBoolProperty.hpp>
 #include <sdk/UFunction.hpp>
 #include <sdk/UEngine.hpp>
@@ -2998,9 +2999,10 @@ void VR::update_flat3d_params() {
                 hz = 60;
             }
 
-            // AFR-family: one eye per present. Native stereo: both eyes per
-            // present.
-            const int mult = is_using_afr() ? 2 : 1;
+            // AFR-family without frame generation: one eye per present. Native
+            // stereo, or any method with frame generation armed: a complete
+            // pair per present (flat3d_presents_full_pairs).
+            const int mult = flat3d_presents_full_pairs() ? 1 : 2;
             const bool half_rate = m_flat3d_vsync->value() == 3;
 
             if (half_rate) {
@@ -3020,8 +3022,10 @@ void VR::update_flat3d_params() {
                 const int interval = mult == 2 ? 1 : 2;
                 const int paced = std::max(1, (mult * hz) / 2);
 
-                static int s_last_logged_half = -2;
-                const int key = guard_unavailable ? paced : -1;
+                static int s_last_logged_half = 0;
+                // Negative = the interval in effect (it changes with frame
+                // generation arming), positive = the timer cap.
+                const int key = guard_unavailable ? paced : -interval;
 
                 if (key != s_last_logged_half) {
                     s_last_logged_half = key;
@@ -3160,6 +3164,11 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
     // resolution-change windows and extreme-compat Native, not just the
     // explicit Synced Sequential method.
     p.afr_synced_pair = p.afr_frame && is_using_synchronized_afr();
+    // Frame generation evidence (Flat3DFrameParams): the engine-frame clock this
+    // present sits on, read before on_post_present syncs the counters - the same
+    // reads the pair lock below makes.
+    p.new_engine_frame = m_frame_count != m_render_frame_count;
+    p.presenting_frame = (uint32_t)m_render_frame_count;
 
     // Pair-second detection: camera identity ONLY. The view-offset hook pushes
     // one record per eye draw — true when that draw's raw game camera was
@@ -3195,6 +3204,11 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
             static uint32_t s_same_eye_pairs = 0;
             static uint32_t s_slot_mismatch = 0;
             static uint32_t s_rec_dropped = 0;
+            static uint32_t s_rec_drop_serial = 0; // never reset (frame generation drop serial)
+            // Ground truth vs the camera-identity match (diagnostic only): popped
+            // records whose forced-second-draw bit agreed with their match bit.
+            static uint32_t s_forced_agree = 0;
+            static uint32_t s_forced_total = 0;
 
             // Discard records for engine frames that will never present
             // (dropped frames, menu transitions) — matching by frame number
@@ -3211,6 +3225,7 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
                    (int32_t)(flat3d->pair_second_fifo.front().frame - presenting_frame) < 0) {
                 flat3d->pair_second_fifo.pop_front();
                 ++s_rec_dropped;
+                ++s_rec_drop_serial;
             }
 
             if (!flat3d->pair_second_fifo.empty() &&
@@ -3218,6 +3233,13 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
                 const uint8_t record = flat3d->pair_second_fifo.front().flags;
                 pair_second = (record & 1u) != 0;
                 const int rec_eye = (record >> 1) & 1;
+
+                // bit2 = pushed during the forced second FViewport::Draw. Data only:
+                // it never feeds the pair lock or the frame generation evidence.
+                ++s_forced_total;
+                if (((record & 4u) != 0) == pair_second) {
+                    ++s_forced_agree;
+                }
 
                 // A published pair whose two draws rendered the SAME eye is the
                 // depth-squish failure mode — count it directly.
@@ -3276,6 +3298,12 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
                 }
             }
 
+            // Frame generation evidence: pair_second is proven only when it came
+            // from a popped record; any record ever lost (dropped above, or
+            // cleared on a push-side overflow) moves the serial.
+            p.afr_pair_record_valid = popped;
+            p.afr_pair_drop_serial = s_rec_drop_serial + flat3d->pair_overflow_count;
+
             // Visible world-update pacing: the screen only changes on presents
             // that publish (pair_second true with a fresh engine frame). Their
             // rate is the effective world framerate the user perceives —
@@ -3303,7 +3331,7 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
             if (now - s_last_diag >= std::chrono::seconds(5)) {
                 const auto window_s = std::chrono::duration<double>(now - s_last_diag).count();
                 s_last_diag = now;
-                spdlog::info("[Flat3D][sync-pair] pushes={} matches={} pops={} empty={} fifo={} world_ups={:.1f}/s max_gap={:.0f}ms same_eye_pairs={} stalls={} slot_mismatch={} drops={}",
+                spdlog::info("[Flat3D][sync-pair] pushes={} matches={} pops={} empty={} fifo={} world_ups={:.1f}/s max_gap={:.0f}ms same_eye_pairs={} stalls={} slot_mismatch={} drops={} forced_agree={}/{}",
                     flat3d->pair_push_count, flat3d->pair_match_count,
                     flat3d->pair_pop_count, flat3d->pair_empty_count,
                     flat3d->pair_second_fifo.size(),
@@ -3312,10 +3340,13 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
                     s_same_eye_pairs,
                     flat3d->pair_stall_count.exchange(0, std::memory_order_relaxed),
                     s_slot_mismatch,
-                    s_rec_dropped);
+                    s_rec_dropped,
+                    s_forced_agree, s_forced_total);
                 s_same_eye_pairs = 0;
                 s_slot_mismatch = 0;
                 s_rec_dropped = 0;
+                s_forced_agree = 0;
+                s_forced_total = 0;
                 flat3d->pair_push_count = 0;
                 flat3d->pair_match_count = 0;
                 flat3d->pair_pop_count = 0;
@@ -3330,6 +3361,55 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
     p.afr_pair_second = pair_second;
     p.native_stereo_layout = is_native_stereo_fix_enabled();
     p.paper_white_nits = m_flat3d_hdr_paper_white->value();
+
+    // Frame generation cadence probe (debug toggle, Flat3D + Native Stereo): the
+    // game thread skips every other engine tick or viewport draw with no forced
+    // redraw (FFakeStereoRenderingHook); this side counts what reaches Present.
+    // presents ~= draws + skipped means a skipped tick/draw still presents (the
+    // present-only frame frame generation needs); fresh = presents carrying a
+    // new engine frame.
+    if (flat3d != nullptr) {
+        static bool s_probe_was_active = false;
+        static uint32_t s_probe_presents = 0;
+        static uint32_t s_probe_fresh = 0;
+        static auto s_probe_last_diag = std::chrono::steady_clock::now();
+        const bool probe = is_flat3d_framegen_probe_active();
+        const char* probe_method =
+            get_synced_sequential_method() == SyncedSequentialMethod::SKIP_DRAW ? "skip-draw" : "skip-tick";
+
+        if (probe != s_probe_was_active) {
+            s_probe_was_active = probe;
+            s_probe_presents = 0;
+            s_probe_fresh = 0;
+            s_probe_last_diag = std::chrono::steady_clock::now();
+            flat3d->fg_probe_draws.store(0, std::memory_order_relaxed);
+            flat3d->fg_probe_skips.store(0, std::memory_order_relaxed);
+
+            if (probe) {
+                spdlog::info("[Flat3D][framegen-probe] on ({})", probe_method);
+            } else {
+                spdlog::info("[Flat3D][framegen-probe] off");
+            }
+        }
+
+        if (probe) {
+            ++s_probe_presents;
+            if (p.new_engine_frame) {
+                ++s_probe_fresh;
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            if (now - s_probe_last_diag >= std::chrono::seconds(5)) {
+                s_probe_last_diag = now;
+                spdlog::info("[Flat3D][framegen-probe] presents={} fresh={} skipped={} draws={} method={}",
+                             s_probe_presents, s_probe_fresh,
+                             flat3d->fg_probe_skips.exchange(0, std::memory_order_relaxed),
+                             flat3d->fg_probe_draws.exchange(0, std::memory_order_relaxed), probe_method);
+                s_probe_presents = 0;
+                s_probe_fresh = 0;
+            }
+        }
+    }
 
     if (flat3d == nullptr || eye_w == 0) {
         return p;
@@ -3783,6 +3863,203 @@ void text_disabled_wrapped(const char* text) {
 }
 } // namespace
 
+// The arming predicate. Reads option values, the render method and atomics the
+// D3D12 side publishes, nothing that needs the engine: safe from the game thread
+// and the present thread.
+VR::Flat3DFrameGenBlock VR::flat3d_framegen_block() const {
+    if (!m_flat3d_framegen->value()) {
+        return FG_OPTION_OFF;
+    }
+
+    if (!is_using_flat3d()) {
+        return FG_NOT_FLAT3D;
+    }
+
+    if (!m_is_d3d12) {
+        return FG_NOT_DX12;
+    }
+
+    switch (m_d3d12.get_flat3d_framegen_backend()) {
+    case vrmod::flat3d::Flat3DCompositorD3D12::FrameGenBackend::UNTRIED:
+        return FG_BACKEND_PENDING;
+    case vrmod::flat3d::Flat3DCompositorD3D12::FrameGenBackend::FAILED:
+        return FG_BACKEND_FAILED;
+    default:
+        break;
+    }
+
+    // Strict Synced Sequential only: is_using_synchronized_afr() also covers
+    // AFW's warmup / resolution-change windows and extreme-compat Native, which
+    // are not this cadence.
+    switch (m_rendering_method->value()) {
+    case RenderingMethod::SYNCHRONIZED:
+        break;
+    case RenderingMethod::ALTERNATING:
+        return FG_METHOD_AFR;
+    case RenderingMethod::ALTERNATE_FRAMEWARP:
+        return FG_METHOD_AFW;
+    default:
+        return FG_METHOD_NATIVE;
+    }
+
+    if (m_extreme_compat_mode->value()) {
+        return FG_EXTREME_COMPAT;
+    }
+
+    // The game's Streamline frame-generation swapchain (D3D12Hook's flag; its
+    // hook retargeting is untouched).
+    if (const auto& hook = g_framework->get_d3d12_hook(); hook != nullptr && hook->is_framegen_swapchain()) {
+        return FG_GAME_FRAMEGEN;
+    }
+
+    if (m_flat3d_framegen_screenshot.load(std::memory_order_relaxed)) {
+        return FG_SCREENSHOT;
+    }
+
+    return FG_ARMED;
+}
+
+std::string VR::flat3d_framegen_status_reason() const {
+    switch (flat3d_framegen_block()) {
+    case FG_ARMED:
+        return {};
+    case FG_OPTION_OFF:
+        return g_framework->is_dx11() ? "Requires DX12." : "Off.";
+    case FG_NOT_FLAT3D:
+        return "3D Display mode is not the active runtime.";
+    case FG_NOT_DX12:
+        return "Requires DX12.";
+    case FG_BACKEND_PENDING:
+        return "Loading the FSR frame generation runtime...";
+    case FG_BACKEND_FAILED: {
+        auto backend = m_d3d12.get_flat3d_framegen_status().backend;
+        if (backend.rfind("provider DLL not found", 0) == 0) {
+            return "Unavailable - amd_fidelityfx_framegeneration_dx12.dll is missing next to UEVRBackend.dll.";
+        }
+        return "Unavailable for this session - " + backend;
+    }
+    case FG_METHOD_NATIVE:
+        return "Not supported with Native Stereo yet - Synchronized Sequential only for now.";
+    case FG_METHOD_AFR:
+        return "Not supported with Alternating/AFR yet - Synchronized Sequential only for now.";
+    case FG_METHOD_AFW:
+        return "Not supported with Alternate Frame Warping yet - Synchronized Sequential only for now.";
+    case FG_EXTREME_COMPAT:
+        return "Not supported with Extreme Compatibility Mode yet.";
+    case FG_GAME_FRAMEGEN:
+        return "Off - the game presents through a Streamline (DLSS Frame Generation) swapchain. "
+               "Turn the game's frame generation off; if this stays, the title cannot use ours yet.";
+    case FG_SCREENSHOT:
+        return "Paused while a 3D screenshot is captured.";
+    }
+
+    return {};
+}
+
+const char* VR::flat3d_framegen_method_tag() const {
+    if (m_extreme_compat_mode->value()) {
+        return "extreme-compat";
+    }
+
+    switch (m_rendering_method->value()) {
+    case RenderingMethod::SYNCHRONIZED:
+        return "synced";
+    case RenderingMethod::ALTERNATING:
+        return "afr";
+    case RenderingMethod::ALTERNATE_FRAMEWARP:
+        return "afw";
+    default:
+        return "native";
+    }
+}
+
+void VR::flat3d_framegen_log_transition() {
+    // Starts as "option off" so a session that never enables the option logs
+    // nothing at all.
+    static Flat3DFrameGenBlock s_last = FG_OPTION_OFF;
+    const auto block = flat3d_framegen_block();
+
+    if (block == s_last) {
+        return;
+    }
+
+    s_last = block;
+
+    if (block == FG_ARMED) {
+        spdlog::info("[Flat3D][framegen] armed ({})", flat3d_framegen_method_tag());
+    } else {
+        spdlog::info("[Flat3D][framegen] not armed: {}", flat3d_framegen_status_reason());
+    }
+}
+
+// The game's own frame generation runs on the swapchain, behind our per-eye
+// compose: keep it off while ours is armed. Game thread (console variables);
+// written only when the cvar exists and is not 0 already, nothing is restored
+// implicitly. Same access pattern as CVarManager's Aphelion frame-generation pass.
+void VR::flat3d_framegen_neutralise_game_framegen() {
+    if (!is_flat3d_framegen_armed()) {
+        return;
+    }
+
+    static auto s_last_check = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+
+    if (now - s_last_check < std::chrono::seconds(1)) {
+        return;
+    }
+
+    s_last_check = now;
+
+    struct GameFrameGenCVar {
+        const wchar_t* name;
+        sdk::IConsoleVariable* var;
+        uint32_t lookups;
+    };
+    static GameFrameGenCVar s_cvars[]{
+        {L"r.Streamline.DLSSG.Enable", nullptr, 0},
+        {L"r.FidelityFX.FI.Enabled", nullptr, 0},
+    };
+
+    const auto console_manager = sdk::FConsoleManager::get();
+
+    if (console_manager == nullptr) {
+        return;
+    }
+
+    for (auto& c : s_cvars) {
+        if (c.var == nullptr) {
+            // The console object list is scanned linearly: look a missing name
+            // up for the first minute only (plugins register their cvars at load).
+            if (c.lookups >= 60) {
+                continue;
+            }
+            ++c.lookups;
+            c.var = (sdk::IConsoleVariable*)console_manager->find(c.name);
+            if (c.var == nullptr) {
+                continue;
+            }
+        }
+
+        try {
+            const int before = c.var->GetInt();
+            if (before == 0) {
+                continue;
+            }
+            const bool ok = c.var->Set(L"0");
+            spdlog::info("[Flat3D][framegen] game frame generation off: {} {} -> 0 ({})", utility::narrow(c.name),
+                         before, ok ? "set" : "set failed, giving up on it");
+            if (!ok) {
+                c.var = nullptr;
+                c.lookups = 60;
+            }
+        } catch (...) {
+            spdlog::warn("[Flat3D][framegen] could not write {}", utility::narrow(c.name));
+            c.var = nullptr;
+            c.lookups = 60;
+        }
+    }
+}
+
 void VR::on_draw_sidebar_flat3d() {
     auto flat3d = get_flat3d_runtime();
     const bool active = is_using_flat3d();
@@ -3874,6 +4151,53 @@ void VR::on_draw_sidebar_flat3d() {
                           "present every refresh (one eye each). Paced on the display's vblank even\n"
                           "while the 3D app covers the game window, with t.MaxFPS uncapped - use\n"
                           "this if you see a stutter every few minutes with those outputs.");
+    }
+
+    // Frame Generation: usable under DX12 when the FSR runtime sits next to the
+    // backend and has not failed this session (an option that is already on can
+    // always be turned off). Transient reasons (method, warmup, screenshot) show
+    // as status only.
+    {
+        static const bool s_provider_present = [] {
+            const auto dir = utility::get_module_directoryw(GetModuleHandleW(L"UEVRBackend.dll"));
+            return dir.has_value() &&
+                   GetFileAttributesW((*dir + L"\\amd_fidelityfx_framegeneration_dx12.dll").c_str()) !=
+                       INVALID_FILE_ATTRIBUTES;
+        }();
+        const auto backend = m_d3d12.get_flat3d_framegen_backend();
+        const bool usable = !g_framework->is_dx11() && s_provider_present &&
+                            backend != vrmod::flat3d::Flat3DCompositorD3D12::FrameGenBackend::FAILED;
+
+        ImGui::BeginDisabled(!usable && !m_flat3d_framegen->value());
+        m_flat3d_framegen->draw("Frame Generation");
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Per-eye AMD FSR 3.1 frame generation: each eye is interpolated on its\n"
+                              "own before the 3D pack, so every refresh shows a complete new stereo pair.\n"
+                              "The game itself runs at HALF the pair rate, and latency rises by about\n"
+                              "one pair interval (the real pair is shown one present later).\n"
+                              "Synchronized Sequential only for now, DX12 only. The game's own frame\n"
+                              "generation is switched off while this runs. VSync Override keeps its\n"
+                              "meaning: No-Tear Fast caps the game at 1x refresh instead of 2x.");
+        }
+
+        if (const auto reason = flat3d_framegen_status_reason(); !reason.empty()) {
+            if (!usable || m_flat3d_framegen->value()) {
+                text_disabled_wrapped(!s_provider_present && !g_framework->is_dx11()
+                                          ? "Unavailable - amd_fidelityfx_framegeneration_dx12.dll is missing next to "
+                                            "UEVRBackend.dll."
+                                          : reason.c_str());
+            }
+        } else {
+            const auto st = m_d3d12.get_flat3d_framegen_status();
+            const std::string state = "State: " + (st.state.empty() ? std::string{"starting"} : st.state);
+            text_disabled_wrapped(state.c_str());
+            ImGui::TextDisabled("FSR %s | depth: %s", st.provider.empty() ? "?" : st.provider.c_str(),
+                                st.depth.empty() ? "?" : st.depth.c_str());
+            ImGui::TextDisabled("Motion vectors: %s", st.mv.empty() ? "?" : st.mv.c_str());
+            ImGui::TextDisabled("Last 5 s: %u generated, %u real | %.0f MB per eye", st.generated, st.real,
+                                (double)st.memory_per_eye / (1024.0 * 1024.0));
+        }
     }
 
     m_flat3d_force_sdr->draw("Force SDR Output");
@@ -4496,6 +4820,39 @@ void VR::on_draw_sidebar_flat3d() {
                 "    app), Apply, and relaunch; OR\n"
                 "  - Set the environment variable UEVR_D3D12_DEBUG=1 if UEVR injects at startup.\n"
                 "If neither is done, the log explains that no debug layer was found. D3D12 only.");
+        }
+
+        // Frame generation debug (advanced view only).
+        if (m_flat3d_framegen_debug_show->should_draw_option()) {
+            m_flat3d_framegen_debug_show->draw("Frame Gen Debug Show");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "Debug for Frame Generation. Generated Frames Only shows each generated\n"
+                    "pair twice (over the real pair after it), so artifacts are easy to see.\n"
+                    "Real Frames Only shows the real pair on every present: frame generation\n"
+                    "keeps running (the game still at half the pair rate), nothing generated\n"
+                    "is shown. Normal = alternate generated and real.");
+            }
+        }
+        if (m_flat3d_framegen_debug_view->should_draw_option()) {
+            m_flat3d_framegen_debug_view->draw("Frame Gen FSR Debug View");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Debug for Frame Generation: FSR draws its own debug view into the\n"
+                                  "generated eyes. Leave off.");
+            }
+        }
+
+        // Advanced option: drawn (and given a tooltip) only in the advanced view.
+        if (m_flat3d_framegen_probe->should_draw_option()) {
+            m_flat3d_framegen_probe->draw("Frame Gen Cadence Probe");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "Debug, Native Stereo only. Skips every other engine tick (or viewport\n"
+                    "draw, per the Synced Sequential Method setting) with no redraw, so the\n"
+                    "game runs at half its frame rate, and logs a [Flat3D][framegen-probe]\n"
+                    "line every 5 seconds showing whether the skipped frames still present.\n"
+                    "Leave off.");
+            }
         }
 
         ImGui::TreePop();

@@ -19,6 +19,9 @@
 #include <spdlog/spdlog.h>
 
 #include "Flat3DCompositorD3D12.hpp"
+#include "Flat3DFrameGen.hpp"
+#include "Flat3DFrameGenInputs.hpp"
+#include "Flat3DFrameGenScheduler.hpp"
 
 #ifdef UEVR_FLAT3D_HAS_LEIASR_DX12
 // No SR SDK headers here: everything goes through SR-lib's facade, which keeps
@@ -88,7 +91,111 @@ DXGI_FORMAT screenshot_8bit_format(DXGI_FORMAT backbuffer_format) {
     return is_srgb_format(backbuffer_format) ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
                                              : DXGI_FORMAT_B8G8R8A8_UNORM;
 }
+
+// --- frame generation helpers ------------------------------------------------
+void framegen_log_sink(framegen::LogLevel level, const char* message) {
+    switch (level) {
+    case framegen::LogLevel::ERR:
+        spdlog::error("{}", message);
+        break;
+    case framegen::LogLevel::WARN:
+        spdlog::warn("{}", message);
+        break;
+    default:
+        spdlog::info("{}", message);
+        break;
+    }
+}
+
+// Format of the frame generation pair textures. FFX reads the scene copy as
+// UNORM / FLOAT (an sRGB-typed input breaks generation) and writes the generated
+// eye through a UAV (no sRGB UAVs), so sRGB-typed eye formats get their typeless
+// family. CopyResource to and from m_eye_tex stays legal (same format group).
+DXGI_FORMAT framegen_copy_format(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    default:
+        return f;
+    }
+}
+
+// Alpha-only fullscreen write: FFX leaves the generated eye's alpha undefined,
+// so the shown copy gets alpha = 1 before the overlays blend on top.
+const char* const g_framegen_alpha_hlsl = R"(
+float4 vs_main(uint id : SV_VertexID) : SV_Position {
+    const float2 uv = float2((float)((id << 1) & 2), (float)(id & 2));
+    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+float4 ps_main() : SV_Target {
+    return float4(0.0, 0.0, 0.0, 1.0);
+}
+)";
 } // namespace
+
+// Frame generation state, created the first time the provider is loaded.
+struct Flat3DCompositorD3D12::FrameGen {
+    framegen::Backend backend{};
+    framegen::InputResolver resolver{};
+    framegen::Scheduler scheduler{2};
+
+    bool load_attempted{false};
+    bool resources{false}; // pair textures, resolver, alpha PSO, timing (per setup())
+    bool active{false};    // the last present ran the frame generation path
+    bool last_shown_generated{false};
+    std::chrono::steady_clock::time_point inactive_since{};
+
+    ComPtr<ID3D12PipelineState> alpha_pso{};
+
+    // GPU time of the frame generation block (resolve + dispatch): one pair of
+    // timestamps per ring slot, read back when the slot comes around again.
+    ComPtr<ID3D12QueryHeap> ts_heap{};
+    ComPtr<ID3D12Resource> ts_readback{};
+    bool ts_written[kRing]{};
+    uint64_t ts_hz{0};
+    double disp_ms_sum{0.0};
+    uint32_t disp_samples{0};
+
+    // 5 s window (presents actually shown generated / real, inputs missing).
+    std::chrono::steady_clock::time_point window_start{};
+    uint32_t shown_gen{0};
+    uint32_t shown_real{0};
+    uint32_t no_depth{0};
+    uint32_t no_camera{0};
+    uint32_t dispatch_fail{0};
+    uint32_t history_restarts{0};
+
+    // Coarse state for the status line and the transition log.
+    enum class State : uint8_t { OFF = 0, PROVING, GENERATING, NO_PAIR, NO_DEPTH, NO_CAMERA, DISPATCH_FAIL };
+    State state{State::OFF};
+    State logged_state{State::OFF};
+    std::chrono::steady_clock::time_point last_state_log{};
+    const char* depth_name{""};
+
+    static const char* state_text(State s) {
+        switch (s) {
+        case State::PROVING:
+            return "waiting for two proven stereo pairs";
+        case State::GENERATING:
+            return "generating";
+        case State::NO_PAIR:
+            return "idle - no proven stereo pair (camera still, menu, or the pair lock is running naive)";
+        case State::NO_DEPTH:
+            return "idle - no trusted depth for this frame";
+        case State::NO_CAMERA:
+            return "idle - no camera record for this frame";
+        case State::DISPATCH_FAIL:
+            return "idle - FSR refused the dispatch (see log)";
+        default:
+            return "off";
+        }
+    }
+};
+
+Flat3DCompositorD3D12::Flat3DCompositorD3D12() = default;
+Flat3DCompositorD3D12::~Flat3DCompositorD3D12() = default;
 
 bool Flat3DCompositorD3D12::setup(ID3D12Device* device, uint32_t eye_w, uint32_t eye_h, DXGI_FORMAT eye_format,
                                   DXGI_FORMAT backbuffer_format, bool backbuffer_pq) {
@@ -155,6 +262,8 @@ bool Flat3DCompositorD3D12::setup(ID3D12Device* device, uint32_t eye_w, uint32_t
     // recreated at the new dimensions.
     m_pair_pending.Reset();
     m_pair_pending_valid = false;
+    // Same for the frame generation pair textures (none exist while it is off).
+    release_framegen_targets();
 
     for (int i = 0; i < 2; ++i) {
         if (FAILED(device->CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, &tex_desc,
@@ -612,60 +721,10 @@ void Flat3DCompositorD3D12::record_overlays(ID3D12GraphicsCommandList* cmd, bool
     }
 }
 
-bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
-                                      ID3D12Resource* right_eye_src,
-                                      ID3D12Resource* ui_tex,
-                                      ID3D12Resource* menu_tex,
-                                      ID3D12Resource* backbuffer,
-                                      uint32_t out_w, uint32_t out_h,
-                                      const Flat3DFrameParams& params,
-                                      ID3D12Resource* scene_depth, float nearz_uu,
-                                      float* out_center_uu, float* out_nearest_uu,
-                                      float* out_ui_coverage,
-                                      HWND hwnd,
-                                      D3D12_RESOURCE_STATES scene_depth_state) {
-    if (out_center_uu != nullptr) *out_center_uu = m_center_ema_uu;
-    if (out_nearest_uu != nullptr) *out_nearest_uu = -1.0f;
-    if (out_ui_coverage != nullptr) *out_ui_coverage = m_coverage_ema;
-
-    if (!m_ready || double_wide == nullptr || backbuffer == nullptr) {
-        return false;
-    }
-
-    const auto slot = (uint32_t)(m_frame % kRing);
-    auto& ctx = m_cmds[slot];
-
-    // Waiting the fence here guarantees this slot's depth readback buffer is
-    // idle — harvest it BEFORE re-recording.
-    ctx.wait(INFINITE);
-
-    if (m_depth_copied[slot]) {
-        read_depth_slot(slot, nearz_uu, out_center_uu, out_nearest_uu);
-        m_depth_copied[slot] = false;
-    }
-
-    // Full-screen-GUI coverage: harvest this slot's readback (a couple frames
-    // old — the fence wait above guarantees it's idle) and EMA-smooth.
-    if (m_coverage_copied[slot] && m_coverage_readback[slot] != nullptr) {
-        void* data = nullptr;
-        const D3D12_RANGE read_range{0, sizeof(float)};
-        if (SUCCEEDED(m_coverage_readback[slot]->Map(0, &read_range, &data)) && data != nullptr) {
-            const float cov = *(const float*)data;
-            const D3D12_RANGE no_write{0, 0};
-            m_coverage_readback[slot]->Unmap(0, &no_write);
-            if (cov >= 0.0f && cov <= 1.0f) {
-                m_coverage_ema += (cov - m_coverage_ema) * 0.25f;
-            }
-        }
-        m_coverage_copied[slot] = false;
-    }
-    if (out_ui_coverage != nullptr) {
-        *out_ui_coverage = m_coverage_ema;
-    }
-
-    auto* cmd = ctx.cmd_list.Get();
-
-    // --- 1. Refresh eye cache from the double-wide --------------------------
+uint32_t Flat3DCompositorD3D12::ingest_scene(ID3D12GraphicsCommandList* cmd, ID3D12Resource* double_wide,
+                                             ID3D12Resource* right_eye_src, const Flat3DFrameParams& params,
+                                             ID3D12Resource* const (&targets)[2],
+                                             D3D12_RESOURCE_STATES target_state) {
     // Under extreme compat the "double-wide" IS the real backbuffer (PRESENT
     // state at this point); otherwise the engine RT sits in RENDER_TARGET.
     const auto src_state = params.extreme_backbuffer_src ? D3D12_RESOURCE_STATE_PRESENT : kEngineSrcColor;
@@ -683,7 +742,7 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
     }
 
     const auto copy_half = [&](int eye) {
-        barrier(cmd, m_eye_tex[eye].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        barrier(cmd, targets[eye], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 
         // Native-stereo-fix titles: only the LEFT half of the double-wide is
         // written by the engine; the RIGHT eye is rendered into the dedicated
@@ -721,13 +780,13 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 
         D3D12_TEXTURE_COPY_LOCATION dst{};
-        dst.pResource = m_eye_tex[eye].Get();
+        dst.pResource = targets[eye];
         dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 
         cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
 
         // Eyes that get overlay draws go to RENDER_TARGET; others back to PSR.
-        barrier(cmd, m_eye_tex[eye].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        barrier(cmd, targets[eye], D3D12_RESOURCE_STATE_COPY_DEST, target_state);
     };
 
     // Both eyes go through RENDER_TARGET so overlay recording is uniform;
@@ -753,10 +812,10 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         const bool publish = !params.afr_synced_pair || params.afr_pair_second || m_pair_pending_valid;
 
         if (!publish) {
-            if (m_pair_pending == nullptr && m_eye_tex[0] != nullptr) {
+            if (m_pair_pending == nullptr && targets[0] != nullptr) {
                 D3D12_HEAP_PROPERTIES heap{};
                 heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-                auto pd = m_eye_tex[0]->GetDesc();
+                auto pd = targets[0]->GetDesc();
                 pd.Flags = D3D12_RESOURCE_FLAG_NONE;
                 if (FAILED(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &pd,
                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&m_pair_pending)))) {
@@ -786,23 +845,23 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
 
                 // Neither eye cache was touched; both still need RENDER_TARGET
                 // for the (uniform) overlay pass.
-                barrier(cmd, m_eye_tex[0].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                barrier(cmd, m_eye_tex[1].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                barrier(cmd, targets[0], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, target_state);
+                barrier(cmd, targets[1], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, target_state);
             } else {
                 copy_half(fresh); // allocation failed: fall back to plain AFR
                 eye_refresh_mask = 1u << fresh;
-                barrier(cmd, m_eye_tex[other].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                barrier(cmd, targets[other], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, target_state);
             }
         } else {
             // Publish the stashed first half into ITS eye slot (recorded at
             // stash time — the pair boundary is not a stable parity, so never
             // assume the stash is simply the complement of the current eye).
             if (m_pair_pending_valid && m_pair_pending != nullptr && m_pair_pending_eye != fresh) {
-                barrier(cmd, m_eye_tex[m_pair_pending_eye].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                barrier(cmd, targets[m_pair_pending_eye], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
                 barrier(cmd, m_pair_pending.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                cmd->CopyResource(m_eye_tex[m_pair_pending_eye].Get(), m_pair_pending.Get());
+                cmd->CopyResource(targets[m_pair_pending_eye], m_pair_pending.Get());
                 barrier(cmd, m_pair_pending.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                barrier(cmd, m_eye_tex[m_pair_pending_eye].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                barrier(cmd, targets[m_pair_pending_eye], D3D12_RESOURCE_STATE_COPY_DEST, target_state);
                 m_pair_pending_valid = false;
                 copy_half(fresh);
                 eye_refresh_mask = 0b11; // both halves republished together
@@ -810,7 +869,7 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
                 m_pair_pending_valid = false;
                 copy_half(fresh);
                 eye_refresh_mask = 1u << fresh;
-                barrier(cmd, m_eye_tex[other].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                barrier(cmd, targets[other], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, target_state);
             }
         }
     } else {
@@ -825,16 +884,13 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         barrier(cmd, right_eye_src, D3D12_RESOURCE_STATE_COPY_SOURCE, second_src_state);
     }
 
-    // NOTE on overlays under AFR: the stale eye keeps last frame's UI baked
-    // in (it holds a fully-composited image). This matches how the stale eye
-    // works for the scene itself.
+    return eye_refresh_mask;
+}
 
-    // --- 2. UI SRV (heap slot 2, rewritten per frame) + overlays -------------
-    ID3D12DescriptorHeap* heaps[] = {m_srv_heap.Get()};
-    cmd->SetDescriptorHeaps(1, heaps);
-    cmd->SetGraphicsRootSignature(m_root_sig.Get());
-    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-
+Flat3DCompositorD3D12::UiInputs Flat3DCompositorD3D12::bind_ui_inputs(ID3D12GraphicsCommandList* cmd, uint32_t slot,
+                                                                      ID3D12Resource* ui_tex, ID3D12Resource* menu_tex,
+                                                                      ID3D12Resource* scene_depth,
+                                                                      const Flat3DFrameParams& params) {
     bool have_ui = false;
 
     if (ui_tex != nullptr) {
@@ -961,6 +1017,11 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         // path has).
     }
 
+    return {have_ui, have_menu};
+}
+
+void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui_tex,
+                                         ID3D12Resource* scene_depth, const Flat3DFrameParams& params) {
     // --- HUD world/static classification (mode 1) -----------------------------
     // Tiny mask ping-pong: classify against last frame's UI copy, then
     // snapshot the current UI as next frame's reference (BEFORE the
@@ -1327,16 +1388,10 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
     if (m_hud_mode_effective == 1 && (!m_have_depth_srv || !classification_ok)) {
         m_hud_mode_effective = 0;
     }
+}
 
-    // 3D-screenshot capture: record which eyes are refreshed this present
-    // (record_overlays below hides the UEVR menu while m_ss_active).
-    if (m_ss_active) {
-        m_ss_captured_mask |= eye_refresh_mask;
-        ++m_ss_frames;
-    }
-
-    record_overlays(cmd, have_ui, have_menu, params, eye_refresh_mask);
-
+void Flat3DCompositorD3D12::coverage(ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12Resource* ui_tex,
+                                     const Flat3DFrameParams& params) {
     // --- Full-screen-GUI coverage reduction (independent of HUD mode) --------
     // Average the UI's alpha coverage to the 1x1 target and copy it into this
     // slot's readback (harvested at the top of a later composite). The UI SRV
@@ -1385,8 +1440,10 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         cmd->CopyTextureRegion(&cov_dst, 0, 0, 0, &cov_src, nullptr);
         m_coverage_copied[slot] = true;
     }
+}
 
-
+void Flat3DCompositorD3D12::clear_ui(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui_tex,
+                                     const Flat3DFrameParams& params) {
     // Clear the redirected UI target after consuming it — Slate only draws
     // deltas on top, so without this the HUD accumulates ghost trails and a
     // fresh target shows uninitialized VRAM (the HMD paths do the same
@@ -1416,7 +1473,11 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         cmd->ClearRenderTargetView(ui_rtv, ui_clear, 0, nullptr);
         barrier(cmd, ui_tex, D3D12_RESOURCE_STATE_RENDER_TARGET, kEngineUiState);
     }
+}
 
+void Flat3DCompositorD3D12::output_pair(ID3D12GraphicsCommandList* cmd, ID3D12Resource* backbuffer,
+                                        uint32_t out_w, uint32_t out_h, HWND hwnd,
+                                        const Flat3DFrameParams& params) {
     // Eyes back to PSR for the repack / SbS-build sampling.
     for (int eye = 0; eye < 2; ++eye) {
         barrier(cmd, m_eye_tex[eye].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -1484,6 +1545,110 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
 
         barrier(cmd, backbuffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     }
+}
+
+bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
+                                      ID3D12Resource* right_eye_src,
+                                      ID3D12Resource* ui_tex,
+                                      ID3D12Resource* menu_tex,
+                                      ID3D12Resource* backbuffer,
+                                      uint32_t out_w, uint32_t out_h,
+                                      const Flat3DFrameParams& params,
+                                      ID3D12Resource* scene_depth, float nearz_uu,
+                                      float* out_center_uu, float* out_nearest_uu,
+                                      float* out_ui_coverage,
+                                      HWND hwnd,
+                                      D3D12_RESOURCE_STATES scene_depth_state,
+                                      const FrameGenInput* framegen) {
+    if (out_center_uu != nullptr) *out_center_uu = m_center_ema_uu;
+    if (out_nearest_uu != nullptr) *out_nearest_uu = -1.0f;
+    if (out_ui_coverage != nullptr) *out_ui_coverage = m_coverage_ema;
+
+    if (!m_ready || double_wide == nullptr || backbuffer == nullptr) {
+        return false;
+    }
+
+    const auto slot = (uint32_t)(m_frame % kRing);
+    auto& ctx = m_cmds[slot];
+
+    // Waiting the fence here guarantees this slot's depth readback buffer is
+    // idle — harvest it BEFORE re-recording.
+    ctx.wait(INFINITE);
+
+    if (m_depth_copied[slot]) {
+        read_depth_slot(slot, nearz_uu, out_center_uu, out_nearest_uu);
+        m_depth_copied[slot] = false;
+    }
+
+    // Full-screen-GUI coverage: harvest this slot's readback (a couple frames
+    // old — the fence wait above guarantees it's idle) and EMA-smooth.
+    if (m_coverage_copied[slot] && m_coverage_readback[slot] != nullptr) {
+        void* data = nullptr;
+        const D3D12_RANGE read_range{0, sizeof(float)};
+        if (SUCCEEDED(m_coverage_readback[slot]->Map(0, &read_range, &data)) && data != nullptr) {
+            const float cov = *(const float*)data;
+            const D3D12_RANGE no_write{0, 0};
+            m_coverage_readback[slot]->Unmap(0, &no_write);
+            if (cov >= 0.0f && cov <= 1.0f) {
+                m_coverage_ema += (cov - m_coverage_ema) * 0.25f;
+            }
+        }
+        m_coverage_copied[slot] = false;
+    }
+    if (out_ui_coverage != nullptr) {
+        *out_ui_coverage = m_coverage_ema;
+    }
+
+    auto* cmd = ctx.cmd_list.Get();
+
+    // --- 1. Refresh eye cache from the double-wide --------------------------
+    // Frame generation off: the scene lands straight in the present pair
+    // (m_eye_tex), left in RENDER_TARGET for the overlay pass. Armed, the ingest
+    // targets the HUD-less m_scene_tex instead, the dispatch fills m_gen_tex and
+    // assemble_present_pair() copies the shown pair into m_eye_tex.
+    const bool framegen_ran = framegen_begin(framegen, slot);
+    uint32_t framegen_alpha_mask = 0;
+    uint32_t eye_refresh_mask = 0;
+    if (framegen_ran) {
+        eye_refresh_mask = framegen_present(cmd, slot, double_wide, right_eye_src, params, *framegen,
+                                            framegen_alpha_mask);
+    } else {
+        ID3D12Resource* const eye_targets[2]{m_eye_tex[0].Get(), m_eye_tex[1].Get()};
+        eye_refresh_mask = ingest_scene(cmd, double_wide, right_eye_src, params, eye_targets,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
+
+    // NOTE on overlays under AFR: the stale eye keeps last frame's UI baked
+    // in (it holds a fully-composited image). This matches how the stale eye
+    // works for the scene itself.
+
+    // --- 2. UI SRV (heap slot 2, rewritten per frame) + overlays -------------
+    // (Also the rebind after the frame generation dispatch, which changes the
+    // descriptor heaps, root signatures and pipeline state.)
+    ID3D12DescriptorHeap* heaps[] = {m_srv_heap.Get()};
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetGraphicsRootSignature(m_root_sig.Get());
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    if (framegen_alpha_mask != 0) {
+        framegen_force_alpha(cmd, framegen_alpha_mask);
+    }
+
+    const auto ui = bind_ui_inputs(cmd, slot, ui_tex, menu_tex, scene_depth, params);
+    classify_hud(cmd, ui_tex, scene_depth, params);
+
+    // 3D-screenshot capture: record which eyes are refreshed this present
+    // (record_overlays below hides the UEVR menu while m_ss_active).
+    if (m_ss_active) {
+        m_ss_captured_mask |= eye_refresh_mask;
+        ++m_ss_frames;
+    }
+
+    record_overlays(cmd, ui.have_ui, ui.have_menu, params, eye_refresh_mask);
+
+    coverage(cmd, slot, ui_tex, params);
+    clear_ui(cmd, ui_tex, params);
+    output_pair(cmd, backbuffer, out_w, out_h, hwnd, params);
 
     // --- 4. Optional SceneDepthZ stripe readback -----------------------------
     if (params.want_depth && !m_depth_disabled && scene_depth != nullptr && nearz_uu > 0.0f) {
@@ -1630,9 +1795,635 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
                       "full-screen-GUI coverage detection");
     }
 
+    if (m_fg != nullptr) {
+        if (framegen_ran && ctx.last_close_failed) {
+            // Same resilience rule as the readbacks: never lose the composite to
+            // frame generation work. The plain path takes over from the next present.
+            m_fg->ts_written[slot] = false;
+            m_fg->inactive_since = std::chrono::steady_clock::now();
+            m_fg_backend.store((uint8_t)FrameGenBackend::FAILED, std::memory_order_release);
+            {
+                std::scoped_lock lock{m_fg_status_mtx};
+                m_fg_status.backend = "disabled: the command list with frame generation work failed to close";
+            }
+            spdlog::error("[Flat3D][framegen] the command list with frame generation work failed to close - "
+                          "frame generation disabled for this session");
+        }
+
+        if (framegen != nullptr) {
+            framegen_publish(*framegen);
+        }
+    }
+
     ++m_frame;
 
     return true;
+}
+
+bool Flat3DCompositorD3D12::ensure_framegen_targets() {
+    if (m_scene_tex[0] != nullptr && m_scene_tex[1] != nullptr && m_gen_tex[0] != nullptr && m_gen_tex[1] != nullptr) {
+        return true;
+    }
+
+    if (m_device == nullptr || m_eye_tex[0] == nullptr) {
+        return false;
+    }
+
+    release_framegen_targets();
+
+    // Eye size and format family of the present pair. The scene copy is only a
+    // copy destination / FSR color input (shader read); the generated eye is the
+    // FSR output and needs UAV access. sRGB-typed eye formats use the typeless
+    // family (framegen_copy_format).
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    auto scene_desc = m_eye_tex[0]->GetDesc();
+    scene_desc.Format = framegen_copy_format(scene_desc.Format);
+    scene_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    auto gen_desc = scene_desc;
+    gen_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    bool ok = true;
+    for (int i = 0; i < 2 && ok; ++i) {
+        ok = SUCCEEDED(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &scene_desc,
+                                                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                         IID_PPV_ARGS(&m_scene_tex[i]))) &&
+             SUCCEEDED(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &gen_desc,
+                                                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                         IID_PPV_ARGS(&m_gen_tex[i])));
+        if (ok) {
+            m_scene_tex[i]->SetName(i == 0 ? L"Flat3D FrameGen scene L" : L"Flat3D FrameGen scene R");
+            m_gen_tex[i]->SetName(i == 0 ? L"Flat3D FrameGen generated L" : L"Flat3D FrameGen generated R");
+        }
+    }
+
+    if (!ok) {
+        spdlog::error("[Flat3D][D3D12] Failed to create frame generation eye textures");
+        release_framegen_targets();
+        return false;
+    }
+
+    return true;
+}
+
+void Flat3DCompositorD3D12::release_framegen_targets() {
+    for (int i = 0; i < 2; ++i) {
+        m_scene_tex[i].Reset();
+        m_gen_tex[i].Reset();
+        m_scene_frame[i] = -1;
+    }
+}
+
+uint32_t Flat3DCompositorD3D12::assemble_present_pair(ID3D12GraphicsCommandList* cmd,
+                                                      ID3D12Resource* const (&src)[2]) {
+    uint32_t mask = 0;
+
+    for (int eye = 0; eye < 2; ++eye) {
+        auto* const dst = m_eye_tex[eye].Get();
+
+        if (src[eye] == nullptr || src[eye] == dst) {
+            barrier(cmd, dst, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            continue;
+        }
+
+        barrier(cmd, src[eye], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        barrier(cmd, dst, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd->CopyResource(dst, src[eye]);
+        barrier(cmd, dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        barrier(cmd, src[eye], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        mask |= 1u << eye;
+    }
+
+    return mask;
+}
+
+// --- frame generation --------------------------------------------------------
+
+void Flat3DCompositorD3D12::framegen_load(const wchar_t* dll_dir) {
+    if (m_fg == nullptr) {
+        framegen::set_log_sink(&framegen_log_sink);
+        m_fg = std::make_unique<FrameGen>();
+    }
+
+    if (m_fg->load_attempted) {
+        return;
+    }
+
+    m_fg->load_attempted = true;
+    const bool ok = m_fg->backend.load(dll_dir);
+    m_fg_backend.store((uint8_t)(ok ? FrameGenBackend::READY : FrameGenBackend::FAILED), std::memory_order_release);
+
+    std::scoped_lock lock{m_fg_status_mtx};
+    m_fg_status.backend = m_fg->backend.status();
+}
+
+Flat3DCompositorD3D12::FrameGenStatus Flat3DCompositorD3D12::framegen_status() const {
+    std::scoped_lock lock{m_fg_status_mtx};
+    return m_fg_status;
+}
+
+void Flat3DCompositorD3D12::wait_ring_idle() {
+    for (auto& ctx : m_cmds) {
+        ctx.wait(2000);
+    }
+}
+
+void Flat3DCompositorD3D12::framegen_release() {
+    release_framegen_targets();
+
+    if (m_fg == nullptr) {
+        return;
+    }
+
+    auto& fg = *m_fg;
+    fg.backend.shutdown();
+    fg.resolver.shutdown();
+    fg.alpha_pso.Reset();
+    fg.ts_heap.Reset();
+    fg.ts_readback.Reset();
+    for (auto& w : fg.ts_written) {
+        w = false;
+    }
+    fg.resources = false;
+    fg.active = false;
+    fg.last_shown_generated = false;
+    fg.state = FrameGen::State::OFF;
+    fg.scheduler.request_reset();
+}
+
+void Flat3DCompositorD3D12::framegen_harvest_timestamps(uint32_t slot) {
+    auto& fg = *m_fg;
+
+    if (!fg.ts_written[slot]) {
+        return;
+    }
+
+    fg.ts_written[slot] = false;
+
+    if (fg.ts_readback == nullptr || fg.ts_hz == 0) {
+        return;
+    }
+
+    void* data = nullptr;
+    const D3D12_RANGE range{(SIZE_T)slot * 16, (SIZE_T)slot * 16 + 16};
+    if (SUCCEEDED(fg.ts_readback->Map(0, &range, &data)) && data != nullptr) {
+        const auto* t = (const uint64_t*)((const uint8_t*)data + (size_t)slot * 16);
+        if (t[1] > t[0]) {
+            const double ms = (double)(t[1] - t[0]) * 1000.0 / (double)fg.ts_hz;
+            if (ms < 1000.0) {
+                fg.disp_ms_sum += ms;
+                ++fg.disp_samples;
+            }
+        }
+        const D3D12_RANGE no_write{0, 0};
+        fg.ts_readback->Unmap(0, &no_write);
+    }
+}
+
+bool Flat3DCompositorD3D12::framegen_begin(const FrameGenInput* in, uint32_t slot) {
+    if (m_fg == nullptr) {
+        return false; // frame generation never loaded: the plain path, nothing touched
+    }
+
+    auto& fg = *m_fg;
+    framegen_harvest_timestamps(slot);
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto disable = [&](const std::string& why) {
+        m_fg_backend.store((uint8_t)FrameGenBackend::FAILED, std::memory_order_release);
+        fg.inactive_since = now;
+        {
+            std::scoped_lock lock{m_fg_status_mtx};
+            m_fg_status.backend = why;
+        }
+        spdlog::error("[Flat3D][framegen] disabled for this session: {}", why);
+    };
+
+    // An FFX error latches the session inside the backend: publish it so the
+    // arming predicate (and with it the pacing) lets go.
+    if (framegen_backend() == FrameGenBackend::READY && fg.load_attempted && !fg.backend.available()) {
+        disable(fg.backend.status());
+    }
+
+    // A 3D screenshot captures the real pair (and frame generation is disarmed
+    // for it anyway; this covers the present the capture begins on).
+    const bool want = in != nullptr && in->armed && !m_ss_active && framegen_backend() == FrameGenBackend::READY;
+
+    if (!want) {
+        if (fg.active) {
+            // Armed -> plain path: histories are void, and the scene pair goes
+            // stale while the plain path refreshes m_eye_tex directly.
+            fg.active = false;
+            fg.inactive_since = now;
+            fg.last_shown_generated = false;
+            fg.state = FrameGen::State::OFF;
+            m_scene_frame[0] = -1;
+            m_scene_frame[1] = -1;
+            fg.scheduler.request_reset();
+            fg.resolver.reset_eye(-1);
+            fg.backend.request_reset(-1);
+        }
+
+        // Disarmed for a while (option off, method switch, latched error): hand
+        // the memory back. The GPU-idle wait happens once.
+        if (fg.resources && now - fg.inactive_since >= std::chrono::seconds(5)) {
+            wait_ring_idle();
+            framegen_release();
+            spdlog::info("[Flat3D][framegen] disarmed for 5 s - released the frame generation resources");
+        }
+
+        return false;
+    }
+
+    if (!fg.resources) {
+        // Everything below is created for the current eye size / format; the
+        // pair stash may be replaced, so nothing in flight may reference it.
+        wait_ring_idle();
+
+        if (!fg.resolver.init(m_device)) {
+            disable(std::string{"input resolve pass: "} + fg.resolver.status());
+            return false;
+        }
+
+        if (!ensure_framegen_targets()) {
+            disable("could not create the frame generation eye textures");
+            return false;
+        }
+
+        const auto scene_format = m_scene_tex[0]->GetDesc().Format;
+
+        // The stash becomes the FSR color input of the stashed eye, so it must be
+        // in the scene copies' format family (differs only for sRGB-typed eyes).
+        // GPU idle (above); a held half is dropped once, like a resize does.
+        if (m_pair_pending != nullptr && m_pair_pending->GetDesc().Format != scene_format) {
+            m_pair_pending.Reset();
+            m_pair_pending_valid = false;
+        }
+
+        // Alpha fix PSO (optional: without it the generated alpha stays undefined).
+        {
+            ComPtr<ID3DBlob> vs{}, ps{}, err{};
+            const auto len = strlen(g_framegen_alpha_hlsl);
+            if (SUCCEEDED(D3DCompile(g_framegen_alpha_hlsl, len, "flat3d12_fg_alpha", nullptr, nullptr, "vs_main",
+                                     "vs_5_0", 0, 0, &vs, &err)) &&
+                SUCCEEDED(D3DCompile(g_framegen_alpha_hlsl, len, "flat3d12_fg_alpha", nullptr, nullptr, "ps_main",
+                                     "ps_5_0", 0, 0, &ps, &err))) {
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+                pso.pRootSignature = m_root_sig.Get();
+                pso.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+                pso.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+                pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALPHA;
+                pso.SampleMask = UINT_MAX;
+                pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                pso.RasterizerState.DepthClipEnable = TRUE;
+                pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                pso.NumRenderTargets = 1;
+                pso.RTVFormats[0] = view_format_for(m_eye_format);
+                pso.SampleDesc.Count = 1;
+                if (FAILED(m_device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&fg.alpha_pso)))) {
+                    fg.alpha_pso.Reset();
+                }
+            }
+            if (fg.alpha_pso == nullptr) {
+                spdlog::warn("[Flat3D][framegen] alpha fix pass unavailable - generated eyes keep undefined alpha");
+            }
+        }
+
+        // GPU timing of the frame generation block (optional).
+        fg.ts_hz = in->timestamp_hz;
+        if (fg.ts_hz != 0) {
+            D3D12_QUERY_HEAP_DESC qd{};
+            qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+            qd.Count = kRing * 2;
+
+            D3D12_HEAP_PROPERTIES rb_heap{};
+            rb_heap.Type = D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC rb{};
+            rb.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rb.Width = kRing * 16;
+            rb.Height = 1;
+            rb.DepthOrArraySize = 1;
+            rb.MipLevels = 1;
+            rb.SampleDesc.Count = 1;
+            rb.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+            if (FAILED(m_device->CreateQueryHeap(&qd, IID_PPV_ARGS(&fg.ts_heap))) ||
+                FAILED(m_device->CreateCommittedResource(&rb_heap, D3D12_HEAP_FLAG_NONE, &rb,
+                                                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                         IID_PPV_ARGS(&fg.ts_readback)))) {
+                fg.ts_heap.Reset();
+                fg.ts_readback.Reset();
+            }
+        }
+
+        m_scene_frame[0] = -1;
+        m_scene_frame[1] = -1;
+        fg.resources = true;
+        spdlog::info("[Flat3D][framegen] pair textures ready: {}x{} per eye, eye format {}, copy format {}", m_eye_w,
+                     m_eye_h, (uint32_t)m_eye_format, (uint32_t)scene_format);
+    }
+
+    // Transfer of the EYE color FSR interpolates: 8-bit eyes stay sRGB-encoded
+    // under an HDR swapchain (the repack converts them), so only real HDR eyes
+    // get the HDR context flag.
+    const auto transfer = (m_src_srgb || m_colorspace == Flat3DColorSpace::SDR) ? framegen::ColorTransfer::SRGB
+                          : m_colorspace == Flat3DColorSpace::SCRGB          ? framegen::ColorTransfer::SCRGB
+                                                                              : framegen::ColorTransfer::PQ;
+    const auto scene_format = m_scene_tex[0]->GetDesc().Format;
+
+    if (fg.backend.needs_recreate(m_device, m_eye_w, m_eye_h, scene_format, transfer)) {
+        wait_ring_idle(); // ensure() destroys the old contexts
+    }
+
+    if (!fg.backend.ensure(m_device, m_eye_w, m_eye_h, scene_format, transfer)) {
+        char b[96];
+        snprintf(b, sizeof(b), "FSR context creation failed for %ux%u format %u - ", m_eye_w, m_eye_h,
+                 (uint32_t)scene_format);
+        disable(std::string{b} + fg.backend.status());
+        return false;
+    }
+
+    fg.backend.set_debug_view(in->debug_view);
+
+    if (!fg.active) {
+        fg.active = true;
+        fg.last_shown_generated = false;
+        fg.state = FrameGen::State::PROVING;
+        fg.scheduler.request_reset();
+        {
+            std::scoped_lock lock{m_fg_status_mtx};
+            m_fg_status.provider = fg.backend.provider_version();
+            m_fg_status.memory_per_eye = fg.backend.context_memory_bytes(0);
+        }
+        spdlog::info("[Flat3D][framegen] path on: method={} depth={} provider={} mem_per_eye={} MB", in->method,
+                     in->depth_tag, fg.backend.provider_version(), fg.backend.context_memory_bytes(0) >> 20);
+    }
+
+    return true;
+}
+
+uint32_t Flat3DCompositorD3D12::framegen_present(ID3D12GraphicsCommandList* cmd, uint32_t slot,
+                                                 ID3D12Resource* double_wide, ID3D12Resource* right_eye_src,
+                                                 const Flat3DFrameParams& params, const FrameGenInput& in,
+                                                 uint32_t& alpha_fix_mask) {
+    auto& fg = *m_fg;
+    constexpr auto kRest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    alpha_fix_mask = 0;
+
+    // 1. Ingest into the HUD-less scene pair (rests in PSR). The pair lock is the
+    // unchanged ingest_scene(): the pair-first stash still lands in m_pair_pending.
+    ID3D12Resource* const scene[2]{m_scene_tex[0].Get(), m_scene_tex[1].Get()};
+    const uint32_t refresh = ingest_scene(cmd, double_wide, right_eye_src, params, scene, kRest);
+
+    for (int e = 0; e < 2; ++e) {
+        if ((refresh & (1u << e)) != 0) {
+            m_scene_frame[e] = (int64_t)params.presenting_frame;
+        }
+    }
+
+    // 2. Schedule this present (Synced Sequential: one eye per present).
+    framegen::PresentInput pin{};
+    pin.method = framegen::Method::SYNCED;
+    pin.armed = true;
+    pin.synced_pair = params.afr_synced_pair;
+    pin.pair_second = params.afr_pair_second;
+    pin.record_valid = params.afr_pair_record_valid;
+    pin.new_engine_frame = params.new_engine_frame;
+    pin.presenting_frame = params.presenting_frame;
+    pin.drop_serial = params.afr_pair_drop_serial;
+    pin.fresh_eye = (uint8_t)(params.afr_left_eye ? 0 : 1);
+    pin.refresh_mask = refresh;
+    const auto d = fg.scheduler.on_present(pin);
+
+    bool show_generated = d.show_generated == 0b11u;
+    bool failed = false;
+
+    // 3. Resolve + dispatch. Each resolve sits right next to its dispatch, on the
+    // present whose depth belongs to that eye's draw.
+    if (d.dispatch != 0) {
+        const bool timed = fg.ts_heap != nullptr && fg.ts_readback != nullptr;
+        if (timed) {
+            cmd->EndQuery(fg.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
+        }
+
+        for (int e = 0; e < 2 && !failed; ++e) {
+            const uint8_t bit = (uint8_t)(1u << e);
+            if ((d.dispatch & bit) == 0) {
+                continue;
+            }
+
+            // Color: the stash on the stash present (the stashed eye exists only
+            // there, COPY_DEST at rest), else this present's scene copy.
+            ID3D12Resource* color = nullptr;
+            D3D12_RESOURCE_STATES color_state = kRest;
+            if (refresh == 0) {
+                if (m_pair_pending != nullptr && m_pair_pending_valid && m_pair_pending_eye == e) {
+                    color = m_pair_pending.Get();
+                    color_state = D3D12_RESOURCE_STATE_COPY_DEST;
+                }
+            } else if ((refresh & bit) != 0) {
+                color = scene[e];
+            }
+
+            if (in.depth == nullptr || !in.depth_trusted) {
+                ++fg.no_depth;
+                fg.state = FrameGen::State::NO_DEPTH;
+                failed = true;
+                break;
+            }
+
+            if (color == nullptr) {
+                ++fg.dispatch_fail;
+                fg.state = FrameGen::State::DISPATCH_FAIL;
+                failed = true;
+                break;
+            }
+
+            // Depth: AFR-family views render into the LEFT half of a double-wide
+            // depth buffer (same rule as the HUD depth sampling); single-width
+            // sources (DLSS / observer snapshots) are the whole texture.
+            framegen::DepthSource ds{};
+            ds.texture = in.depth;
+            ds.state = in.depth_state;
+            ds.reversed_z = true;
+            const auto dd = in.depth->GetDesc();
+            if (dd.Width >= (uint64_t)m_eye_w * 2) {
+                ds.x = 0;
+                ds.y = 0;
+                ds.w = (uint32_t)(dd.Width / 2);
+                ds.h = dd.Height;
+            }
+
+            framegen::EyeInputs inputs{};
+            if (!fg.resolver.resolve_eye(cmd, e, params.presenting_frame, ds, m_eye_w, m_eye_h, inputs)) {
+                ++fg.no_camera;
+                fg.state = FrameGen::State::NO_CAMERA;
+                failed = true;
+                break;
+            }
+
+            if (!fg.backend.dispatch_eye(cmd, e, color, color_state, m_gen_tex[e].Get(), kRest, inputs,
+                                         (d.reset & bit) != 0)) {
+                fg.resolver.reset_eye(e); // resolved but not dispatched
+                ++fg.dispatch_fail;
+                fg.state = FrameGen::State::DISPATCH_FAIL;
+                failed = true;
+                break;
+            }
+
+            // The interpolator restarted this eye on its own (camera jump hint):
+            // the pair it belongs to must not show generated.
+            if (fg.backend.last_dispatch_was_reset(e) && (d.reset & bit) == 0) {
+                fg.scheduler.on_history_restarted(e);
+                ++fg.history_restarts;
+                show_generated = false;
+            }
+        }
+
+        if (timed) {
+            cmd->EndQuery(fg.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
+            cmd->ResolveQueryData(fg.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, fg.ts_readback.Get(),
+                                  (uint64_t)slot * 16);
+            fg.ts_written[slot] = !failed; // a refused dispatch recorded no FSR work: not a sample
+        }
+    }
+
+    if (failed) {
+        fg.scheduler.on_dispatch_failed();
+        show_generated = false;
+    } else if (refresh != 0) {
+        fg.state = show_generated ? FrameGen::State::GENERATING
+                 : d.dispatch != 0 ? FrameGen::State::PROVING
+                                   : FrameGen::State::NO_PAIR;
+    }
+
+    // 4. The pair to show. Debug: 2 = real frames only (the real pair every
+    // present, today's cadence), 1 = generated frames only (the generated pair
+    // is held over the real present that follows it).
+    if (in.debug_show == 2) {
+        show_generated = false;
+    }
+
+    ID3D12Resource* src[2]{};
+    if (show_generated) {
+        src[0] = m_gen_tex[0].Get();
+        src[1] = m_gen_tex[1].Get();
+        alpha_fix_mask = 0b11;
+        fg.last_shown_generated = true;
+        ++fg.shown_gen;
+    } else if (in.debug_show == 1 && fg.last_shown_generated) {
+        // Hold: m_eye_tex still has the generated pair with its overlays, so a
+        // null source with no overlay bake re-presents it bit-identically.
+        fg.last_shown_generated = false;
+        ++fg.shown_gen;
+    } else {
+        // The real pair; an eye with no scene copy yet (first armed presents)
+        // keeps the image m_eye_tex already holds, without a re-bake.
+        for (int e = 0; e < 2; ++e) {
+            src[e] = m_scene_frame[e] >= 0 ? scene[e] : nullptr;
+        }
+        fg.last_shown_generated = false;
+        ++fg.shown_real;
+    }
+
+    return assemble_present_pair(cmd, src);
+}
+
+void Flat3DCompositorD3D12::framegen_force_alpha(ID3D12GraphicsCommandList* cmd, uint32_t mask) {
+    if (m_fg == nullptr || m_fg->alpha_pso == nullptr || mask == 0) {
+        return;
+    }
+
+    cmd->SetPipelineState(m_fg->alpha_pso.Get());
+
+    D3D12_VIEWPORT viewport{};
+    viewport.Width = (float)m_eye_w;
+    viewport.Height = (float)m_eye_h;
+    viewport.MaxDepth = 1.0f;
+    cmd->RSSetViewports(1, &viewport);
+
+    D3D12_RECT scissor{0, 0, (LONG)m_eye_w, (LONG)m_eye_h};
+    cmd->RSSetScissorRects(1, &scissor);
+
+    for (int eye = 0; eye < 2; ++eye) {
+        if ((mask & (1u << eye)) == 0) {
+            continue;
+        }
+        auto rtv = m_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+        rtv.ptr += (size_t)eye * m_rtv_stride;
+        cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        cmd->DrawInstanced(3, 1, 0, 0);
+    }
+}
+
+void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
+    auto& fg = *m_fg;
+    const auto now = std::chrono::steady_clock::now();
+
+    if (fg.window_start.time_since_epoch().count() == 0) {
+        fg.window_start = now;
+    }
+
+    bool status_dirty = fg.depth_name != in.depth_name;
+    fg.depth_name = in.depth_name;
+
+    // State transitions: at most one line per second (the 5 s line has the rest).
+    if (fg.state != fg.logged_state && now - fg.last_state_log >= std::chrono::seconds(1)) {
+        fg.logged_state = fg.state;
+        fg.last_state_log = now;
+        status_dirty = true;
+        spdlog::info("[Flat3D][framegen] state: {} (depth={})", FrameGen::state_text(fg.state), in.depth_tag);
+    }
+
+    if (now - fg.window_start >= std::chrono::seconds(5)) {
+        const auto st = fg.scheduler.consume_stats();
+        const double disp_ms = fg.disp_samples != 0 ? fg.disp_ms_sum / (double)fg.disp_samples : 0.0;
+        const uint64_t mem = fg.backend.context_memory_bytes(0) + fg.backend.context_memory_bytes(1);
+
+        spdlog::info("[Flat3D][framegen] method={} gen={} real={} idle={} resets={} chain_breaks={} depth={} mv={} "
+                     "disp_ms={:.2f} mem_mb={}",
+                     in.method, fg.shown_gen, fg.shown_real, st.idle, st.resets, st.chain_breaks, in.depth_tag,
+                     fg.active ? "camera" : "none", disp_ms, mem >> 20);
+
+        if (fg.no_depth != 0 || fg.no_camera != 0 || fg.dispatch_fail != 0 || fg.history_restarts != 0) {
+            spdlog::info("[Flat3D][framegen] misses: no_depth={} no_camera={} dispatch_failed={} fsr_restarts={} "
+                         "(resolver: {})",
+                         fg.no_depth, fg.no_camera, fg.dispatch_fail, fg.history_restarts, fg.resolver.status());
+        }
+
+        {
+            std::scoped_lock lock{m_fg_status_mtx};
+            m_fg_status.generated = fg.shown_gen;
+            m_fg_status.real = fg.shown_real;
+        }
+
+        fg.window_start = now;
+        fg.shown_gen = 0;
+        fg.shown_real = 0;
+        fg.no_depth = 0;
+        fg.no_camera = 0;
+        fg.dispatch_fail = 0;
+        fg.history_restarts = 0;
+        fg.disp_ms_sum = 0.0;
+        fg.disp_samples = 0;
+        status_dirty = true;
+    }
+
+    if (status_dirty || m_fg_status.active != fg.active) {
+        std::scoped_lock lock{m_fg_status_mtx};
+        m_fg_status.active = fg.active;
+        m_fg_status.state = FrameGen::state_text(fg.active ? fg.state : FrameGen::State::OFF);
+        m_fg_status.depth = in.depth_name;
+        m_fg_status.mv = "camera only (depth reprojection)";
+        if (framegen_backend() == FrameGenBackend::READY) {
+            m_fg_status.backend = fg.backend.status(); // a FAILED reason stays as written
+        }
+        if (fg.active) {
+            m_fg_status.provider = fg.backend.provider_version();
+            m_fg_status.memory_per_eye = fg.backend.context_memory_bytes(0);
+        }
+    }
 }
 
 void Flat3DCompositorD3D12::read_depth_slot(uint32_t slot, float nearz_uu,
@@ -2317,6 +3108,9 @@ void Flat3DCompositorD3D12::reset() {
 
     m_pair_pending.Reset();
     m_pair_pending_valid = false;
+    // Pair textures, FFX contexts, resolver outputs: the ring contexts above have
+    // waited for their work, so this is GPU idle for everything we submitted.
+    framegen_release();
 
     for (uint32_t i = 0; i < kRing; ++i) {
         m_depth_readback[i].Reset();

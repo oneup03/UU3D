@@ -1,7 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 
 #include <d3d12.h>
@@ -10,6 +13,12 @@
 #include "../d3d12/CommandContext.hpp"
 
 #include "Flat3DShaders.hpp"
+
+namespace vrmod::flat3d::framegen {
+class Backend;
+class InputResolver;
+class Scheduler;
+} // namespace vrmod::flat3d::framegen
 
 // LeiaSR is optional, and reached through SR-lib's SR.hpp facade rather than
 // the SR SDK directly — SR-lib owns the context lifetime, the DLL preflight and
@@ -40,6 +49,59 @@ namespace vrmod::flat3d {
 class Flat3DCompositorD3D12 {
 public:
     template <typename T> using ComPtr = Microsoft::WRL::ComPtr<T>;
+
+    // Which pair a present shows. Only REAL occurs while frame generation is off;
+    // GENERATED (the interpolated pair in m_gen_tex) and PRESENT_ONLY (Native
+    // Stereo's skipped tick/draw: the real pair with a held UI copy, since canvas
+    // HUD is not redrawn on a skipped draw, so HUD classification and coverage are
+    // skipped too) are the later phases' cases.
+    enum class PresentKind : uint8_t { REAL = 0, GENERATED, PRESENT_ONLY };
+
+    Flat3DCompositorD3D12();
+    ~Flat3DCompositorD3D12();
+    Flat3DCompositorD3D12(const Flat3DCompositorD3D12&) = delete;
+    Flat3DCompositorD3D12& operator=(const Flat3DCompositorD3D12&) = delete;
+
+    // --- Per-eye frame generation (AMD FSR 3.1, Synced Sequential for now) ---
+    // Everything below is idle (nothing loaded, allocated or recorded) until
+    // composite() is handed a FrameGenInput with armed = true.
+    enum class FrameGenBackend : uint8_t { UNTRIED = 0, READY, FAILED };
+
+    struct FrameGenInput {
+        bool armed{false};       // VR::is_flat3d_framegen_armed() for this present
+        uint8_t debug_show{0};   // 0 = normal, 1 = generated frames only, 2 = real frames only
+        bool debug_view{false};  // FSR debug view in the generated output
+        // The Flat3D depth source of THIS present (the draw this present shows)
+        // and the state it rests in. depth_trusted = known to belong to this
+        // draw; anything else and frame generation does not dispatch.
+        ID3D12Resource* depth{nullptr};
+        D3D12_RESOURCE_STATES depth_state{D3D12_RESOURCE_STATE_COMMON};
+        bool depth_trusted{false};
+        const char* depth_name{"none"};   // UI text (static string), includes why it is not trusted
+        const char* depth_tag{"none"};    // one-word log token (static string)
+        const char* method{"none"};       // one-word rendering method token for the log (static string)
+        uint64_t timestamp_hz{0};         // command queue timestamp frequency (0 = no GPU timing)
+    };
+
+    // Loads the FSR provider DLL from dll_dir (the backend DLL's directory) once.
+    // Present thread. Afterwards framegen_backend() is READY or FAILED.
+    void framegen_load(const wchar_t* dll_dir);
+    // Cheap, any thread: the arming predicate reads this.
+    FrameGenBackend framegen_backend() const { return (FrameGenBackend)m_fg_backend.load(std::memory_order_acquire); }
+
+    // Snapshot for the 3D Display page (any thread).
+    struct FrameGenStatus {
+        std::string backend{};        // Backend::status() or why the backend failed
+        std::string provider{};       // "3.1.6", empty before the first context
+        std::string state{};          // "generating", "waiting for ...", ...
+        std::string depth{};          // depth source name (+ trust)
+        std::string mv{};             // motion vector tier
+        uint32_t generated{0};        // last 5 s window
+        uint32_t real{0};
+        uint64_t memory_per_eye{0};   // FFX context memory of one eye, bytes
+        bool active{false};           // armed and running this window
+    };
+    FrameGenStatus framegen_status() const;
 
     // backbuffer_pq: the game explicitly set a PQ color space on the
     // swapchain (10-bit formats are otherwise treated as SDR/G22).
@@ -72,7 +134,8 @@ public:
                    D3D12_RESOURCE_STATES scene_depth_state =
                        D3D12_RESOURCE_STATE_DEPTH_READ |
                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                   const FrameGenInput* framegen = nullptr);
 
     void reset();
 
@@ -119,6 +182,68 @@ private:
     // re-baking translucent UI onto an unrefreshed eye ratchets its opacity).
     void record_overlays(ID3D12GraphicsCommandList* cmd, bool have_ui, bool have_menu, const Flat3DFrameParams& params,
                          uint32_t eye_refresh_mask);
+
+    // composite() stages, in recording order.
+    // Copies the engine's eye view(s) into targets (index 0 = left), including
+    // the Synced Sequential pair lock stash/publish. targets enter in
+    // PIXEL_SHADER_RESOURCE and leave in target_state. Returns eye_refresh_mask
+    // (see record_overlays).
+    uint32_t ingest_scene(ID3D12GraphicsCommandList* cmd, ID3D12Resource* double_wide, ID3D12Resource* right_eye_src,
+                          const Flat3DFrameParams& params, ID3D12Resource* const (&targets)[2],
+                          D3D12_RESOURCE_STATES target_state);
+    struct UiInputs {
+        bool have_ui{false};
+        bool have_menu{false};
+    };
+    // Writes the per-frame SRVs (UI slot 2, scene depth slot 4, menu slot 3)
+    // and binds the HUD anchor constants for the overlay pass.
+    UiInputs bind_ui_inputs(ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12Resource* ui_tex,
+                            ID3D12Resource* menu_tex, ID3D12Resource* scene_depth, const Flat3DFrameParams& params);
+    // HUD world/static classification + per-tile depth pre-pass (mode 1); sets
+    // m_hud_mode_effective.
+    void classify_hud(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui_tex, ID3D12Resource* scene_depth,
+                      const Flat3DFrameParams& params);
+    // Full-screen-GUI coverage reduction into this ring slot's readback.
+    void coverage(ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12Resource* ui_tex,
+                  const Flat3DFrameParams& params);
+    // Post-consume clear of the redirected UI target.
+    void clear_ui(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui_tex, const Flat3DFrameParams& params);
+    // Eyes back to PSR, then LeiaSR weave or repack into the backbuffer.
+    void output_pair(ID3D12GraphicsCommandList* cmd, ID3D12Resource* backbuffer, uint32_t out_w, uint32_t out_h,
+                     HWND hwnd, const Flat3DFrameParams& params);
+
+    // Frame generation pair textures (see m_scene_tex). Not called while frame
+    // generation is off, so nothing is allocated or recorded.
+    bool ensure_framegen_targets();
+    void release_framegen_targets();
+    // Copies the pair to show (src, index 0 = left, PSR) into m_eye_tex, leaving
+    // the eyes in RENDER_TARGET for the overlay pass. A null src, or one that
+    // already is the eye texture, only transitions. Returns the overlay mask.
+    uint32_t assemble_present_pair(ID3D12GraphicsCommandList* cmd, ID3D12Resource* const (&src)[2]);
+
+    // Frame generation, present-thread side (Flat3DCompositorD3D12.cpp).
+    struct FrameGen;
+    // Waits for every frame of the command ring (GPU idle for everything this
+    // compositor submitted: FFX contexts, resolver outputs, pair textures).
+    void wait_ring_idle();
+    // Per-present gate. Not armed: transition bookkeeping only (and, after a
+    // while disarmed, the GPU-idle release of the FG resources); records
+    // nothing. Armed: lazily creates / recreates targets, contexts and the
+    // resolver. Returns whether this present runs the frame generation path.
+    bool framegen_begin(const FrameGenInput* in, uint32_t slot);
+    // Armed present: ingest into the HUD-less scene pair, schedule, resolve +
+    // dispatch, assemble the shown pair into m_eye_tex (RENDER_TARGET). Returns
+    // the overlay mask. Leaves heaps / root signatures / PSO changed.
+    uint32_t framegen_present(ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12Resource* double_wide,
+                              ID3D12Resource* right_eye_src, const Flat3DFrameParams& params,
+                              const FrameGenInput& in, uint32_t& alpha_fix_mask);
+    // Writes alpha = 1 into the eyes of mask (generated eyes: FFX output alpha
+    // is garbage). Graphics root signature must be bound.
+    void framegen_force_alpha(ID3D12GraphicsCommandList* cmd, uint32_t mask);
+    void framegen_release(); // GPU idle required
+    void framegen_harvest_timestamps(uint32_t slot);
+    void framegen_publish(const FrameGenInput& in);
+
     void read_depth_slot(uint32_t slot, float nearz_uu, float* out_center_uu, float* out_nearest_uu);
     // Builds the SbS resource (LeiaSR input) at DISPLAY resolution from the
     // two eye textures via the repack shader (upscale + eye swap + SDR color
@@ -135,6 +260,15 @@ private:
     void set_leiasr_lens(bool enabled);
     void destroy_leiasr();
 
+    // Frame generation state (FFX backend, input resolver, scheduler, stats).
+    // Declared before the command ring so it is destroyed AFTER the ring's
+    // contexts have waited for their submitted work (FFX contexts must be
+    // destroyed GPU idle). Null until frame generation first arms.
+    std::unique_ptr<FrameGen> m_fg{};
+    std::atomic<uint8_t> m_fg_backend{0}; // FrameGenBackend
+    mutable std::mutex m_fg_status_mtx{};
+    FrameGenStatus m_fg_status{};
+
     bool m_ready{false};
     ID3D12Device* m_device{nullptr}; // not owned
     uint32_t m_eye_w{0};
@@ -148,6 +282,15 @@ private:
     // Per-eye cache (index 0 = left), persistent PIXEL_SHADER_RESOURCE state
     // between frames.
     ComPtr<ID3D12Resource> m_eye_tex[2]{};
+
+    // Frame generation pair textures (index 0 = left), lazily created by
+    // ensure_framegen_targets() and released in setup()/reset(); none exist while
+    // frame generation is off. m_scene_tex = the HUD-less real scene (the ingest
+    // target once armed), m_gen_tex = the interpolated eye, m_scene_frame = the
+    // engine frame each m_scene_tex eye holds (-1 = none). PSR at rest.
+    ComPtr<ID3D12Resource> m_scene_tex[2]{};
+    ComPtr<ID3D12Resource> m_gen_tex[2]{};
+    int64_t m_scene_frame[2]{-1, -1};
 
     // Descriptors: shader-visible SRV heap [eye0, eye1, ui, menu], RTV heap
     // [eye0, eye1, backbuffer(slot rewritten per frame)].

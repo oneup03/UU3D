@@ -713,6 +713,7 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 		"tests/BufferedRTTextureCallTests.cpp"
 		"tests/UObjectBrowserCostTests.cpp"
 		"tests/CadenceReplayTests.cpp"
+		"tests/Flat3DFrameGenSchedulerTests.cpp"
 		"tests/LoggingDisabledTests.cpp"
 		"tests/CachedCVarReadTests.cpp"
 		"tests/ConsoleTextTests.cpp"
@@ -1588,6 +1589,8 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/flat3d/Flat3DCompositorD3D11.cpp"
 	"src/mods/vr/flat3d/Flat3DCompositorD3D12.cpp"
 	"src/mods/vr/flat3d/Flat3DDisplayTiming.cpp"
+	"src/mods/vr/flat3d/Flat3DFrameGen.cpp"
+	"src/mods/vr/flat3d/Flat3DFrameGenInputs.cpp"
 	"src/mods/vr/flat3d/Flat3DKatanga.cpp"
 	"src/mods/vr/flat3d/Flat3DKatangaD3D12.cpp"
 	"src/mods/vr/runtimes/Flat3D.cpp"
@@ -1736,6 +1739,9 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/flat3d/Flat3DCompositorD3D11.hpp"
 	"src/mods/vr/flat3d/Flat3DCompositorD3D12.hpp"
 	"src/mods/vr/flat3d/Flat3DDisplayTiming.hpp"
+	"src/mods/vr/flat3d/Flat3DFrameGen.hpp"
+	"src/mods/vr/flat3d/Flat3DFrameGenInputs.hpp"
+	"src/mods/vr/flat3d/Flat3DFrameGenScheduler.hpp"
 	"src/mods/vr/flat3d/Flat3DKatanga.hpp"
 	"src/mods/vr/flat3d/Flat3DKatangaD3D12.hpp"
 	"src/mods/vr/flat3d/Flat3DLeiaSRRuntime.hpp"
@@ -1884,6 +1890,13 @@ add_custom_command(
 add_custom_command(
     TARGET uevr POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:openvr> $<TARGET_FILE_DIR:uevr>)
+
+# Per-eye FSR frame generation backend: the only file that includes the vendored
+# FidelityFX API headers (Flat3DFrameGen.hpp keeps them out of its interface).
+# amd_fidelityfx_framegeneration_dx12.dll is loaded at runtime by full path; no
+# import library and no delay-load entry.
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/mods/vr/flat3d/Flat3DFrameGen.cpp"
+    PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/vendor/ffx-api")
 
 # Build the RenderDoc launcher + smoke tools and stage renderdoc.dll beside
 # UEVRBackend.dll. No-op if RenderDoc isn't available on this machine.

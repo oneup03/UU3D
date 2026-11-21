@@ -1,0 +1,28 @@
+AMD FidelityFX / FSR SDK v2.4.0 (tag v2.4.0, released 2026-10-28)
+https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+
+Headers copied byte-for-byte from Kits/FidelityFX/, keeping the SDK layout so
+their relative #includes resolve (add this folder to the include path and use
+"framegeneration/include/ffx_framegeneration.h" and "api/include/dx12/ffx_api_dx12.h"):
+
+  api/include/ffx_api.h
+  api/include/ffx_api_types.h
+  api/include/ffx_api_loader.h
+  api/include/dx12/ffx_api_dx12.h
+  framegeneration/include/ffx_framegeneration.h
+  framegeneration/include/ffx_framegeneration_api_types.h
+
+license.md is the SDK's docs/license.md, verbatim. All files above and the
+runtime DLL below are in its MIT-licensed list.
+
+Runtime DLL (Kits/FidelityFX/signedbin, Authenticode-signed by Advanced Micro Devices):
+  dependencies/amd_fidelityfx_framegeneration_dx12.dll  FileVersion 4.0.2.4555
+    (contains FSR 3.1.6 analytical frame generation and FSR FG 4.0.2 ML)
+
+The SDK's amd_fidelityfx_loader_dx12.dll is NOT used or shipped: it resolves the
+provider by bare module name, so a game's older copy wins. UU3D loads the
+provider above directly by full path (src/mods/vr/flat3d/Flat3DFrameGen.cpp).
+ffx_api_loader.h is kept only as part of the verbatim header set.
+
+Do not call ffxCreateContext & co. by name: ffx_api.h declares them
+__declspec(dllexport). Resolve them with GetProcAddress (PfnFfx* typedefs).

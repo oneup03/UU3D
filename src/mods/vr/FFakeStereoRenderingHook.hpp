@@ -1923,6 +1923,10 @@ private:
     bool m_was_in_viewport_client_draw{false}; // for IsStereoEnabled
     bool m_ignore_next_viewport_draw{false};
     bool m_ignore_next_engine_tick{false};
+    // Game thread: true while the forced second FViewport::Draw of Synced
+    // Sequential runs. Marks that draw's pair record (bit2) as ground truth for
+    // the [Flat3D][sync-pair] forced_agree= diagnostic; nothing else reads it.
+    bool m_in_forced_synced_draw{false};
     void* m_last_destroyed_viewport{nullptr}; // used to check if the viewport is destroyed when we call FViewport::Draw again
     void** m_last_viewport_vtable{nullptr};
     std::atomic_uint64_t m_synced_draw_lifecycle_generation{1};

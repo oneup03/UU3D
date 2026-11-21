@@ -2,11 +2,13 @@
 // submit (see D3D11Component_Flat3D.cpp for the D3D11 counterpart). Own TU
 // to keep the upstream D3D12Component.cpp diff to a single branch line.
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <thread>
 
 #include <utility/Logging.hpp>
+#include <utility/Module.hpp>
 #include <utility/String.hpp>
 
 #include "Framework.hpp"
@@ -705,6 +707,23 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     auto params = vr->build_flat3d_frame_params(eye_w, eye_h);
     params.extreme_backbuffer_src = extreme;
 
+    // Per-eye frame generation (Synced Sequential). The option alone loads the
+    // FSR provider once (arming needs a healthy backend); the predicate decides
+    // this present. Option off: no FrameGenInput reaches the compositor, which
+    // then runs exactly the plain path.
+    const bool fg_option = vr->is_flat3d_framegen_requested();
+    if (fg_option) {
+        if (m_flat3d_compositor.framegen_backend() == flat3d::Flat3DCompositorD3D12::FrameGenBackend::UNTRIED) {
+            const auto dir = utility::get_module_directoryw(GetModuleHandleW(L"UEVRBackend.dll"));
+            m_flat3d_compositor.framegen_load(dir.has_value() ? dir->c_str() : L"");
+        }
+        // A capture requested this present begins below; stand down for it too.
+        vr->set_flat3d_framegen_screenshot(m_flat3d_compositor.screenshot_active() ||
+                                           vr->get_flat3d_runtime()->screenshot_requested.load());
+    }
+    vr->flat3d_framegen_log_transition();
+    const bool fg_armed = fg_option && vr->is_flat3d_framegen_armed();
+
     // VSync Override: force the present interval (consumed one-shot by the
     // present hook, so re-assert every frame). 0 = respect the game.
     if (params.vsync_override == 1) {
@@ -715,7 +734,9 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         // 2); the AFR family presents one eye per frame (interval 1, so a pair
         // spans two refreshes). The guard enforces the interval on vblank when
         // DXGI does not block (game window covered by a Katanga consumer).
-        const uint32_t interval = vr->is_using_afr() ? 1u : 2u;
+        // Keyed on full pairs per present, so armed frame generation (a pair
+        // every present in every method) takes the native interval too.
+        const uint32_t interval = vr->flat3d_presents_full_pairs() ? 2u : 1u;
         hook->set_next_present_interval(interval);
         hook->set_next_present_vblank_guard(interval, params.refresh_period_ms);
     } else if (params.vsync_override >= 2) {
@@ -859,7 +880,8 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
 
     // AFW without DLSS: the warp needs this frame's scene depth too, so resolve
     // the Flat3D depth source on warp frames even when no depth feature wants it.
-    if (params.want_depth || params.hud_depth_mode == 1 || params.warp_frame) {
+    // Armed frame generation needs it on every present (its motion vectors).
+    if (params.want_depth || params.hud_depth_mode == 1 || params.warp_frame || fg_armed) {
         switch (vr->flat3d_depth_source()) {
         case VR::FLAT3D_DEPTH_DLSS: {
             // Our own plugin-free snapshot of the DLSS input depth (captured in the
@@ -938,6 +960,60 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         }
     }
 
+    // Frame generation: does this depth belong to the draw this present shows?
+    // Under Synced Sequential each present is one eye's draw, so a source that
+    // lags a draw holds the OTHER eye's depth - not trusted (no dispatch).
+    const char* fg_depth_name = "none";
+    const char* fg_depth_tag = "none";
+    bool fg_depth_trusted = false;
+    if (fg_armed) {
+        switch (vr->flat3d_depth_source()) {
+        case VR::FLAT3D_DEPTH_DLSS: {
+            // The NGX hook copies into the slot of the same eye-parity expression
+            // during this frame's rendering; it is this frame's only when DLSS ran
+            // this frame and the snapshot came from that slot (not the fallback).
+            const int n_eye = (vr->m_render_frame_count % 2 == vr->m_left_eye_interval) ? 0 : 1;
+            const bool own_slot = scene_depth != nullptr && scene_depth.Get() == vr->get_dlss_depth_copy(n_eye).Get();
+            fg_depth_trusted = own_slot && vr->last_dlss_frame_count == vr->m_render_frame_count;
+            fg_depth_tag = fg_depth_trusted ? "dlss" : "dlss-stale";
+            fg_depth_name = scene_depth == nullptr ? "DLSS Depth (no DLSS input yet)"
+                          : fg_depth_trusted       ? "DLSS Depth"
+                                                   : "DLSS Depth (not from this frame)";
+            break;
+        }
+
+        case VR::FLAT3D_DEPTH_DSV_OBSERVER: {
+            // A snapshot is this frame's when a capture happened since the last
+            // present AND the title has opening windows (closing-window captures
+            // see the previous draw's depth).
+            const auto generation = m_flat3d_depth_observer.captured_depth_generation();
+            const bool fresh = scene_depth != nullptr && generation != 0 && generation != m_flat3d_fg_dsv_generation;
+            m_flat3d_fg_dsv_generation = generation;
+            const bool same_frame = m_flat3d_depth_observer.captures_same_frame_depth();
+            fg_depth_trusted = fresh && same_frame;
+            fg_depth_tag = fg_depth_trusted ? "dsv" : !fresh ? "dsv-stale" : "dsv-lagged";
+            fg_depth_name = scene_depth == nullptr ? "DSV Observer (no capture yet)"
+                          : !fresh                 ? "DSV Observer (no capture this frame)"
+                          : !same_frame            ? "DSV Observer (lags one frame in this title - pick another source)"
+                                                   : "DSV Observer";
+            break;
+        }
+
+        case VR::FLAT3D_DEPTH_ENGINE_POOL:
+            fg_depth_trusted = scene_depth != nullptr;
+            fg_depth_tag = fg_depth_trusted ? "pool" : "pool-missing";
+            fg_depth_name = fg_depth_trusted ? "Engine Pool" : "Engine Pool (SceneDepthZ not found yet)";
+            break;
+
+        default:
+            // Already nulled above unless draw attribution picked it this frame.
+            fg_depth_trusted = scene_depth != nullptr;
+            fg_depth_tag = fg_depth_trusted ? "per-draw" : "per-draw-missing";
+            fg_depth_name = fg_depth_trusted ? "Per-Draw Capture" : "Per-Draw Capture (no draw-attributed depth)";
+            break;
+        }
+    }
+
     float center_uu = -1.0f;
     float nearest_uu = -1.0f;
     float ui_coverage = 0.0f;
@@ -974,11 +1050,31 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         m_flat3d_compositor.begin_screenshot();
     }
 
+    flat3d::Flat3DCompositorD3D12::FrameGenInput fg_in{};
+    if (fg_option) {
+        if (m_flat3d_fg_timestamp_hz == 0) {
+            UINT64 hz = 0;
+            if (auto* queue = hook->get_command_queue(); queue != nullptr && SUCCEEDED(queue->GetTimestampFrequency(&hz))) {
+                m_flat3d_fg_timestamp_hz = hz;
+            }
+        }
+        fg_in.armed = fg_armed;
+        fg_in.debug_show = (uint8_t)std::clamp(vr->flat3d_framegen_debug_show(), 0, 2);
+        fg_in.debug_view = vr->flat3d_framegen_debug_view();
+        fg_in.depth = fg_armed ? scene_depth.Get() : nullptr;
+        fg_in.depth_state = scene_depth_state;
+        fg_in.depth_trusted = fg_depth_trusted;
+        fg_in.depth_name = fg_depth_name;
+        fg_in.depth_tag = fg_depth_tag;
+        fg_in.method = vr->flat3d_framegen_method_tag();
+        fg_in.timestamp_hz = m_flat3d_fg_timestamp_hz;
+    }
+
     const bool composited = m_flat3d_compositor.composite(double_wide.Get(), second_eye_src, ui_tex, menu_tex,
                                        real_backbuffer.Get(), (uint32_t)bb_desc.Width, bb_desc.Height, params,
                                        scene_depth.Get(), vr->get_flat3d_runtime()->game_nearz.load(),
                                        &center_uu, &nearest_uu, &ui_coverage, g_framework->get_window(),
-                                       scene_depth_state);
+                                       scene_depth_state, fg_option ? &fg_in : nullptr);
 
     vr->get_flat3d_runtime()->leiasr_crosstalk_controls.store(m_flat3d_compositor.leiasr_crosstalk_controls());
 

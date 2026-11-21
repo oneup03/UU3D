@@ -262,7 +262,7 @@ set_tests_properties(gamepad-recovery-tests PROPERTIES TIMEOUT 30)
 [target.diagnostic-safety-tests]
 condition = "compatibility-policy-tests"
 type = "executable"
-sources = ["tests/DiagnosticSafetyTests.cpp", "tests/BufferedRTTextureCallTests.cpp", "tests/UObjectBrowserCostTests.cpp", "tests/CadenceReplayTests.cpp", "tests/LoggingDisabledTests.cpp", "tests/CachedCVarReadTests.cpp", "tests/ConsoleTextTests.cpp", "tests/UE58UIInitializationTests.cpp", "tests/KtjLOpenXRFactoryTests.cpp", "src/mods/vr/KtjLOpenXRFactory.cpp", "dependencies/submodules/UESDK/tests/DiscoveryValidationTests.cpp", "dependencies/submodules/UESDK/tests/LayoutSafetyTests.cpp"]
+sources = ["tests/DiagnosticSafetyTests.cpp", "tests/BufferedRTTextureCallTests.cpp", "tests/UObjectBrowserCostTests.cpp", "tests/CadenceReplayTests.cpp", "tests/Flat3DFrameGenSchedulerTests.cpp", "tests/LoggingDisabledTests.cpp", "tests/CachedCVarReadTests.cpp", "tests/ConsoleTextTests.cpp", "tests/UE58UIInitializationTests.cpp", "tests/KtjLOpenXRFactoryTests.cpp", "src/mods/vr/KtjLOpenXRFactory.cpp", "dependencies/submodules/UESDK/tests/DiscoveryValidationTests.cpp", "dependencies/submodules/UESDK/tests/LayoutSafetyTests.cpp"]
 include-directories = ["src/", "dependencies/submodules/UESDK/src"]
 compile-features = ["cxx_std_23"]
 link-libraries = ["nlohmann_json", "spdlog", "uesdk", "Version", "imgui"]
@@ -543,6 +543,13 @@ add_custom_command(
 add_custom_command(
     TARGET uevr POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:openvr> $<TARGET_FILE_DIR:uevr>)
+
+# Per-eye FSR frame generation backend: the only file that includes the vendored
+# FidelityFX API headers (Flat3DFrameGen.hpp keeps them out of its interface).
+# amd_fidelityfx_framegeneration_dx12.dll is loaded at runtime by full path; no
+# import library and no delay-load entry.
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/mods/vr/flat3d/Flat3DFrameGen.cpp"
+    PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/vendor/ffx-api")
 
 # Build the RenderDoc launcher + smoke tools and stage renderdoc.dll beside
 # UEVRBackend.dll. No-op if RenderDoc isn't available on this machine.
