@@ -31353,7 +31353,11 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
     // NAIVE per-present publishing — a wrongly-aligned pair lock shows a
     // cross-state pair on EVERY present, which is strictly worse than naive
     // (matched pair every other present).
-    if (!is_full_pass && vr->is_using_flat3d() && vr->is_using_synchronized_afr()) {
+    // Plain AFR with frame generation requested pushes the same per-draw record:
+    // its eye bit is the measured eye the frame generation evidence keys on (the
+    // match bit is unused there).
+    if (!is_full_pass && vr->is_using_flat3d() &&
+        (vr->is_using_synchronized_afr() || vr->flat3d_framegen_wants_afr_eye_records())) {
         if (auto* f = vr->get_flat3d_runtime(); f != nullptr) {
             uint8_t sig[48]{};
             const size_t comp = has_double_precision ? sizeof(double) : sizeof(float);

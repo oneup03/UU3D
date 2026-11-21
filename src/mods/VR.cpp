@@ -63,6 +63,7 @@
 #include "UObjectHook.hpp"
 #include "GameSpecific.hpp"
 #include "vr/KtjLOpenXRFactory.hpp"
+#include "vr/flat3d/Flat3DFrameGenInputs.hpp"
 
 namespace {
 bool is_stalker2_executable_cached();
@@ -154,6 +155,56 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
         // Native / Synced / AFR, not just AFW.
         if (vr->flat3d_wants_dlss_depth() && depth) {
             vr->capture_dlss_depth_copy(InCmdList, depth, (int)nEye);
+        }
+
+        // Flat3D frame generation, motion vector tier 1: a plugin-free copy of the
+        // view's region of the DLSS motion vectors (input MV subrect base + render
+        // subrect size), keyed by this render frame. The present side picks it by
+        // the frame it presents, never by the eye parity above. Also records the
+        // view's region of the DLSS input depth for the DLSS depth source.
+        if (vr->is_flat3d_framegen_requested()) {
+            unsigned int mv_x = 0, mv_y = 0, depth_x = 0, depth_y = 0, render_w = 0, render_h = 0;
+            InParameters->Get("DLSS.Input.MV.Subrect.Base.X", &mv_x);
+            InParameters->Get("DLSS.Input.MV.Subrect.Base.Y", &mv_y);
+            InParameters->Get("DLSS.Input.Depth.Subrect.Base.X", &depth_x);
+            InParameters->Get("DLSS.Input.Depth.Subrect.Base.Y", &depth_y);
+            InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &render_w);
+            InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &render_h);
+            // Region of a texture: the reported size, else the rest of the texture
+            // (an integration that sets no subrect evaluates the whole input).
+            const auto region = [&](const D3D12_RESOURCE_DESC& d, uint32_t x, uint32_t y, uint32_t out[4]) {
+                const uint32_t tw = (uint32_t)d.Width, th = d.Height;
+                out[0] = x < tw ? x : 0;
+                out[1] = y < th ? y : 0;
+                out[2] = std::min<uint32_t>(render_w != 0 ? render_w : tw, tw - out[0]);
+                out[3] = std::min<uint32_t>(render_h != 0 ? render_h : th, th - out[1]);
+            };
+            if (depth != nullptr) {
+                uint32_t r[4]{};
+                region(depth->GetDesc(), depth_x, depth_y, r);
+                for (int i = 0; i < 4; ++i) {
+                    vr->fg_dlss_depth_rect[i].store(r[i], std::memory_order_relaxed);
+                }
+                vr->fg_dlss_depth_rect_frame.store(render_frame_count, std::memory_order_release);
+            }
+            auto& ring = vrmod::flat3d::framegen::dlss_mv_ring();
+            if (ring.enabled() && motionVectors != nullptr) {
+                uint32_t r[4]{};
+                region(motionVectors->GetDesc(), mv_x, mv_y, r);
+                // DLSS inputs are evaluated in NON_PIXEL_SHADER_RESOURCE (same
+                // assumption as the depth copy above).
+                ring.capture(InCmdList, motionVectors, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, r[0], r[1], r[2],
+                             r[3], (uint32_t)render_frame_count, mvScale);
+                static bool s_logged = false;
+                if (!s_logged) {
+                    s_logged = true;
+                    const auto md = motionVectors->GetDesc();
+                    spdlog::info("[Flat3D][framegen] DLSS motion vectors: {}x{} fmt={} view region {},{} {}x{} "
+                                 "scale {:.3f},{:.3f} (render subrect {}x{}, depth base {},{})",
+                                 (uint32_t)md.Width, md.Height, (uint32_t)md.Format, r[0], r[1], r[2], r[3], mvScale[0],
+                                 mvScale[1], render_w, render_h, depth_x, depth_y);
+                }
+            }
         }
 
         // --- AFW (plugin) depth + motion-vector harvest -----------------------

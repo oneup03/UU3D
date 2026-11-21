@@ -1685,7 +1685,7 @@ static const Box kBoxes[] = {
     {{-1.55, -0.35, -6.35}, {-0.85, 0.35, -5.65}, 5, 0},   // eye 0 only: magenta
     {{0.15, 0.45, -7.35}, {0.85, 1.15, -6.65}, 6, 1},      // eye 1 only: yellow
 };
-static const char* kMatName[] = {"ground", "near", "mid", "far", "veryfar", "eye0obj", "eye1obj"};
+static const char* kMatName[] = {"ground", "near", "mid", "far", "veryfar", "eye0obj", "eye1obj", "mover"};
 
 static bool hit_box(const Box& b, V3 o, V3 d, double& t) {
     double t0 = 1e-6, t1 = 1e30;
@@ -1739,6 +1739,10 @@ static void surface_color(int mat, V3 p, float* c) {
         s = (ifloor((p.x - p.y) * 8.0) & 1) != 0;
         c[0] = s ? 0.86f : 0.95f; c[1] = s ? 0.10f : 0.18f; c[2] = s ? 0.52f : 0.62f;
         break;
+    case 7: // the moving box of the motion vector cases: green
+        s = ((ifloor(p.x * 6.0) + ifloor(p.y * 6.0) + ifloor(p.z * 6.0)) & 1) != 0;
+        c[0] = s ? 0.10f : 0.18f; c[1] = s ? 0.85f : 0.95f; c[2] = s ? 0.20f : 0.30f;
+        break;
     default:
         s = (ifloor((p.x + p.y) * 8.0) & 1) != 0;
         c[0] = s ? 0.90f : 0.96f; c[1] = s ? 0.84f : 0.92f; c[2] = s ? 0.08f : 0.16f;
@@ -1756,10 +1760,11 @@ static void sky_color(V3 d, float* c) {
     c[3] = 1.f;
 }
 
-// eye-unique objects: 1 = eye 0 magenta, 2 = eye 1 yellow
+// eye-unique objects: 1 = eye 0 magenta, 2 = eye 1 yellow; 3 = the moving box (both eyes)
 static int classify(const float* c) {
     if (c[0] > 0.7f && c[1] < 0.3f && c[2] > 0.35f && c[2] < 0.75f) return 1;
     if (c[0] > 0.7f && c[1] > 0.65f && c[2] < 0.25f) return 2;
+    if (c[1] > 0.75f && c[0] < 0.3f && c[2] < 0.4f) return 3;
     return 0;
 }
 
@@ -1771,7 +1776,7 @@ struct Image {
     std::vector<uint8_t> mat; // material, 255 = sky
 };
 
-static void render(const Cam& c, int eye, int W, int H, Image& img, bool with_hits) {
+static void render(const Cam& c, int eye, int W, int H, Image& img, bool with_hits, const Box* mover = nullptr) {
     img.W = W;
     img.H = H;
     img.rgb.assign((size_t)W * H * 3, 0.f);
@@ -1791,6 +1796,13 @@ static void render(const Cam& c, int eye, int W, int H, Image& img, bool with_hi
                 if (hit_box(b, c.pos, d, t) && t < best) {
                     best = t;
                     bm = b.mat;
+                }
+            }
+            if (mover != nullptr) {
+                double t;
+                if (hit_box(*mover, c.pos, d, t) && t < best) {
+                    best = t;
+                    bm = mover->mat;
                 }
             }
             float col[4];
@@ -1819,8 +1831,8 @@ static double mae(const std::vector<float>& a, const std::vector<float>& b) {
 }
 
 struct Blob {
-    long n[3]{};
-    double sx[3]{}, sy[3]{};
+    long n[4]{};
+    double sx[4]{}, sy[4]{};
     double cx(int k) const { return n[k] ? sx[k] / n[k] : -1; }
     double cy(int k) const { return n[k] ? sy[k] / n[k] : -1; }
 };
@@ -2413,6 +2425,477 @@ static int run_module_case(const std::string& name, Gpu& gpu) {
     return pass ? 0 : 1;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Mode C, motion vector tiers (phase 3): the module's tier 1 (DLSS-style motion vectors through
+// dlss_mv_ring().capture, the NGX hook's path) and tier 2 (UE-encoded velocity through the real
+// velocity_harvest().on_barriers barrier harvest) decoded by the resolve pass, with a moving
+// object over a moving camera. The synthetic game inputs are built the way UE builds them with
+// the ghosting fix active: the camera part relative to the eye's own previous draw, the object
+// part over ONE engine frame (UE's previous transform is per frame). AFR (eye history two engine
+// frames old, object span 2) and Synced Sequential (one tick, span 1) cadences. Checks: decoded
+// vectors vs the true motion of every pixel over the eye's history (static and moving pixels
+// separately), and the generated eye's moving object on the temporal midpoint.
+// ---------------------------------------------------------------------------------------------
+struct MvCfg {
+    std::string name;
+    int W = 960, H = 540;
+    double render_scale = 0.75; // the motion sources are at render resolution
+    int steps = 14;             // presents (one eye dispatch each); the mover leaves the view after ~15 AFR frames
+    bool afr = true;
+    int tier = 1;               // 0 camera only (baseline), 1 DLSS, 2 UE velocity
+};
+
+static bool make_mv_case(const std::string& n, MvCfg& c) {
+    c = MvCfg{};
+    c.name = n;
+    if (n == "module-mv-dlss-afr") { c.tier = 1; return true; }
+    if (n == "module-mv-uevel-afr") { c.tier = 2; return true; }
+    if (n == "module-mv-camera-afr") { c.tier = 0; return true; }
+    if (n == "module-mv-dlss-synced") { c.tier = 1; c.afr = false; return true; }
+    if (n == "module-mv-uevel-synced") { c.tier = 2; c.afr = false; return true; }
+    return false;
+}
+
+// The moving box (both eyes), metres per engine frame.
+static const V3 kMoverLo0{-1.7, -1.45, -5.0}, kMoverHi0{-0.95, -0.7, -4.25};
+static const V3 kMoverVel{0.10, 0.0, 0.0};
+static Box mover_at(double t) {
+    Box b{};
+    b.lo = kMoverLo0 + kMoverVel * t;
+    b.hi = kMoverHi0 + kMoverVel * t;
+    b.mat = 7;
+    b.only_eye = -1;
+    return b;
+}
+
+// Ray cast against the static world and the mover: material (255 = sky) and the hit / ray direction.
+static int cast(const Cam& c, int eye, double px, double py, int W, int H, const Box& mover, V3& hit) {
+    const V3 d = c.ray(px, py, W, H);
+    double best = 1e30;
+    int bm = -1;
+    for (const Box& b : kBoxes) {
+        if (b.only_eye >= 0 && b.only_eye != eye) continue;
+        double t;
+        if (hit_box(b, c.pos, d, t) && t < best) { best = t; bm = b.mat; }
+    }
+    double t;
+    if (hit_box(mover, c.pos, d, t) && t < best) { best = t; bm = mover.mat; }
+    if (bm < 0) { hit = d; return 255; }
+    hit = c.pos + d * best;
+    return bm;
+}
+
+static uint16_t unorm16(double v) { return (uint16_t)lround(std::clamp(v, 0.0, 1.0) * 65535.0); }
+
+static int run_mv_case(const std::string& name, Gpu& gpu) {
+    MvCfg cfg;
+    if (!make_mv_case(name, cfg)) {
+        say("  unknown mv case\n");
+        return 2;
+    }
+    fg::set_log_sink([](fg::LogLevel l, const char* m) {
+        say("  [module %s] %s\n", l == fg::LogLevel::ERR ? "ERROR" : (l == fg::LogLevel::WARN ? "WARN" : "info"), m);
+    });
+    ID3D12Device* dev = gpu.dev.Get();
+    ID3D12GraphicsCommandList* cl = gpu.cl.Get();
+    fg::Backend be;
+    if (!be.load(g_opt.dll_dir.c_str())) {
+        say("RESULT case=%s verdict=ERROR backend_load_failed status=\"%s\"\n", name.c_str(), be.status().c_str());
+        return 2;
+    }
+    fg::InputResolver res;
+    if (!res.init(dev)) {
+        say("RESULT case=%s verdict=ERROR resolver_init_failed status=\"%s\"\n", name.c_str(), res.status());
+        return 2;
+    }
+    const int W = cfg.W, H = cfg.H;
+    const int RW = (int)lround(W * cfg.render_scale), RH = (int)lround(H * cfg.render_scale);
+    // DLSS MV texture: the view region sits at a non-zero subrect base inside a larger texture
+    // (as UE's family-sized velocity does); UE velocity: double-wide, the view in the left half.
+    const int MVX = 8, MVY = 4, MVW = 2 * RW + 16, MVH = RH + 8;
+    const int VW = 2 * RW, VH = RH;
+
+    HRESULT hr = S_OK;
+    ComPtr<ID3D12Resource> color[2], gen[2], depth[2], rb_gen[2], rb_mv[2];
+    Tracked t_color[2], t_gen[2], t_depth[2];
+    UINT64 up_size = 0;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp_color[2]{}, fp_depth[2]{}, fp_dlss{}, fp_vel{}, fp_rb_gen{}, fp_rb_mv{};
+    constexpr auto kDepthRest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    for (int e = 0; e < 2; ++e) {
+        color[e] = make_tex(dev, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &hr);
+        gen[e] = make_tex(dev, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &hr);
+        depth[e] = make_tex(dev, W, H, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &hr);
+        if (!color[e] || !gen[e] || !depth[e]) {
+            say("RESULT case=%s verdict=ERROR textures hr=0x%08x\n", name.c_str(), (unsigned)hr);
+            return 2;
+        }
+        t_color[e] = {color[e].Get(), D3D12_RESOURCE_STATE_COPY_DEST};
+        t_gen[e] = {gen[e].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+        t_depth[e] = {depth[e].Get(), D3D12_RESOURCE_STATE_COPY_DEST};
+        fp_color[e] = footprint(dev, color[e].Get(), up_size);
+        fp_depth[e] = footprint(dev, depth[e].Get(), up_size);
+    }
+    ComPtr<ID3D12Resource> dlss_mv = make_tex(dev, MVW, MVH, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE,
+                                              D3D12_RESOURCE_STATE_COPY_DEST, &hr);
+    ComPtr<ID3D12Resource> velocity = make_tex(dev, VW, VH, DXGI_FORMAT_R16G16B16A16_UNORM,
+                                               D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST, &hr);
+    if (!dlss_mv || !velocity) {
+        say("RESULT case=%s verdict=ERROR motion textures hr=0x%08x\n", name.c_str(), (unsigned)hr);
+        return 2;
+    }
+    // A post-process-like target of the same shape and format, transitioned the same way AFTER
+    // the velocity target each frame: the harvest must keep the first target of the frame.
+    // (created with the clear value it is cleared to: no debug-layer perf warning)
+    ComPtr<ID3D12Resource> decoy;
+    {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd = velocity->GetDesc();
+        D3D12_CLEAR_VALUE cv{};
+        cv.Format = rd.Format;
+        for (float& v : cv.Color) v = 0.9f;
+        hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv,
+                                          IID_PPV_ARGS(&decoy));
+    }
+    if (!decoy) {
+        say("RESULT case=%s verdict=ERROR decoy texture\n", name.c_str());
+        return 2;
+    }
+    {
+        // garbage (never decoded if the harvest keeps the right target): clear to 0.9
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd.NumDescriptors = 1;
+        ComPtr<ID3D12DescriptorHeap> rtv;
+        dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv));
+        dev->CreateRenderTargetView(decoy.Get(), nullptr, rtv->GetCPUDescriptorHandleForHeapStart());
+        gpu.begin();
+        const float c[4]{0.9f, 0.9f, 0.9f, 0.9f};
+        cl->ClearRenderTargetView(rtv->GetCPUDescriptorHandleForHeapStart(), c, 0, nullptr);
+        gpu.submit_wait("decoy clear");
+    }
+    Tracked t_decoy{decoy.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET};
+    dlss_mv->SetName(L"mv_case_dlss_motion_vectors");
+    velocity->SetName(L"mv_case_ue_velocity");
+    decoy->SetName(L"mv_case_decoy_target");
+    Tracked t_dlss{dlss_mv.Get(), D3D12_RESOURCE_STATE_COPY_DEST}, t_vel{velocity.Get(), D3D12_RESOURCE_STATE_COPY_DEST};
+    fp_dlss = footprint(dev, dlss_mv.Get(), up_size);
+    fp_vel = footprint(dev, velocity.Get(), up_size);
+    ComPtr<ID3D12Resource> upload = make_buf(dev, up_size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    uint8_t* up = nullptr;
+    D3D12_RANGE no_read{0, 0};
+    if (!upload || FAILED(upload->Map(0, &no_read, (void**)&up))) {
+        say("RESULT case=%s verdict=ERROR upload\n", name.c_str());
+        return 2;
+    }
+    {
+        ComPtr<ID3D12Resource> probe_mv = make_tex(dev, W, H, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        UINT64 s_gen = 0, s_mv = 0;
+        fp_rb_gen = footprint(dev, gen[0].Get(), s_gen);
+        fp_rb_mv = footprint(dev, probe_mv.Get(), s_mv);
+        for (int e = 0; e < 2; ++e) {
+            rb_gen[e] = make_buf(dev, s_gen, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            rb_mv[e] = make_buf(dev, s_mv, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
+    }
+    if (!be.ensure(dev, (uint32_t)W, (uint32_t)H, DXGI_FORMAT_R8G8B8A8_UNORM, fg::ColorTransfer::SRGB)) {
+        say("RESULT case=%s verdict=ERROR ensure_failed status=\"%s\"\n", name.c_str(), be.status().c_str());
+        return 2;
+    }
+
+    CamPath path;
+    const uint32_t key_base = 200000;
+    fg::CameraRing& ring = fg::camera_ring();
+    ring.clear();
+    fg::dlss_mv_ring().set_enabled(cfg.tier == 1);
+    fg::VelocityHarvest::Config hc{};
+    hc.enabled = cfg.tier == 2;
+    hc.target_w = (uint32_t)(2 * W); // the engine's double-wide stereo target
+    hc.target_h = (uint32_t)H;
+    hc.eyes_in_target = 2;
+    fg::velocity_harvest().configure(hc);
+    const float span = cfg.afr ? 2.0f : 1.0f;
+    say("  mv case %s: eye %dx%d render %dx%d cadence=%s tier=%s span=%.0f dlss_tex=%dx%d@(%d,%d) velocity_tex=%dx%d\n", name.c_str(),
+        W, H, RW, RH, cfg.afr ? "afr" : "synced", cfg.tier == 1 ? "dlss" : cfg.tier == 2 ? "ue-velocity" : "camera", span, MVW, MVH,
+        MVX, MVY, VW, VH);
+
+    Image cur[2], prev[2];
+    bool first[2]{true, true};
+    int fails = 0, scored = 0, tier_mismatch = 0;
+    double st_err_sum = 0, mo_err_sum = 0, mid_err_sum = 0, mid_cam_sum = 0;
+    long st_n = 0, st_bad = 0, mo_n = 0, mo_bad = 0;
+
+    std::vector<uint8_t> rmat((size_t)RW * RH);
+    for (int s = 0; s < cfg.steps; ++s) {
+        // AFR: one eye per engine frame, its history two frames old. Synced: both eyes per tick,
+        // one eye per present (stash / publish), the history one tick old.
+        const int e = s & 1;
+        const double tc = cfg.afr ? (double)s : (double)(s / 2);
+        const double tp = tc - (cfg.afr ? 2.0 : 1.0); // the eye's previous draw
+        const double t_obj_prev = tc - 1.0;           // UE's previous object transform: one engine frame
+        const uint32_t key = key_base + (uint32_t)s;
+        const Box mover = mover_at(tc);
+        const Cam cam = path.at(e, tc, W, H);
+        const Cam cam_prev = path.at(e, tp, W, H);
+        render(cam, e, W, H, cur[e], true, &mover);
+        {
+            const fg::Mat4 v = cam.view_to_world(), p = cam.projection();
+            ring.push_view(key, e, v.m);
+            ring.push_projection(key, e, p.m, (float)cam.near_m);
+        }
+
+        // ---- synthetic game motion sources at render resolution
+        // DLSS: raw = (previous - current render pixels) / render size, MV scale = render size.
+        // UE: EncodeVelocityToTexture of V = NDC current - previous (y up), written for the mover only.
+        const float mv_scale[2]{(float)RW, (float)RH};
+        for (int y = 0; y < MVH; ++y) {
+            uint16_t* row = (uint16_t*)(up + fp_dlss.Offset + (size_t)y * fp_dlss.Footprint.RowPitch);
+            for (int x = 0; x < MVW; ++x) { row[x * 2] = f2h(9000.f); row[x * 2 + 1] = f2h(-9000.f); } // garbage outside the view
+        }
+        for (int y = 0; y < VH; ++y) {
+            uint16_t* row = (uint16_t*)(up + fp_vel.Offset + (size_t)y * fp_vel.Footprint.RowPitch);
+            for (int x = 0; x < VW; ++x)
+                for (int k = 0; k < 4; ++k) row[x * 4 + k] = x >= RW ? unorm16(0.9) : 0; // right half: garbage
+        }
+        for (int ry = 0; ry < RH; ++ry) {
+            uint16_t* drow = (uint16_t*)(up + fp_dlss.Offset + (size_t)(ry + MVY) * fp_dlss.Footprint.RowPitch);
+            uint16_t* vrow = (uint16_t*)(up + fp_vel.Offset + (size_t)ry * fp_vel.Footprint.RowPitch);
+            for (int rx = 0; rx < RW; ++rx) {
+                V3 hit;
+                const int m = cast(cam, e, rx + 0.5, ry + 0.5, RW, RH, mover, hit);
+                rmat[(size_t)ry * RW + rx] = (uint8_t)m;
+                const bool is_mover = m == 7;
+                const V3 prev_pt = is_mover ? hit - kMoverVel * (tc - t_obj_prev) : hit;
+                double ppx, ppy;
+                float mvx = 0.f, mvy = 0.f;
+                const bool ok = cam_prev.project(prev_pt, m == 255, RW, RH, ppx, ppy);
+                if (ok) {
+                    mvx = (float)(ppx - (rx + 0.5));
+                    mvy = (float)(ppy - (ry + 0.5));
+                }
+                drow[(rx + MVX) * 2 + 0] = f2h(mvx / (float)RW);
+                drow[(rx + MVX) * 2 + 1] = f2h(mvy / (float)RH);
+                if (is_mover && ok) {
+                    const double cnx = (rx + 0.5) / RW * 2.0 - 1.0, cny = 1.0 - (ry + 0.5) / RH * 2.0;
+                    const double pnx = ppx / RW * 2.0 - 1.0, pny = 1.0 - ppy / RH * 2.0;
+                    const double vx = cnx - pnx, vy = cny - pny;
+                    vrow[rx * 4 + 0] = unorm16(vx * (0.499 * 0.5) + 32767.0 / 65535.0);
+                    vrow[rx * 4 + 1] = unorm16(vy * (0.499 * 0.5) + 32767.0 / 65535.0);
+                    vrow[rx * 4 + 2] = unorm16(0.5);
+                    vrow[rx * 4 + 3] = unorm16(0.5);
+                }
+            }
+        }
+        // color + depth of this eye
+        for (int y = 0; y < H; ++y) {
+            uint8_t* row = up + fp_color[e].Offset + (size_t)y * fp_color[e].Footprint.RowPitch;
+            float* drow = (float*)(up + fp_depth[e].Offset + (size_t)y * fp_depth[e].Footprint.RowPitch);
+            for (int x = 0; x < W; ++x) {
+                const float* c = &cur[e].rgb[((size_t)y * W + x) * 3];
+                row[x * 4 + 0] = q8(c[0]); row[x * 4 + 1] = q8(c[1]); row[x * 4 + 2] = q8(c[2]); row[x * 4 + 3] = 255;
+                drow[x] = cur[e].depth[(size_t)y * W + x];
+            }
+        }
+
+        gpu.begin();
+        transition(cl, t_color[e], D3D12_RESOURCE_STATE_COPY_DEST);
+        copy_buf_to_tex(cl, upload.Get(), fp_color[e], color[e].Get());
+        transition(cl, t_color[e], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        transition(cl, t_depth[e], D3D12_RESOURCE_STATE_COPY_DEST);
+        copy_buf_to_tex(cl, upload.Get(), fp_depth[e], depth[e].Get());
+        transition(cl, t_depth[e], kDepthRest);
+        transition(cl, t_dlss, D3D12_RESOURCE_STATE_COPY_DEST);
+        copy_buf_to_tex(cl, upload.Get(), fp_dlss, dlss_mv.Get());
+        transition(cl, t_dlss, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); // DLSS inputs are evaluated in NPSR
+        transition(cl, t_vel, D3D12_RESOURCE_STATE_COPY_DEST);
+        copy_buf_to_tex(cl, upload.Get(), fp_vel, velocity.Get());
+        transition(cl, t_vel, D3D12_RESOURCE_STATE_RENDER_TARGET); // "the velocity pass wrote it"
+
+        // the game's own barrier leaving the velocity pass, then the module's post-original harvest
+        {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = velocity.Get();
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            cl->ResourceBarrier(1, &b);
+            t_vel.s = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            fg::velocity_harvest().on_barriers(cl, 1, &b, key);
+            // the decoy, later in the same frame (a post-process buffer of the same shape)
+            transition(cl, t_decoy, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            b.Transition.pResource = decoy.Get();
+            cl->ResourceBarrier(1, &b);
+            t_decoy.s = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            fg::velocity_harvest().on_barriers(cl, 1, &b, key);
+        }
+        // the NGX hook's DLSS copy (subrect base + render size)
+        if (fg::dlss_mv_ring().enabled()) {
+            fg::dlss_mv_ring().capture(cl, dlss_mv.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, MVX, MVY, RW, RH, key,
+                                       mv_scale);
+        }
+
+        // the compositor's tier pick (DLSS > UE velocity > camera)
+        fg::MotionCapture capd{};
+        fg::MotionInput mi{};
+        const bool have_dlss = fg::dlss_mv_ring().find(key, capd);
+        const bool have_vel = !have_dlss && fg::velocity_ring().find(key, capd);
+        if (have_dlss || have_vel) {
+            mi.tier = have_dlss ? fg::MotionTier::DLSS_INPUTS : fg::MotionTier::UE_VELOCITY;
+            mi.texture = capd.texture.Get();
+            mi.state = capd.state;
+            mi.srv_format = capd.srv_format;
+            mi.w = capd.w;
+            mi.h = capd.h;
+            mi.scale[0] = capd.scale[0];
+            mi.scale[1] = capd.scale[1];
+            mi.object_span = span;
+        }
+        const fg::MotionTier want = cfg.tier == 1 ? fg::MotionTier::DLSS_INPUTS
+                                  : cfg.tier == 2 ? fg::MotionTier::UE_VELOCITY
+                                                  : fg::MotionTier::CAMERA_ONLY;
+        fg::DepthSource ds{};
+        ds.texture = depth[e].Get();
+        ds.state = kDepthRest;
+        ds.reversed_z = true;
+        fg::EyeInputs in{};
+        const bool resolved = res.resolve_eye(cl, e, key, ds, (uint32_t)W, (uint32_t)H, in,
+                                              mi.tier != fg::MotionTier::CAMERA_ONLY ? &mi : nullptr);
+        bool dispatched = false;
+        if (resolved)
+            dispatched = be.dispatch_eye(cl, e, color[e].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gen[e].Get(),
+                                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, in, first[e]);
+        transition(cl, t_gen[e], D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copy_tex_to_buf(cl, gen[e].Get(), rb_gen[e].Get(), fp_rb_gen);
+        transition(cl, t_gen[e], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if (resolved) {
+            Tracked tm{res.motion_texture(e), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            transition(cl, tm, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            copy_tex_to_buf(cl, tm.r, rb_mv[e].Get(), fp_rb_mv);
+            transition(cl, tm, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        char tag[64];
+        snprintf(tag, sizeof(tag), "mv step %d", s);
+        if (!gpu.submit_wait(tag)) {
+            gpu.drain(tag);
+            say("RESULT case=%s verdict=ERROR device_lost_at_step=%d\n", name.c_str(), s);
+            return 2;
+        }
+        gpu.drain(tag);
+        fg::advance_present_serial(); // the compositor bumps it once per present, after its lookups
+        if (!resolved || !dispatched) {
+            say("RESULT case=%s verdict=ERROR step=%d resolved=%d dispatched=%d resolver=\"%s\" backend=\"%s\"\n", name.c_str(), s,
+                resolved, dispatched, res.status(), be.status().c_str());
+            return 2;
+        }
+        if (in.tier != want) ++tier_mismatch;
+
+        // ---- analysis (from each eye's second dispatch on: it has a history)
+        if (!first[e]) {
+            uint8_t* pg = nullptr;
+            uint16_t* pm = nullptr;
+            rb_gen[e]->Map(0, nullptr, (void**)&pg);
+            rb_mv[e]->Map(0, nullptr, (void**)&pm);
+            std::vector<float> genimg((size_t)W * H * 3);
+            for (int y = 0; y < H; ++y) {
+                const uint8_t* row = pg + fp_rb_gen.Offset + (size_t)y * fp_rb_gen.Footprint.RowPitch;
+                for (int x = 0; x < W; ++x)
+                    for (int k = 0; k < 3; ++k) genimg[((size_t)y * W + x) * 3 + k] = row[x * 4 + k] / 255.f;
+            }
+            // decoded vectors vs the TRUE motion over the eye's history (mover: tc - tp frames)
+            double ses = 0, mes = 0;
+            long sn = 0, sb = 0, mn = 0, mb = 0;
+            for (int y = 1; y < H - 1; ++y) {
+                const uint16_t* mrow = (const uint16_t*)((const uint8_t*)pm + fp_rb_mv.Offset + (size_t)y * fp_rb_mv.Footprint.RowPitch);
+                for (int x = 1; x < W - 1; ++x) {
+                    const size_t i = (size_t)y * W + x;
+                    const uint8_t m = cur[e].mat[i];
+                    // interior pixels only, and the render texel the pass samples must see the same surface
+                    if (cur[e].mat[i - 1] != m || cur[e].mat[i + 1] != m || cur[e].mat[i - W] != m || cur[e].mat[i + W] != m) continue;
+                    const int rx = std::min(RW - 1, (int)((x + 0.5) / W * RW)), ry = std::min(RH - 1, (int)((y + 0.5) / H * RH));
+                    if (rmat[(size_t)ry * RW + rx] != m) continue;
+                    const bool is_mover = m == 7;
+                    if (is_mover && cfg.tier == 0) continue; // the camera tier does not know object motion
+                    const V3 prev_pt = is_mover ? cur[e].hit[i] - kMoverVel * (tc - tp) : cur[e].hit[i];
+                    double px, py;
+                    if (!cam_prev.project(prev_pt, m == 255, W, H, px, py)) continue;
+                    const double ex = px - (x + 0.5), ey = py - (y + 0.5);
+                    const double gx = h2f(mrow[x * 2]), gy = h2f(mrow[x * 2 + 1]);
+                    const double err = hypot(gx - ex, gy - ey);
+                    const double mag = hypot(ex, ey);
+                    // DLSS static pixels are point-sampled render-res vectors; the camera term is exact
+                    const double tol = is_mover ? 0.75 + 0.05 * mag : (cfg.tier == 1 ? 0.75 + 0.03 * mag : 0.05 + 0.002 * mag);
+                    if (is_mover) { mes += err; ++mn; if (err > tol) ++mb; }
+                    else { ses += err; ++sn; if (err > tol) ++sb; }
+                }
+            }
+            D3D12_RANGE nw{0, 0};
+            rb_mv[e]->Unmap(0, &nw);
+            rb_gen[e]->Unmap(0, &nw);
+            st_err_sum += ses; st_n += sn; st_bad += sb;
+            mo_err_sum += mes; mo_n += mn; mo_bad += mb;
+
+            // generated eye vs the ideal temporal midpoint (camera AND mover at the midpoint)
+            const double tmid = 0.5 * (tc + tp);
+            Image ideal;
+            const Box mover_mid = mover_at(tmid);
+            render(path.at(e, tmid, W, H), e, W, H, ideal, false, &mover_mid);
+            const Blob bg = blobs(genimg, W, H), bi = blobs(ideal.rgb, W, H), bp = blobs(prev[e].rgb, W, H), bc = blobs(cur[e].rgb, W, H);
+            const double m_gen = mae(genimg, ideal.rgb), m_prev = mae(prev[e].rgb, ideal.rgb), m_curr = mae(cur[e].rgb, ideal.rgb);
+            const double mov_err = bg.n[3] ? hypot(bg.cx(3) - bi.cx(3), bg.cy(3) - bi.cy(3)) : 1e9;
+            const double mov_disp = hypot(bc.cx(3) - bp.cx(3), bc.cy(3) - bp.cy(3));
+            const double mov_tol = std::max(2.0, 0.2 * mov_disp);
+            const int own = e + 1;
+            const double own_err = bg.n[own] ? hypot(bg.cx(own) - bi.cx(own), bg.cy(own) - bi.cy(own)) : 1e9;
+            const double own_tol = std::max(2.0, 0.2 * hypot(bc.cx(own) - bp.cx(own), bc.cy(own) - bp.cy(own)));
+            const bool reset_now = be.last_dispatch_was_reset(e);
+            const bool mid_ok = bi.n[3] > 0 && bg.n[3] > bi.n[3] / 2 && mov_err <= mov_tol && own_err <= own_tol &&
+                                m_gen < std::min(m_prev, m_curr) && !reset_now;
+            const bool mv_ok = cfg.tier == 0 ? (sn > 0 && sb * 200 <= sn)
+                                             : (sn > 0 && mn > 0 && sb * 100 <= sn && mb * 20 <= mn && mes / mn < 1.0);
+            const bool pass = mid_ok && mv_ok && in.tier == want;
+            say("  step=%2d eye=%d t=%.0f hist=%.0f tier=%d static: n=%ld mean_err=%.3f bad=%ld | mover: n=%ld mean_err=%.3f bad=%ld | "
+                "mid: mover_err=%.2f tol=%.2f disp=%.1f own_err=%.2f mae_gen=%.5f prev=%.5f curr=%.5f reset=%d %s\n",
+                s, e, tc, tp, (int)in.tier, sn, sn ? ses / sn : 0.0, sb, mn, mn ? mes / mn : 0.0, mb, mov_err, mov_tol, mov_disp, own_err,
+                m_gen, m_prev, m_curr, reset_now ? 1 : 0, pass ? "PASS" : "FAIL");
+            ++scored;
+            mid_err_sum += mov_err;
+            mid_cam_sum += mov_disp;
+            if (!pass) ++fails;
+        }
+        prev[e].rgb = cur[e].rgb;
+        first[e] = false;
+    }
+
+    const auto dl = fg::dlss_mv_ring().stats();
+    const auto vr = fg::velocity_ring().stats();
+    const auto vc = fg::velocity_harvest().census();
+    say("RESULT case=%s cadence=%s tier=%s span=%.0f scored=%d fails=%d tier_mismatch=%d static_mean_err_px=%.3f static_bad=%ld/%ld "
+        "mover_mean_err_px=%.3f mover_bad=%ld/%ld mean_mover_midpoint_err_px=%.2f mean_mover_disp_px=%.1f dlss_captures=%llu "
+        "velocity_captures=%llu velocity_candidates=%llu velocity_matched=%llu velocity_other_targets_ignored=%llu\n",
+        name.c_str(), cfg.afr ? "afr" : "synced", cfg.tier == 1 ? "dlss" : cfg.tier == 2 ? "ue-velocity" : "camera", span, scored, fails,
+        tier_mismatch, st_n ? st_err_sum / st_n : 0.0, st_bad, st_n, mo_n ? mo_err_sum / mo_n : 0.0, mo_bad, mo_n,
+        scored ? mid_err_sum / scored : 0.0, scored ? mid_cam_sum / scored : 0.0, (unsigned long long)dl.captures,
+        (unsigned long long)vr.captures, (unsigned long long)vc.format_matches, (unsigned long long)vc.extent_matches,
+        (unsigned long long)vc.other_targets);
+    fg::dlss_mv_ring().set_enabled(false);
+    fg::velocity_harvest().configure({});
+    const bool healthy = be.available();
+    be.shutdown();
+    res.shutdown();
+    upload->Unmap(0, nullptr);
+    gpu.drain("mv teardown");
+    // the decoy was offered once per step and must never have been captured
+    const bool decoy_ok = cfg.tier != 2 || (vc.other_targets == (uint64_t)cfg.steps && vr.captures == (uint64_t)cfg.steps);
+    const bool pass = fails == 0 && tier_mismatch == 0 && scored > 0 && healthy && decoy_ok && gpu.dbg_errors == 0 &&
+                      gpu.dbg_warnings == 0;
+    say("RESULT case=%s verdict=%s fails=%d decoy_ok=%d d3d_debug_errors=%d d3d_debug_warnings=%d\n", name.c_str(),
+        pass ? "PASS" : "FAIL", fails, decoy_ok ? 1 : 0, gpu.dbg_errors, gpu.dbg_warnings);
+    fg::set_log_sink(nullptr);
+    return pass ? 0 : 1;
+}
+
 } // namespace modc
 
 // ---------------------------------------------------------------------------------------------
@@ -2533,6 +3016,7 @@ static int child_main(const std::string& name) {
         return 2;
     }
     if (name == "fg-1080p") gpu.print_caps();
+    if (name.rfind("module-mv-", 0) == 0) return modc::run_mv_case(name, gpu);
     if (name.rfind("module-", 0) == 0) return modc::run_module_case(name, gpu);
     if (is_loader_case(name)) return run_loader_case(name, gpu);
     CaseCfg c;
@@ -2713,6 +3197,13 @@ static int parent_main() {
     add("module-recreate", true, "pass");
     add("module-1080p", false, "pass");
     add("module-2160p", false, "pass");
+    // motion vector tiers (DLSS copy, UE velocity barrier harvest) with a moving object;
+    // the camera-only run is the baseline for the moving object's midpoint error
+    add("module-mv-dlss-afr", true, "pass");
+    add("module-mv-uevel-afr", true, "pass");
+    add("module-mv-dlss-synced", true, "pass");
+    add("module-mv-uevel-synced", true, "pass");
+    add("module-mv-camera-afr", true, "info");
     // module resolution (the loader-* cases need the optional loader DLL)
     add("direct", false, "pass");
     if (have_loader) {

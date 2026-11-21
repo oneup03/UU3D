@@ -482,6 +482,147 @@ void test_afr(int& failures) {
         const auto d = r.step(in, "afr mask 12");
         expect(d.action == Action::RESET && d.dispatch == 0, "afr: unexpected refresh mask breaks");
     }
+
+    // AFR happy path over a long run: exactly one dispatch per present (the
+    // fresh eye), every present from the third on generates the fresh eye
+    // beside the other eye's real frame, nothing restarts after the first two.
+    {
+        Replay r{failures};
+        uint32_t generated = 0;
+        for (uint32_t n = 100; n < 140; ++n) {
+            const int eye = (int)(n & 1u);
+            const auto d = r.step(afr(n, eye), "afr long happy");
+            expect(d.dispatch == bit(eye), "afr happy: one dispatch per present, the fresh eye");
+            if (n >= 102) {
+                expect(d.action == Action::GENERATE && d.show_generated == bit(eye) && d.reset == 0 && !d.chain_break,
+                       "afr happy: the fresh eye generated beside the real other eye");
+                ++generated;
+            }
+        }
+        const auto st = r.s.consume_stats();
+        expect(st.presents == 40 && st.generated == 38 && st.dispatches == 40 && st.resets == 2 &&
+                   st.chain_breaks == 0 && st.idle == 0 && generated == 38,
+               "afr happy: stats");
+        expect(r.dispatched[0] == 20 && r.dispatched[1] == 20 && r.last_id[0] == 20 && r.last_id[1] == 20,
+               "afr happy: per-eye frame IDs rise by one per dispatch of that eye");
+    }
+
+    // Same-eye repeat (the measured eye of N+1 equals N's): the repeated eye
+    // restarts, nothing is generated until both eyes are spaced again.
+    {
+        Replay r{failures};
+        r.step(afr(10, 0), "afr same 10");
+        r.step(afr(11, 1), "afr same 11");
+        auto d = r.step(afr(12, 0), "afr same 12");
+        expect(d.action == Action::GENERATE, "afr same: generating before the repeat");
+        d = r.step(afr(13, 0), "afr same 13 (left again)");
+        expect(d.action == Action::RESET && d.dispatch == 0b01 && d.reset == 0b01 && d.show_generated == 0 &&
+                   d.chain_break,
+               "afr same: the repeated eye restarts, real pair shown");
+        d = r.step(afr(14, 1), "afr same 14");
+        expect(d.action == Action::RESET && d.reset == 0b10 && d.show_generated == 0,
+               "afr same: the other eye lost its spacing too");
+        d = r.step(afr(15, 0), "afr same 15");
+        expect(d.action == Action::GENERATE && d.show_generated == 0b01 && d.reset == 0,
+               "afr same: generates once both eyes are spaced again");
+    }
+
+    // Eye flip (the alternation phase shifts by one: L R R L R ...).
+    {
+        Replay r{failures};
+        r.step(afr(20, 0), "afr flip 20");
+        r.step(afr(21, 1), "afr flip 21");
+        auto d = r.step(afr(22, 0), "afr flip 22");
+        expect(d.action == Action::GENERATE, "afr flip: generating before the flip");
+        d = r.step(afr(23, 0), "afr flip 23");
+        expect(d.action == Action::RESET && d.reset == 0b01, "afr flip: the flipped eye restarts");
+        d = r.step(afr(24, 1), "afr flip 24");
+        expect(d.action == Action::RESET && d.reset == 0b10 && d.show_generated == 0, "afr flip: then the other eye");
+        d = r.step(afr(25, 0), "afr flip 25");
+        expect(d.action == Action::GENERATE && d.show_generated == 0b01, "afr flip: generates on the new phase");
+        d = r.step(afr(26, 1), "afr flip 26");
+        expect(d.action == Action::GENERATE && d.show_generated == 0b10, "afr flip: both eyes on the new phase");
+    }
+
+    // A failed dispatch of one eye (no camera record / untrusted depth) under
+    // AFR discards only that eye's history: the other eye keeps its spacing.
+    {
+        Replay r{failures};
+        r.step(afr(30, 0), "afr fail 30");
+        r.step(afr(31, 1), "afr fail 31");
+        r.step(afr(32, 0), "afr fail 32");
+        r.step(afr(33, 1), "afr fail 33");
+        auto d = r.step(afr(34, 0), "afr fail 34");
+        expect(d.action == Action::GENERATE && d.dispatch == 0b01, "afr fail: dispatch requested");
+        r.s.on_dispatch_failed_eye(0); // caller shows the real pair for 34
+        d = r.step(afr_repeat(34, 0), "afr fail 34 re-present");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0, "afr fail: a re-present does not repeat the failed show");
+        d = r.step(afr(35, 1), "afr fail 35");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0b10 && d.reset == 0 && !d.chain_break,
+               "afr fail: right keeps its history, no generation without a real left at 34");
+        d = r.step(afr(36, 0), "afr fail 36");
+        expect(d.action == Action::RESET && d.reset == 0b01 && !d.chain_break, "afr fail: left restarts");
+        d = r.step(afr(37, 1), "afr fail 37");
+        expect(d.action == Action::GENERATE && d.show_generated == 0b10, "afr fail: right generates again");
+        const auto st = r.s.consume_stats();
+        expect(st.failed == 1 && st.chain_breaks == 1, "afr fail: one failure, one chain break");
+    }
+
+    // Interpolator restart (camera jump / tier change) or a cancelled show on
+    // the present itself: a re-present of that frame must not show generated.
+    {
+        Replay r{failures};
+        r.step(afr(40, 0), "afr cancel 40");
+        r.step(afr(41, 1), "afr cancel 41");
+        auto d = r.step(afr(42, 0), "afr cancel 42");
+        expect(d.action == Action::GENERATE, "afr cancel: generating");
+        r.s.on_history_restarted(0);
+        d = r.step(afr_repeat(42, 0), "afr cancel 42 re-present");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0, "afr cancel: restart clears the repeated show");
+        d = r.step(afr(43, 1), "afr cancel 43");
+        expect(d.action == Action::GENERATE && d.show_generated == 0b10, "afr cancel: other eye unaffected");
+        r.s.on_show_cancelled();
+        d = r.step(afr_repeat(43, 1), "afr cancel 43 re-present");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0, "afr cancel: a cancelled show is not repeated");
+        d = r.step(afr(44, 0), "afr cancel 44");
+        expect(d.action == Action::GENERATE && d.show_generated == 0b01, "afr cancel: chain intact");
+    }
+
+    // Records missing for a stretch (menu, loading): nothing dispatches, then
+    // both eyes re-prove; a re-present before any fresh frame shows nothing
+    // generated.
+    {
+        Replay r{failures};
+        auto d = r.step(afr_repeat(50, 0), "afr cold re-present");
+        expect(d.action == Action::SHOW_REAL && d.dispatch == 0, "afr: a re-present before any frame is real");
+        r.step(afr(51, 1), "afr menu 51");
+        r.step(afr(52, 0), "afr menu 52");
+        r.step(afr(53, 1), "afr menu 53");
+        for (uint32_t n = 54; n < 60; ++n) {
+            auto in = afr(n, (int)(n & 1u));
+            in.record_valid = false;
+            d = r.step(in, "afr menu no record");
+            expect(d.dispatch == 0 && d.show_generated == 0, "afr menu: no record, no dispatch");
+        }
+        d = r.step(afr(60, 0), "afr menu 60");
+        expect(d.action == Action::RESET && d.reset == 0b01, "afr menu: left re-proves");
+        d = r.step(afr(61, 1), "afr menu 61");
+        expect(d.action == Action::RESET && d.reset == 0b10, "afr menu: right re-proves");
+        d = r.step(afr(62, 0), "afr menu 62");
+        expect(d.action == Action::GENERATE, "afr menu: generates after re-proof");
+    }
+
+    // Leaving AFR for Synced and back: chain breaks at each switch.
+    {
+        Replay r{failures};
+        r.step(afr(70, 0), "afr switch 70");
+        r.step(afr(71, 1), "afr switch 71");
+        r.step(afr(72, 0), "afr switch 72");
+        auto d = r.step(synced_held(73), "afr switch synced");
+        expect(d.chain_break && d.show_generated == 0, "afr switch: leaving AFR breaks the chain");
+        d = r.step(afr(74, 0), "afr switch back 74");
+        expect(d.action == Action::RESET && d.reset == 0b01, "afr switch: back in AFR restarts");
+    }
 }
 
 void test_native(int& failures) {

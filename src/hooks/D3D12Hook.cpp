@@ -30,6 +30,8 @@ static D3D12Hook* g_d3d12_hook = nullptr;
 // True while a depth-stencil observer's on_resource_barriers is running, so the
 // self-contained depth copy's own ResourceBarrier calls aren't re-observed.
 thread_local bool g_inside_depth_stencil_observer = false;
+// True while s_on_raw_resource_barrier runs on this thread (see resource_barrier).
+thread_local bool g_inside_raw_barrier_callback = false;
 
 namespace {
 constexpr size_t CREATE_GRAPHICS_PIPELINE_STATE_VTABLE_INDEX = 10;
@@ -1450,11 +1452,20 @@ void WINAPI D3D12Hook::resource_barrier(
         original(command_list, count, barriers);
     }
 
-    // AFW/NeverDLSS raw harvest (post-original, matching its old vtable patch
+    // Raw harvest callback (post-original, matching the old AFW vtable patch
     // which called the original first). Registered here instead of a second
     // vtable patch on the same slot — that double-hook went mutually recursive.
-    if (const auto cb = s_on_raw_resource_barrier.load(std::memory_order_acquire); cb != nullptr) {
+    // Barriers the callback records itself (a harvest copy on the game's list)
+    // come back through this function: they reach neither the callback again
+    // nor the depth-stencil observer.
+    if (const auto cb = s_on_raw_resource_barrier.load(std::memory_order_acquire);
+        cb != nullptr && !g_inside_raw_barrier_callback) {
+        const bool observer_was = g_inside_depth_stencil_observer;
+        g_inside_raw_barrier_callback = true;
+        g_inside_depth_stencil_observer = true;
         cb(command_list, count, barriers);
+        g_inside_depth_stencil_observer = observer_was;
+        g_inside_raw_barrier_callback = false;
     }
 }
 

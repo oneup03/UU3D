@@ -60,6 +60,11 @@ public:
     // CopyResource on the game's command list), independent of PDAFWPlugin.
     Microsoft::WRL::ComPtr<ID3D12Resource> m_dlss_depth[2]{};
     std::mutex m_dlss_depth_mutex{};
+    // Flat3D frame generation: the view's sub-rectangle of the DLSS input depth
+    // (input depth subrect base + render subrect size) as of the last
+    // EvaluateFeature, and the render frame it was recorded in (-1 = none).
+    std::atomic<uint32_t> fg_dlss_depth_rect[4]{};
+    std::atomic<int> fg_dlss_depth_rect_frame{-1};
 
     ID3D12Resource* rawDepthTex = NULL;
     ID3D12Resource* rawMotionVectorsTex = NULL;
@@ -717,22 +722,48 @@ public:
         FG_BACKEND_PENDING,   // provider not loaded yet (loads on the next present)
         FG_BACKEND_FAILED,    // DLL missing / FFX error latched / resources failed
         FG_METHOD_NATIVE,
-        FG_METHOD_AFR,
         FG_METHOD_AFW,
         FG_EXTREME_COMPAT,
-        FG_GAME_FRAMEGEN,     // the game presents through a Streamline frame-generation swapchain
+        FG_GAME_FRAMEGEN,     // the game's own frame generation is active (flat3d_game_framegen_cause)
         FG_SCREENSHOT,        // a 3D screenshot is being captured (real pairs only)
     };
     Flat3DFrameGenBlock flat3d_framegen_block() const;
+    // The checks before the game's own frame generation (option, runtime, API,
+    // backend, method). The game-side neutraliser runs only when these pass.
+    Flat3DFrameGenBlock flat3d_framegen_block_before_game() const;
     // Per-eye frame generation armed: Flat3D_FrameGen on, Flat3D, D3D12, backend
     // loaded and healthy, Synced Sequential (strict: not the AFW warmup /
-    // resolution-change windows), no game frame-generation swapchain, no 3D
-    // screenshot in progress. Armed is not "generating": the compositor still
-    // shows real pairs until it has proven pairs (evidence rule).
+    // resolution-change windows) or plain Alternating/AFR (not extreme
+    // compatibility, not AFW), the game's own frame generation not active, no
+    // 3D screenshot in progress. Armed is not "generating": the compositor still
+    // shows real pairs until it has proven frames (evidence rule).
     bool is_flat3d_framegen_armed() const { return flat3d_framegen_block() == FG_ARMED; }
     // The option alone (Flat3D + D3D12): the D3D12 side loads the provider for it.
     bool is_flat3d_framegen_requested() const {
         return m_flat3d_framegen->value() && is_using_flat3d() && m_is_d3d12;
+    }
+    // The AFR cadence (plain Alternating/AFR: one eye per present, each eye's
+    // history two engine frames old) as opposed to Synced Sequential.
+    bool is_flat3d_framegen_afr_cadence() const {
+        return m_rendering_method->value() == RenderingMethod::ALTERNATING && !m_extreme_compat_mode->value();
+    }
+    // Plain AFR with frame generation requested: the view-offset hook pushes one
+    // measured eye record per draw and build_flat3d_frame_params consumes it
+    // (the eye of each frame for the frame generation evidence, never parity).
+    bool flat3d_framegen_wants_afr_eye_records() const {
+        return is_flat3d_framegen_requested() && is_flat3d_framegen_afr_cadence();
+    }
+    // Why FG_GAME_FRAMEGEN blocks (set by the neutraliser on the game thread).
+    enum class GameFrameGenCause : uint8_t {
+        NONE = 0,
+        CHECKING,          // not checked since the other arming checks passed
+        DLSSG_ON,          // r.Streamline.DLSSG.Enable non-zero after our write
+        DLSSG_UNREADABLE,  // nvngx_dlssg.dll loaded, cvar missing or unreadable
+        FSRFI_ON,          // r.FidelityFX.FI.Enabled non-zero after our write
+        FSRFI_UNREADABLE,  // a game-loaded FSR frame generation provider, cvar missing or unreadable
+    };
+    GameFrameGenCause flat3d_game_framegen_cause() const {
+        return (GameFrameGenCause)m_fg_game_cause.load(std::memory_order_acquire);
     }
     // Why frame generation is not running, one line for the 3D Display page
     // (empty once armed). VR_Flat3D.cpp.
@@ -2354,6 +2385,10 @@ private:
     // A 3D screenshot capture is running (set by the D3D12 side; frame
     // generation stands down so the capture holds real pairs).
     std::atomic<bool> m_flat3d_framegen_screenshot{false};
+    // The game's own frame generation as last checked (GameFrameGenCause) and
+    // the cvar value behind DLSSG_ON / FSRFI_ON.
+    std::atomic<uint8_t> m_fg_game_cause{(uint8_t)GameFrameGenCause::CHECKING};
+    std::atomic<int32_t> m_fg_game_value{0};
     // Debug (advanced): under Flat3D + Native Stereo, skip every other engine tick
     // or viewport draw (the Synced Sequential Method picks which) with no forced
     // redraw, and log whether the skipped frames still present. Off by default.

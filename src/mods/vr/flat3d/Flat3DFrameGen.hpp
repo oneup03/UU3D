@@ -88,9 +88,8 @@ enum class ColorTransfer : uint8_t { SRGB = 0, PQ, SCRGB };
 // Which motion vector source produced EyeInputs::motion_vectors.
 enum class MotionTier : uint8_t {
     CAMERA_ONLY = 0, // depth reprojection with the eye's camera pair (always available)
-    // EXTENSION POINTS, not implemented yet (plan "Inputs", tiers 1 and 2):
-    UE_VELOCITY,     // UE velocity buffer + camera reprojection (own compute pass)
-    DLSS_INPUTS,     // the game's DLSS motion vectors (NGX hook copy)
+    UE_VELOCITY,     // UE velocity buffer + camera reprojection (Flat3DFrameGenInputs harvest + decode)
+    DLSS_INPUTS,     // the game's DLSS motion vectors (NGX hook copy, resampled to the eye size)
 };
 
 // Per-eye inputs for one dispatch. Flat3DFrameGenInputs fills it (camera-only
