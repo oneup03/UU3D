@@ -612,6 +612,65 @@ public:
         return is_using_flat3d() && m_flat3d_vsync->value() >= 2;
     }
 
+    // Why per-eye frame generation is not armed (FG_ARMED = it is). Cheap and
+    // safe from the game thread and the present thread: option values, the
+    // render method, and atomics published by the D3D12 side. VR_Flat3D.cpp.
+    enum Flat3DFrameGenBlock : uint8_t {
+        FG_ARMED = 0,
+        FG_OPTION_OFF,
+        FG_NOT_FLAT3D,
+        FG_NOT_DX12,
+        FG_BACKEND_PENDING,   // provider not loaded yet (loads on the next present)
+        FG_BACKEND_FAILED,    // DLL missing / FFX error latched / resources failed
+        FG_METHOD_NATIVE,
+        FG_METHOD_AFR,
+        FG_METHOD_AFW,
+        FG_EXTREME_COMPAT,
+        FG_GAME_FRAMEGEN,     // the game presents through a Streamline frame-generation swapchain
+        FG_SCREENSHOT,        // a 3D screenshot is being captured (real pairs only)
+    };
+    Flat3DFrameGenBlock flat3d_framegen_block() const;
+    // Per-eye frame generation armed: Flat3D_FrameGen on, Flat3D, D3D12, backend
+    // loaded and healthy, Synced Sequential (strict: not the AFW warmup /
+    // resolution-change windows), no game frame-generation swapchain, no 3D
+    // screenshot in progress. Armed is not "generating": the compositor still
+    // shows real pairs until it has proven pairs (evidence rule).
+    bool is_flat3d_framegen_armed() const { return flat3d_framegen_block() == FG_ARMED; }
+    // The option alone (Flat3D + D3D12): the D3D12 side loads the provider for it.
+    bool is_flat3d_framegen_requested() const {
+        return m_flat3d_framegen->value() && is_using_flat3d() && m_is_d3d12;
+    }
+    // Why frame generation is not running, one line for the 3D Display page
+    // (empty once armed). VR_Flat3D.cpp.
+    std::string flat3d_framegen_status_reason() const;
+    // One log line per arm / disarm transition, with the reason (present thread).
+    void flat3d_framegen_log_transition();
+    // Game thread: keep the game's own frame generation off while ours is armed.
+    void flat3d_framegen_neutralise_game_framegen();
+    // One-word method token for the [Flat3D][framegen] log line.
+    const char* flat3d_framegen_method_tag() const;
+    int32_t flat3d_framegen_debug_show() const { return m_flat3d_framegen_debug_show->value(); }
+    bool flat3d_framegen_debug_view() const { return m_flat3d_framegen_debug_view->value(); }
+    // Set by the D3D12 side every present while the option is on.
+    void set_flat3d_framegen_screenshot(bool active) {
+        m_flat3d_framegen_screenshot.store(active, std::memory_order_relaxed);
+    }
+    // Every Present carries one complete new stereo pair: Native Stereo always, any
+    // method once frame generation is armed. The pacing code (No-Tear Fast t.MaxFPS
+    // multiplier, Force 1/2 interval) keys on this, not on is_using_afr().
+    // "Native" here is !is_using_afr(), so extreme-compat Native (which renders
+    // as AFR) stays one eye per present.
+    bool flat3d_presents_full_pairs() const { return !is_using_afr() || is_flat3d_framegen_armed(); }
+    // Debug cadence probe (Flat3D_FrameGenCadenceProbe): Flat3D + Native Stereo only.
+    bool is_flat3d_framegen_probe_active() const {
+        return m_flat3d_framegen_probe->value() && is_using_flat3d() && is_using_native_stereo();
+    }
+
+    bool is_using_native_stereo() const {
+        return m_rendering_method->value() == RenderingMethod::NATIVE_STEREO &&
+               !is_using_afr();
+    }
+
     bool is_using_synchronized_afr() const {
         return m_rendering_method->value() == RenderingMethod::SYNCHRONIZED ||
                (m_extreme_compat_mode->value() && m_rendering_method->value() == RenderingMethod::NATIVE_STEREO) ||
@@ -1623,6 +1682,29 @@ private:
     // (a hitch every few minutes). The present hook's vblank guard enforces
     // the interval on the panel's vblank instead and t.MaxFPS stays uncapped.
     const ModCombo::Ptr m_flat3d_vsync{ ModCombo::create(generate_name("Flat3D_VSyncOverride"), s_flat3d_vsync_names, 2) };
+    // Per-eye frame generation (AMD FSR 3.1, D3D12 only): each eye is
+    // interpolated on its own before the 3D pack, so every present carries a
+    // complete new pair while the engine runs at half the pair rate. Synced
+    // Sequential only for now (is_flat3d_framegen_armed()).
+    const ModToggle::Ptr m_flat3d_framegen{ ModToggle::create(generate_name("Flat3D_FrameGen"), false) };
+    // Debug (advanced): 0 = normal, 1 = show generated frames only (each held
+    // over the real present after it), 2 = show real frames only (the real pair
+    // every present: frame generation keeps running, nothing generated is shown).
+    static const inline std::vector<std::string> s_flat3d_framegen_debug_show_names{
+        "Normal",
+        "Generated Frames Only",
+        "Real Frames Only",
+    };
+    const ModCombo::Ptr m_flat3d_framegen_debug_show{ ModCombo::create(generate_name("Flat3D_FrameGenDebugShow"), s_flat3d_framegen_debug_show_names, 0, true) };
+    // Debug (advanced): FSR's own debug view drawn into the generated eyes.
+    const ModToggle::Ptr m_flat3d_framegen_debug_view{ ModToggle::create(generate_name("Flat3D_FrameGenDebugView"), false, true) };
+    // A 3D screenshot capture is running (set by the D3D12 side; frame
+    // generation stands down so the capture holds real pairs).
+    std::atomic<bool> m_flat3d_framegen_screenshot{false};
+    // Debug (advanced): under Flat3D + Native Stereo, skip every other engine tick
+    // or viewport draw (the Synced Sequential Method picks which) with no forced
+    // redraw, and log whether the skipped frames still present. Off by default.
+    const ModToggle::Ptr m_flat3d_framegen_probe{ ModToggle::create(generate_name("Flat3D_FrameGenCadenceProbe"), false, true) };
     // HDR swapchains (PQ/scRGB) wash out the SDR-defined 3D output modes and
     // color correction — ask the engine to switch HDR output off while on.
     const ModToggle::Ptr m_flat3d_force_sdr{ ModToggle::create(generate_name("Flat3D_ForceSDR"), true) };
@@ -1883,6 +1965,10 @@ public:
             *m_flat3d_render_scale_stage,
             *m_flat3d_eye_swap,
             *m_flat3d_vsync,
+            *m_flat3d_framegen,
+            *m_flat3d_framegen_debug_show,
+            *m_flat3d_framegen_debug_view,
+            *m_flat3d_framegen_probe,
             *m_flat3d_force_sdr,
             *m_flat3d_window_hold,
             *m_flat3d_keep_saved_video_settings,

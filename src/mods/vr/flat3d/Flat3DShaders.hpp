@@ -128,6 +128,17 @@ struct Flat3DFrameParams {
     // pair boundary is NOT a stable frame parity (consecutive pairs swap eye
     // order), so it cannot be derived from afr_left_eye.
     bool afr_pair_second{false};
+    // Frame generation evidence (build_flat3d_frame_params; nothing consumes it
+    // while frame generation is off). The same reads the pair lock makes, so the
+    // scheduler (Flat3DFrameGenScheduler.hpp) can tell a proven pair from a naive
+    // or anti-freeze publish.
+    bool afr_pair_record_valid{false}; // afr_pair_second came from a popped record (false = naive default / not synced)
+    bool new_engine_frame{false};      // m_frame_count != m_render_frame_count (false = re-present)
+    uint32_t presenting_frame{0};      // m_render_frame_count, the clock pair records are keyed by
+    // Pair records lost so far: present-side drops of records older than the
+    // presenting frame + push-side FIFO overflow clears. Monotonic; a change
+    // between two pairs means the record chain between them broke.
+    uint32_t afr_pair_drop_serial{0};
     bool native_stereo_layout{false}; // native-stereo-fix: sample left half
     // AFW: the engine rendered one eye (the afr_left_eye half of the double-wide)
     // and the OTHER eye is supplied as a discrete warped texture (via right_eye_src,

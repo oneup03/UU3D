@@ -218,7 +218,8 @@ struct Flat3D final : public VRRuntime {
     // frame matches, so pipeline lead can never become a permanent order
     // offset (order-keyed FIFO alignment inverted every eye slot when the
     // in-flight count at engagement was odd). flags: bit0 = camera matched
-    // previous draw (pair second), bit1 = the eye the draw rendered.
+    // previous draw (pair second), bit1 = the eye the draw rendered, bit2 =
+    // pushed by Synced Sequential's forced second draw (diagnostic only).
     struct PairRecord {
         uint32_t frame;
         uint8_t flags;
@@ -233,6 +234,15 @@ struct Flat3D final : public VRRuntime {
     uint32_t pair_match_count{0}; // of those, camera matched previous draw
     uint32_t pair_pop_count{0};   // presents that consumed a record
     uint32_t pair_empty_count{0}; // presents that found the FIFO empty (naive)
+    // Push-side FIFO overflow clears (under pair_mtx, never reset): part of the
+    // frame generation record-drop serial (Flat3DFrameParams::afr_pair_drop_serial).
+    uint32_t pair_overflow_count{0};
+
+    // Frame generation cadence probe (Flat3D_FrameGenCadenceProbe, Native Stereo
+    // debug): normal draws seen, and skips armed after them. The game thread
+    // adds, the 5s [Flat3D][framegen-probe] line exchanges them.
+    std::atomic<uint32_t> fg_probe_draws{0};
+    std::atomic<uint32_t> fg_probe_skips{0};
 
     uint32_t w{0};
     uint32_t h{0};

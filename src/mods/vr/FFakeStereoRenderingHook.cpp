@@ -61,6 +61,7 @@
 #include "../../utility/Logging.hpp"
 
 #include "FFakeStereoRenderingHook.hpp"
+#include "flat3d/Flat3DFrameGenInputs.hpp"
 
 #include <tracy/Tracy.hpp>
 
@@ -9464,8 +9465,13 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
 
     call_orig();
 
-    // Perform synced eye rendering (synced AFR)
-    if (in_engine_tick && vr->is_using_synchronized_afr()) {
+    // Perform synced eye rendering (synced AFR). The frame generation cadence
+    // probe's Skip Draw variant needs the same pass-through FViewport::Draw hook
+    // (the only consumer of m_ignore_next_viewport_draw), so it installs it too.
+    if (in_engine_tick &&
+        (vr->is_using_synchronized_afr() ||
+         (vr->is_flat3d_framegen_probe_active() &&
+          vr->get_synced_sequential_method() == VR::SyncedSequentialMethod::SKIP_DRAW))) {
         static bool hooked_viewport_draw = false;
 
         // Hook for FViewport::Draw
@@ -9533,7 +9539,9 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
                 }
 
                 const auto viewport_draw = (void (*)(void*, bool))g_hook->m_viewport_draw_hook.target();
+                g_hook->m_in_forced_synced_draw = true; // diagnostic ground truth for the pair record (bit2)
                 viewport_draw(viewport, true);
+                g_hook->m_in_forced_synced_draw = false;
 
                 auto& vr = VR::get();
                 const auto method = vr->get_synced_sequential_method();
@@ -9546,6 +9554,28 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
                 }
             }
         });
+    }
+
+    // Frame generation cadence probe (Flat3D + Native Stereo, debug toggle). Skips
+    // every other engine tick - or viewport draw, per the Synced Sequential method -
+    // with NO forced redraw: the world simply runs at half rate, and the
+    // [Flat3D][framegen-probe] line shows whether a skipped tick still reaches
+    // Present. Not synced AFR: nothing is drawn twice, this only arms the same skip
+    // flags after each normal draw.
+    if (in_engine_tick && vr->is_flat3d_framegen_probe_active()) {
+        if (auto* f = vr->get_flat3d_runtime(); f != nullptr) {
+            f->fg_probe_draws.fetch_add(1, std::memory_order_relaxed);
+
+            if (vr->get_synced_sequential_method() == VR::SyncedSequentialMethod::SKIP_DRAW) {
+                if (g_hook->m_viewport_draw_hook) { // consumed only by the FViewport::Draw hook
+                    g_hook->m_ignore_next_viewport_draw = true;
+                    f->fg_probe_skips.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                g_hook->m_ignore_next_engine_tick = true;
+                f->fg_probe_skips.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
 
     for (const auto& mod : mods) {
@@ -11996,14 +12026,18 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
             if (match) {
                 f->pair_match_count++;
             }
+            // bit2 = pushed by the forced second draw (diagnostic only, see
+            // forced_agree= in the [Flat3D][sync-pair] line).
             const uint8_t flags = (match ? 1u : 0u) |
-                ((g_hook->m_afr_draw_index >= 0 ? ((uint8_t)g_hook->m_afr_draw_index & 1u) : 0u) << 1);
+                ((g_hook->m_afr_draw_index >= 0 ? ((uint8_t)g_hook->m_afr_draw_index & 1u) : 0u) << 1) |
+                (g_hook->m_in_forced_synced_draw ? 4u : 0u);
             f->pair_second_fifo.push_back({(uint32_t)g_frame_count, flags});
             if (f->pair_second_fifo.size() > 8) {
                 // Draw->present correspondence lost (draws outpacing presents):
                 // records no longer describe the frames being presented. Reset
                 // to naive rather than consume stale, misaligning values.
                 f->pair_second_fifo.clear();
+                f->pair_overflow_count++; // frame generation record-drop serial
             }
         }
     }
@@ -12371,6 +12405,9 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
         vr->render_view_inv_matrix[true_index][0].curr = view_inv_matrix;
         vr->render_view_inv_matrix[true_index][0].other = view_inv_matrix_other;
         vr->last_update_matrix_frame_count[true_index] = g_frame_count;
+        if (vr->is_using_flat3d()) { // frame generation camera ring (view half)
+            vrmod::flat3d::framegen::camera_ring().push_view((uint32_t)g_frame_count, (int)true_index, &view_inv_matrix[0][0]);
+        }
     }
 
 #ifdef FFAKE_STEREO_RENDERING_LOG_ALL_CALLS
@@ -12596,6 +12633,8 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
                 0.0f, 0.0f, near_m, 0.0f
             };
             vr->render_projection_matrix[true_index].curr = warp_proj;
+            // frame generation camera ring (projection half; near in metres, positive)
+            vrmod::flat3d::framegen::camera_ring().push_projection((uint32_t)g_frame_count, (int)true_index, &warp_proj[0][0], -near_m);
             warp_proj[2][0] = shear; // the other eye mirrors the shear
             vr->render_projection_matrix[true_index].other = warp_proj;
         }
