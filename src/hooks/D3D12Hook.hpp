@@ -50,8 +50,10 @@ public:
 	bool hook();
 	bool unhook();
 
-    // Raw AFW/NeverDLSS harvest callbacks (registered by VR's frame-warp init).
-    // Invoked AFTER the original call from D3D12Hook's own vtable hooks. The AFW
+    // Raw harvest callbacks: create-DSV by VR's frame-warp init, ResourceBarrier
+    // by Flat3D frame generation's UE velocity harvest (D3D12Component_Flat3D).
+    // Invoked AFTER the original call from D3D12Hook's own vtable hooks; barriers
+    // recorded from inside the ResourceBarrier callback do not re-enter it. The AFW
     // base used to patch these same vtable slots with a second, untracked hook
     // layer (hookVtable) — when either layer re-installed, each one's "original"
     // pointed at the other and every barrier call recursed to a stack overflow.

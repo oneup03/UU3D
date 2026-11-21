@@ -37,8 +37,16 @@
 //     Naive publish (no record), anti-freeze publish, single-eye publish (static
 //     camera: every record matches), same-eye pair, FIFO overflow, a failed
 //     dispatch or leaving synced = chain broken.
-//   AFR: eye e generates at present N only if its history is exactly two
-//     frames back (N-2) and the other eye is real at N-1.
+//   AFR: eye e generates at present N only if a measured per-draw eye record
+//     exists for N (record_valid, fresh_eye = the record's eye, never frame
+//     parity), its history is exactly two frames back (N-2) and the other eye
+//     is real at N-1. The shown pair is { e generated at N-1, other eye real at
+//     N-1 }: time-coherent, one engine frame late. Any gap, same-eye repeat,
+//     eye flip or missing record restarts the eye whose spacing broke and the
+//     present shows the real (fresh + stale) pair. A failed dispatch of eye e
+//     (no camera record, untrusted depth, backend refusal) discards only e's
+//     history (on_dispatch_failed_eye). A draw-less re-present of the same
+//     engine frame repeats the previous shown pair without a dispatch.
 //   Native / AFW: a fresh scene (new engine frame, backed by a frame-keyed
 //     draw record) following the previous fresh frame (F-1) with the expected
 //     present-only frames in between.
@@ -116,16 +124,40 @@ public:
         }
     }
 
-    // The interpolator restarted eye's history on its own (camera jump hint)
-    // on a dispatch the Decision did not mark as a reset. Synced: a stash-eye
-    // restart means this pair cannot generate. The caller cancels a generated
-    // show on the present where it happened.
+    // Per-eye variant for the AFR cadence, where the two histories are
+    // independent: only eye's history is discarded (its next dispatch
+    // restarts), the other eye keeps generating. Other methods discard both
+    // (on_dispatch_failed).
+    void on_dispatch_failed_eye(int eye) {
+        if (!m_have_method || m_method != Method::AFR) {
+            on_dispatch_failed();
+            return;
+        }
+        ++m_stats.failed;
+        auto& e = m_eyes[eye & 1];
+        if (e.valid) {
+            e.valid = false;
+            ++m_stats.chain_breaks;
+        }
+        m_last_shown = 0;
+    }
+
+    // The interpolator restarted eye's history on its own (camera jump hint,
+    // motion vector tier change) on a dispatch the Decision did not mark as a
+    // reset. Synced: a stash-eye restart means this pair cannot generate. AFR:
+    // a re-present must not repeat the cancelled show. The caller cancels a
+    // generated show on the present where it happened.
     void on_history_restarted(int eye) {
         ++m_stats.resets;
         if (m_stash.pending && m_stash.eye == (uint8_t)(eye & 1)) {
             m_stash.restarted = true;
         }
+        m_last_shown &= (uint8_t)~(1u << (eye & 1));
     }
+
+    // The caller did not show what the last Decision asked for (a cross-check
+    // failed): a re-present of this engine frame must not show it either.
+    void on_show_cancelled() { m_last_shown = 0; }
 
     Decision on_present(const PresentInput& in) {
         Decision d{};
@@ -279,6 +311,8 @@ private:
         const int e = in.fresh_eye & 1;
         const int o = 1 - e;
 
+        // No measured eye record for this engine frame (or the compositor did
+        // not refresh exactly that eye): no evidence, both histories go.
         if (!in.record_valid || in.refresh_mask != (1u << e)) {
             d.chain_break |= invalidate();
             return;

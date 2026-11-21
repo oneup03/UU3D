@@ -23,20 +23,26 @@ namespace vrmod::flat3d::framegen {
 
 namespace {
 
-// Camera-only tier. One thread per output pixel:
+// Input resolve. One thread per output pixel:
 //   1. point-sample the eye's sub-rectangle of the source depth, flip forward-Z
 //      sources, write the normalised reversed-Z depth;
-//   2. build the view-space point divided by its forward distance D,
-//      h = (x/D, y/D, -1, 1/D) with 1/D = d / near: d = 0 (sky) makes h a
-//      direction, so the sky moves with the camera rotation only;
-//   3. previous clip = Reproj * h (Reproj = P_prev * inverse(V_prev) * V_cur,
-//      built on the CPU in double so no world-space coordinates reach the GPU);
-//   4. motion = previous pixel - current pixel (pixels, +y down).
-// EXTENSION POINT (tiers 1/2): a velocity / DLSS motion-vector SRV at t1 and a
-// mode bit in Flags select an object-motion source here; the camera term below
-// stays the base for UE velocity (which only encodes per-object motion).
+//   2. camera term: build the view-space point divided by its forward distance
+//      D, h = (x/D, y/D, -1, 1/D) with 1/D = d / near: d = 0 (sky) makes h a
+//      direction, so the sky moves with the camera rotation only; previous
+//      clip = Reproj * h (Reproj = P_prev * inverse(V_prev) * V_cur, built on
+//      the CPU in double so no world-space coordinates reach the GPU); camera
+//      motion = previous pixel - current pixel (pixels, +y down);
+//   3. tier 1 (Flags bit2): the DLSS vector of the point-sampled render-res
+//      texel, raw * scale = previous - current in render pixels, scaled to the
+//      output size. Tier 2 (bit3): UE's encoded velocity; a written texel
+//      (x > 0) decodes to V = NDC current - previous (y up) -> previous -
+//      current pixels (y down), an unwritten one keeps the camera term;
+//   4. a game vector g combines with the camera term c as c + span * (g - c)
+//      (object span, see the header; span 1 = g itself). Non-finite or
+//      absurd game vectors keep the camera term.
 const char* const g_resolve_hlsl = R"(
 Texture2D<float> SrcDepth : register(t0);
+Texture2D<float4> SrcMotion : register(t1);
 RWTexture2D<float> OutDepth : register(u0);
 RWTexture2D<float2> OutMotion : register(u1);
 cbuffer Constants : register(b0) {
@@ -47,6 +53,8 @@ cbuffer Constants : register(b0) {
     uint OutH;
     float InvNear;
     uint Flags;
+    float4 MvRect;
+    float4 MvParams;
 };
 [numthreads(8, 8, 1)]
 void cs_main(uint3 id : SV_DispatchThreadID) {
@@ -59,7 +67,7 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     if ((Flags & 1u) == 0u) { d = 1.0 - d; }
     d = saturate(d);
     OutDepth[id.xy] = d;
-    float2 mv = float2(0.0, 0.0);
+    float2 cam = float2(0.0, 0.0);
     if ((Flags & 2u) != 0u) {
         const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
         const float4 h = float4((ndc.x + CurProj.z) / CurProj.x, (ndc.y + CurProj.w) / CurProj.y, -1.0, d * InvNear);
@@ -67,7 +75,26 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
         if (pc.w > 1e-6) {
             const float2 pndc = pc.xy / pc.w;
             const float2 ppix = float2((pndc.x + 1.0) * 0.5, (1.0 - pndc.y) * 0.5) * out_size;
-            mv = ppix - pix;
+            cam = ppix - pix;
+        }
+    }
+    float2 mv = cam;
+    if ((Flags & 12u) != 0u) {
+        const float2 mt = min(floor(uv * MvRect.zw), MvRect.zw - 1.0);
+        const float4 s = SrcMotion.Load(int3(int2(MvRect.xy + mt), 0));
+        float2 game = float2(0.0, 0.0);
+        bool have = false;
+        if ((Flags & 4u) != 0u) {
+            game = s.xy * MvParams.xy * (out_size / MvRect.zw);
+            have = true;
+        } else if (s.x > 0.0) {
+            const float inv = 1.0 / (0.499 * 0.5);
+            const float2 v = s.xy * inv - (32767.0 / 65535.0) * inv;
+            game = float2(-v.x, v.y) * 0.5 * out_size;
+            have = true;
+        }
+        if (have && all(abs(game) < out_size * 4.0)) {
+            mv = ((Flags & 2u) != 0u) ? cam + MvParams.z * (game - cam) : game;
         }
     }
     OutMotion[id.xy] = mv;
@@ -81,10 +108,37 @@ struct ResolveConstants {
     uint32_t out_w;
     uint32_t out_h;
     float inv_near;
-    uint32_t flags;     // bit0 reversed-Z source, bit1 previous camera valid
+    uint32_t flags;     // bit0 reversed-Z source, bit1 previous camera valid, bit2 DLSS tier, bit3 UE velocity tier
+    float mv_rect[4];   // motion source region x, y, w, h (texels)
+    float mv_params[4]; // DLSS scale x, y; object span; unused
 };
-static_assert(sizeof(ResolveConstants) == 28 * 4, "root constant count");
+static_assert(sizeof(ResolveConstants) == 36 * 4, "root constant count");
 constexpr uint32_t kRootConstants = sizeof(ResolveConstants) / 4;
+
+// SRV format of a motion source (float = DLSS vectors, unorm = UE velocity).
+DXGI_FORMAT motion_srv_format(DXGI_FORMAT f, bool unorm) {
+    switch (f) {
+    case DXGI_FORMAT_R16G16_FLOAT:
+        return unorm ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R16G16_FLOAT;
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_TYPELESS:
+        return unorm ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32G32_FLOAT;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return unorm ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R16G16_TYPELESS:
+        return unorm ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R16G16_FLOAT;
+    case DXGI_FORMAT_R16G16_UNORM:
+        return unorm ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_UNKNOWN;
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+        return unorm ? DXGI_FORMAT_R16G16B16A16_UNORM : DXGI_FORMAT_UNKNOWN;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        return unorm ? DXGI_FORMAT_R16G16B16A16_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+std::atomic<uint64_t> g_present_serial{1};
 
 int64_t qpc_now() {
     LARGE_INTEGER c{};
@@ -360,6 +414,346 @@ void CameraRing::clear() {
     m_next = 0;
 }
 
+// --- present serial ---------------------------------------------------------------
+
+uint64_t present_serial() {
+    return g_present_serial.load(std::memory_order_acquire);
+}
+
+void advance_present_serial() {
+    g_present_serial.fetch_add(1, std::memory_order_acq_rel);
+}
+
+// --- MotionRing -------------------------------------------------------------------
+
+MotionRing& dlss_mv_ring() {
+    static MotionRing ring{"dlss", false};
+    return ring;
+}
+
+MotionRing& velocity_ring() {
+    static MotionRing ring{"ue-velocity", true};
+    return ring;
+}
+
+bool MotionRing::capture(ID3D12GraphicsCommandList* cmd, ID3D12Resource* src, D3D12_RESOURCE_STATES src_state,
+                         uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t frame, const float scale[2]) {
+    if (cmd == nullptr || src == nullptr || w == 0 || h == 0) {
+        return false;
+    }
+
+    const auto sd = src->GetDesc();
+    const DXGI_FORMAT srv = motion_srv_format(sd.Format, m_unorm);
+    const char* refusal = nullptr;
+    if (sd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sd.SampleDesc.Count != 1 || sd.DepthOrArraySize != 1) {
+        refusal = "not a single-sample 2D texture";
+    } else if (srv == DXGI_FORMAT_UNKNOWN) {
+        refusal = "unsupported format";
+    } else if ((uint64_t)x + w > sd.Width || (uint64_t)y + h > sd.Height) {
+        refusal = "region outside the texture";
+    } else if (cmd->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT && cmd->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+        refusal = "not a direct / compute command list";
+    }
+
+    std::scoped_lock lock{m_mtx};
+
+    if (refusal != nullptr) {
+        ++m_stats.refused;
+        m_stats.last_refusal = refusal;
+        m_stats.last_refused_format = sd.Format;
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D12Device> dev{};
+    if (FAILED(cmd->GetDevice(IID_PPV_ARGS(&dev))) || dev == nullptr) {
+        ++m_stats.refused;
+        m_stats.last_refusal = "no device";
+        return false;
+    }
+
+    const uint64_t serial = present_serial();
+
+    // Same (frame, serial) again (the target was transitioned twice this frame):
+    // overwrite, the later copy is the more complete one. Otherwise the oldest slot.
+    Slot* slot = nullptr;
+    for (auto& s : m_slots) {
+        if (s.valid && s.cap.frame == frame && s.cap.serial == serial) {
+            slot = &s;
+            break;
+        }
+    }
+    if (slot == nullptr) {
+        slot = &m_slots[0];
+        for (auto& s : m_slots) {
+            if (!s.valid) {
+                slot = &s;
+                break;
+            }
+            if (s.seq < slot->seq) {
+                slot = &s;
+            }
+        }
+    }
+
+    // A capture after the slot texture was replaced may still be read by a
+    // frame in flight: replaced textures stay alive for a few rounds of the ring.
+    ++m_seq;
+    m_graveyard.erase(std::remove_if(m_graveyard.begin(), m_graveyard.end(),
+                                     [&](const auto& it) { return m_seq - it.first > kSlots * 4; }),
+                      m_graveyard.end());
+
+    constexpr auto kRest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if (slot->tex == nullptr || slot->format != sd.Format || slot->alloc_w < w || slot->alloc_h < h) {
+        if (slot->tex != nullptr) {
+            m_graveyard.emplace_back(m_seq, std::move(slot->tex));
+            slot->tex.Reset();
+        }
+        const uint32_t aw = std::max(w, slot->format == sd.Format ? slot->alloc_w : 0u);
+        const uint32_t ah = std::max(h, slot->format == sd.Format ? slot->alloc_h : 0u);
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = aw;
+        rd.Height = ah;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = sd.Format;
+        rd.SampleDesc.Count = 1;
+        rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        if (FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, kRest, nullptr,
+                                                IID_PPV_ARGS(&slot->tex)))) {
+            slot->tex.Reset();
+            slot->valid = false;
+            ++m_stats.refused;
+            m_stats.last_refusal = "copy texture creation failed";
+            return false;
+        }
+        slot->tex->SetName(m_unorm ? L"Flat3D FrameGen UE velocity copy" : L"Flat3D FrameGen DLSS motion copy");
+        slot->format = sd.Format;
+        slot->alloc_w = aw;
+        slot->alloc_h = ah;
+    }
+
+    D3D12_RESOURCE_BARRIER b[2]{};
+    for (auto& it : b) {
+        it.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        it.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    }
+    b[0].Transition.pResource = src;
+    b[0].Transition.StateBefore = src_state;
+    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b[1].Transition.pResource = slot->tex.Get();
+    b[1].Transition.StateBefore = kRest;
+    b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    const bool src_needs = src_state != D3D12_RESOURCE_STATE_COPY_SOURCE;
+    cmd->ResourceBarrier(src_needs ? 2 : 1, src_needs ? b : b + 1);
+
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = slot->tex.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.SubresourceIndex = 0;
+    D3D12_TEXTURE_COPY_LOCATION from{};
+    from.pResource = src;
+    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    from.SubresourceIndex = 0;
+    D3D12_BOX box{x, y, 0, x + w, y + h, 1};
+    cmd->CopyTextureRegion(&dst, 0, 0, 0, &from, &box);
+
+    for (auto& it : b) {
+        std::swap(it.Transition.StateBefore, it.Transition.StateAfter);
+    }
+    cmd->ResourceBarrier(src_needs ? 2 : 1, src_needs ? b : b + 1);
+
+    slot->cap.texture = slot->tex;
+    slot->cap.state = kRest;
+    slot->cap.srv_format = srv;
+    slot->cap.source_format = sd.Format;
+    slot->cap.w = w;
+    slot->cap.h = h;
+    slot->cap.scale[0] = scale != nullptr ? scale[0] : 1.0f;
+    slot->cap.scale[1] = scale != nullptr ? scale[1] : 1.0f;
+    slot->cap.frame = frame;
+    slot->cap.serial = serial;
+    slot->valid = true;
+    slot->seq = m_seq;
+
+    ++m_stats.captures;
+    m_stats.last_frame = frame;
+    m_stats.last_serial = serial;
+    return true;
+}
+
+bool MotionRing::find(uint32_t frame, MotionCapture& out) const {
+    std::scoped_lock lock{m_mtx};
+    const uint64_t serial = present_serial();
+    const Slot* best = nullptr;
+    for (const auto& s : m_slots) {
+        if (s.valid && s.tex != nullptr && s.cap.frame == frame && s.cap.serial == serial &&
+            (best == nullptr || s.seq > best->seq)) {
+            best = &s;
+        }
+    }
+    if (best == nullptr) {
+        return false;
+    }
+    out = best->cap;
+    return true;
+}
+
+MotionRing::Stats MotionRing::stats() const {
+    std::scoped_lock lock{m_mtx};
+    return m_stats;
+}
+
+void MotionRing::trim(uint64_t serial_now) {
+    std::scoped_lock lock{m_mtx};
+    if (m_enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const bool idle = m_stats.last_serial == 0 || serial_now - m_stats.last_serial > 600;
+    if (!idle) {
+        return;
+    }
+    bool any = !m_graveyard.empty();
+    for (auto& s : m_slots) {
+        any = any || s.tex != nullptr;
+        s = Slot{};
+    }
+    m_graveyard.clear();
+    if (any) {
+        log_message(LogLevel::INFO, "[Flat3D][framegen] released the idle %s motion copies", m_tag);
+    }
+}
+
+// --- VelocityHarvest --------------------------------------------------------------
+
+VelocityHarvest& velocity_harvest() {
+    static VelocityHarvest harvest{};
+    return harvest;
+}
+
+void VelocityHarvest::configure(const Config& c) {
+    {
+        std::scoped_lock lock{m_mtx};
+        m_cfg = c;
+    }
+    m_enabled.store(c.enabled && c.target_w != 0 && c.target_h != 0, std::memory_order_relaxed);
+}
+
+VelocityHarvest::Census VelocityHarvest::census() const {
+    std::scoped_lock lock{m_mtx};
+    return m_census;
+}
+
+void VelocityHarvest::on_barriers(ID3D12GraphicsCommandList* cmd, uint32_t count,
+                                  const D3D12_RESOURCE_BARRIER* barriers, uint32_t frame) {
+    if (!enabled() || cmd == nullptr || barriers == nullptr) {
+        return;
+    }
+
+    constexpr auto kNpsr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& b = barriers[i];
+        // States first (no COM call): UE's velocity target leaves the velocity
+        // pass as a render target (or a pixel+compute read state) for a compute
+        // read. Split barriers are skipped: the resource is not usable until END.
+        if (b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE ||
+            b.Transition.pResource == nullptr) {
+            continue;
+        }
+        const auto before = b.Transition.StateBefore;
+        const auto after = b.Transition.StateAfter;
+        if ((after & kNpsr) != kNpsr || before == after ||
+            (before != D3D12_RESOURCE_STATE_RENDER_TARGET && before != D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE) ||
+            (b.Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && b.Transition.Subresource != 0)) {
+            continue;
+        }
+
+        const auto desc = b.Transition.pResource->GetDesc();
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            (desc.Format != DXGI_FORMAT_R16G16B16A16_UNORM && desc.Format != DXGI_FORMAT_R16G16_UNORM) ||
+            desc.SampleDesc.Count != 1 || desc.DepthOrArraySize != 1 || desc.Height == 0) {
+            continue;
+        }
+
+        Config cfg{};
+        bool log_it = false;
+        {
+            std::scoped_lock lock{m_mtx};
+            cfg = m_cfg;
+            ++m_census.format_matches;
+        }
+        if (cfg.target_w == 0 || cfg.target_h == 0) {
+            continue;
+        }
+
+        // The engine stereo target's aspect (any screen percentage).
+        const double ta = (double)cfg.target_w / (double)cfg.target_h;
+        const double va = (double)desc.Width / (double)desc.Height;
+        const bool aspect_ok = std::fabs(va - ta) <= 0.02 * ta;
+        const bool scale_ok = desc.Height >= cfg.target_h / 5 && (double)desc.Height <= (double)cfg.target_h * 1.02;
+        const bool match = aspect_ok && scale_ok;
+        const uint32_t vw = cfg.eyes_in_target == 2 ? (uint32_t)(desc.Width / 2) : (uint32_t)desc.Width;
+        const uint32_t vh = desc.Height;
+
+        bool other_resource = false;
+        {
+            std::scoped_lock lock{m_mtx};
+            // One velocity target per frame: the first one matched this frame
+            // (UE's velocity pass ends early in the frame). A later transition of
+            // the SAME target re-captures it (the more complete copy); another
+            // same-shaped target in that frame (a post-process buffer) is ignored.
+            const uint64_t serial = present_serial();
+            if (match && m_frame_valid && m_frame == frame && m_frame_serial == serial &&
+                m_frame_resource != b.Transition.pResource) {
+                other_resource = true;
+                ++m_census.other_targets;
+            } else if (match) {
+                m_frame_valid = true;
+                m_frame = frame;
+                m_frame_serial = serial;
+                m_frame_resource = b.Transition.pResource;
+            }
+            if (match) {
+                ++m_census.extent_matches;
+                m_census.last_match_w = (uint32_t)desc.Width;
+                m_census.last_match_h = desc.Height;
+                m_census.last_match_format = desc.Format;
+            } else {
+                m_census.last_reject_w = (uint32_t)desc.Width;
+                m_census.last_reject_h = desc.Height;
+                m_census.last_reject_format = desc.Format;
+            }
+            // Census: each distinct candidate shape / state pair / outcome once
+            // (16 lines at most), so a log shows what this game transitions.
+            const uint64_t key = ((uint64_t)desc.Width << 40) ^ ((uint64_t)desc.Height << 24) ^
+                                 ((uint64_t)desc.Format << 16) ^ ((uint64_t)before << 8) ^ (uint64_t)after ^
+                                 (match ? (other_resource ? 0x2ull : 0x1ull) << 62 : 0ull);
+            if (m_logged < kCensusLines &&
+                std::find(m_logged_keys, m_logged_keys + m_logged, key) == m_logged_keys + m_logged) {
+                m_logged_keys[m_logged++] = key;
+                log_it = true;
+            }
+        }
+        if (log_it) {
+            log_message(LogLevel::INFO,
+                        "[Flat3D][framegen] velocity census: %ux%u fmt=%u before=0x%x after=0x%x target=%ux%u eyes=%u -> %s",
+                        (uint32_t)desc.Width, desc.Height, (uint32_t)desc.Format, (uint32_t)before, (uint32_t)after,
+                        cfg.target_w, cfg.target_h, (uint32_t)cfg.eyes_in_target,
+                        !match            ? (!aspect_ok ? "rejected (aspect)" : "rejected (size)")
+                        : other_resource  ? "ignored (another target already captured this frame)"
+                                          : "captured (view region copied)");
+        }
+        if (!match || vw == 0 || other_resource) {
+            continue;
+        }
+
+        const float one[2]{1.0f, 1.0f};
+        velocity_ring().capture(cmd, b.Transition.pResource, after, 0, 0, vw, vh, frame, one);
+    }
+}
+
 // --- InputResolver ----------------------------------------------------------------
 
 InputResolver::~InputResolver() {
@@ -399,13 +793,13 @@ bool InputResolver::init(ID3D12Device* device) {
 
     D3D12_DESCRIPTOR_RANGE ranges[2]{};
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    ranges[0].NumDescriptors = 1;
+    ranges[0].NumDescriptors = 2; // t0 depth, t1 motion source (null descriptor for the camera tier)
     ranges[0].BaseShaderRegister = 0;
     ranges[0].OffsetInDescriptorsFromTableStart = 0;
     ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
     ranges[1].NumDescriptors = 2;
     ranges[1].BaseShaderRegister = 0;
-    ranges[1].OffsetInDescriptorsFromTableStart = 1;
+    ranges[1].OffsetInDescriptorsFromTableStart = 2;
 
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -448,7 +842,7 @@ bool InputResolver::init(ID3D12Device* device) {
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = kDescriptorSets * 3;
+    hd.NumDescriptors = kDescriptorSets * kDescriptorsPerSet;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&m_heap)))) {
         fail("descriptor heap creation failed");
@@ -460,7 +854,8 @@ bool InputResolver::init(ID3D12Device* device) {
     m_device = device;
     m_ready = true;
     m_status = "ready";
-    log_message(LogLevel::INFO, "[Flat3D][framegen] input resolve pass ready (camera-only motion vectors)");
+    log_message(LogLevel::INFO,
+                "[Flat3D][framegen] input resolve pass ready (motion vector tiers: DLSS, UE velocity, camera)");
     return true;
 }
 
@@ -537,7 +932,7 @@ bool InputResolver::ensure_outputs(EyeState& e, uint32_t w, uint32_t h) {
 }
 
 bool InputResolver::resolve_eye(ID3D12GraphicsCommandList* cmd, int eye, uint32_t frame, const DepthSource& depth,
-                                uint32_t out_w, uint32_t out_h, EyeInputs& out) {
+                                uint32_t out_w, uint32_t out_h, EyeInputs& out, const MotionInput* motion) {
     std::scoped_lock lock{m_mtx};
     if (!m_ready) {
         return false;
@@ -616,6 +1011,26 @@ bool InputResolver::resolve_eye(ID3D12GraphicsCommandList* cmd, int eye, uint32_
     }
     const M4d reproj = mul(to_d(prev.projection), mul(prev_world_to_view, to_d(cur.view_to_world)));
 
+    // --- motion source (tiers 1 / 2); anything unusable falls back to the camera tier
+    MotionTier tier = MotionTier::CAMERA_ONLY;
+    const char* motion_note = nullptr;
+    if (motion != nullptr && motion->tier != MotionTier::CAMERA_ONLY) {
+        if (motion->texture == nullptr || motion->w == 0 || motion->h == 0 ||
+            motion->srv_format == DXGI_FORMAT_UNKNOWN) {
+            motion_note = "motion source unusable (missing texture / region / format), camera tier used";
+        } else {
+            const auto md = motion->texture->GetDesc();
+            if ((uint64_t)motion->x + motion->w > md.Width || (uint64_t)motion->y + motion->h > md.Height) {
+                motion_note = "motion source region outside its texture, camera tier used";
+            } else if (!(std::isfinite(motion->scale[0]) && std::isfinite(motion->scale[1]) &&
+                         std::isfinite(motion->object_span))) {
+                motion_note = "motion source scale not finite, camera tier used";
+            } else {
+                tier = motion->tier;
+            }
+        }
+    }
+
     ResolveConstants k{};
     for (int i = 0; i < 16; ++i) {
         k.reproj[i] = (float)reproj.m[i];
@@ -631,7 +1046,21 @@ bool InputResolver::resolve_eye(ID3D12GraphicsCommandList* cmd, int eye, uint32_
     k.out_w = out_w;
     k.out_h = out_h;
     k.inv_near = 1.0f / cur.near_m;
-    k.flags = (depth.reversed_z ? 1u : 0u) | (have_prev ? 2u : 0u);
+    k.flags = (depth.reversed_z ? 1u : 0u) | (have_prev ? 2u : 0u) |
+              (tier == MotionTier::DLSS_INPUTS ? 4u : 0u) | (tier == MotionTier::UE_VELOCITY ? 8u : 0u);
+    if (tier != MotionTier::CAMERA_ONLY) {
+        k.mv_rect[0] = (float)motion->x;
+        k.mv_rect[1] = (float)motion->y;
+        k.mv_rect[2] = (float)motion->w;
+        k.mv_rect[3] = (float)motion->h;
+        k.mv_params[0] = motion->scale[0];
+        k.mv_params[1] = motion->scale[1];
+        k.mv_params[2] = motion->object_span;
+    } else {
+        k.mv_rect[2] = 1.0f;
+        k.mv_rect[3] = 1.0f;
+        k.mv_params[2] = 1.0f;
+    }
 
     // Camera cut / jump: reset hint (the motion is still computed).
     bool jumped = false;
@@ -651,8 +1080,13 @@ bool InputResolver::resolve_eye(ID3D12GraphicsCommandList* cmd, int eye, uint32_
     m_set = (m_set + 1) % kDescriptorSets;
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = m_heap->GetCPUDescriptorHandleForHeapStart();
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = m_heap->GetGPUDescriptorHandleForHeapStart();
-    cpu.ptr += (SIZE_T)set * 3 * m_descriptor_size;
-    gpu.ptr += (UINT64)set * 3 * m_descriptor_size;
+    cpu.ptr += (SIZE_T)set * kDescriptorsPerSet * m_descriptor_size;
+    gpu.ptr += (UINT64)set * kDescriptorsPerSet * m_descriptor_size;
+    const auto at = [&](uint32_t i) {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = cpu;
+        h.ptr += (SIZE_T)i * m_descriptor_size;
+        return h;
+    };
 
     ID3D12Resource* const srv_res = needs_copy ? e.stage.Get() : depth.texture;
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -662,18 +1096,19 @@ bool InputResolver::resolve_eye(ID3D12GraphicsCommandList* cmd, int eye, uint32_
     srv.Texture2D.MostDetailedMip = 0;
     srv.Texture2D.MipLevels = 1;
     srv.Texture2D.PlaneSlice = 0; // depth plane of the planar depth-stencil formats
-    m_device->CreateShaderResourceView(srv_res, &srv, cpu);
+    m_device->CreateShaderResourceView(srv_res, &srv, at(0));
+
+    // t1: the motion source, or a null descriptor (never read: the tier bits are clear).
+    D3D12_SHADER_RESOURCE_VIEW_DESC msrv = srv;
+    msrv.Format = tier != MotionTier::CAMERA_ONLY ? motion->srv_format : DXGI_FORMAT_R16G16_FLOAT;
+    m_device->CreateShaderResourceView(tier != MotionTier::CAMERA_ONLY ? motion->texture : nullptr, &msrv, at(1));
 
     D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
     uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     uav.Format = DXGI_FORMAT_R32_FLOAT;
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu1 = cpu;
-    cpu1.ptr += m_descriptor_size;
-    m_device->CreateUnorderedAccessView(e.depth_out.Get(), nullptr, &uav, cpu1);
+    m_device->CreateUnorderedAccessView(e.depth_out.Get(), nullptr, &uav, at(2));
     uav.Format = DXGI_FORMAT_R16G16_FLOAT;
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu2 = cpu1;
-    cpu2.ptr += m_descriptor_size;
-    m_device->CreateUnorderedAccessView(e.mv_out.Get(), nullptr, &uav, cpu2);
+    m_device->CreateUnorderedAccessView(e.mv_out.Get(), nullptr, &uav, at(3));
 
     // --- record
     constexpr auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -687,6 +1122,10 @@ bool InputResolver::resolve_eye(ID3D12GraphicsCommandList* cmd, int eye, uint32_
     } else if ((depth.state & kRead) == 0) {
         src_used = kRead;
         transition(cmd, depth.texture, depth.state, kRead);
+    }
+    const bool motion_transition = tier != MotionTier::CAMERA_ONLY && (motion->state & kRead) == 0;
+    if (motion_transition) {
+        transition(cmd, motion->texture, motion->state, kRead);
     }
 
     D3D12_RESOURCE_BARRIER to_uav[2]{};
@@ -715,6 +1154,9 @@ bool InputResolver::resolve_eye(ID3D12GraphicsCommandList* cmd, int eye, uint32_
     if (!needs_copy) {
         transition(cmd, depth.texture, src_used, depth.state);
     }
+    if (motion_transition) {
+        transition(cmd, motion->texture, kRead, motion->state);
+    }
 
     // --- outputs
     out = EyeInputs{};
@@ -737,14 +1179,18 @@ bool InputResolver::resolve_eye(ID3D12GraphicsCommandList* cmd, int eye, uint32_
     column3(cur.view_to_world, 1, out.camera_up, true);
     column3(cur.view_to_world, 2, out.camera_forward, true, -1.0f); // RH: the camera looks down -z
     out.reset_hint = !have_prev || jumped;
-    out.tier = MotionTier::CAMERA_ONLY;
+    out.tier = tier;
     out.frame = frame;
 
     e.prev = cur;
     e.have_prev = true;
     m_resolves++;
-    m_status = "ready";
-    m_last_fail_logged = nullptr;
+    if (motion_note != nullptr) {
+        fail(motion_note); // status + one log line; the resolve itself succeeded on the camera tier
+    } else {
+        m_status = "ready";
+        m_last_fail_logged = nullptr;
+    }
     return true;
 }
 

@@ -27,7 +27,30 @@
 // camera of the SAME eye. Sky pixels (d = 0) are reprojected as directions, so
 // they carry the camera-rotation motion, not zero. Moving objects get their
 // camera-induced motion only (FSR's optical flow covers the rest).
+//
+// Motion vector tiers (per eye, per dispatch; the compositor picks):
+//   1. DLSS_INPUTS: the game's DLSS motion vectors, copied plugin-free in the
+//      NGX EvaluateFeature hook (dlss_mv_ring()). DLSS convention: raw * MV
+//      scale = previous minus current in render pixels, +y down; the render
+//      subrect is resampled to the eye size here.
+//   2. UE_VELOCITY: UE's encoded velocity target, harvested on the game's
+//      command list from D3D12Hook's post-original ResourceBarrier callback
+//      (velocity_harvest() -> velocity_ring()). Written pixels decode
+//      EncodeVelocityToTexture (xy = V * 0.2495 + 32767/65535, V = NDC current
+//      minus previous, y up); unwritten (static) pixels take the camera term.
+//   3. CAMERA_ONLY: the depth reprojection above (always available).
+//   Tiers 1 and 2 are UE's own motion: their camera part is relative to the
+//   view state's previous frame, which is this eye's previous draw only while
+//   the engine keeps one history per eye (UEVR's ghosting fix active). The
+//   compositor uses them only then.
+//   Object span: UE's previous object transform is per ENGINE frame, while a
+//   per-eye view state's previous camera is that eye's previous draw. Under
+//   AFR the eye's history is two engine frames old but the object motion in
+//   UE's vectors covers one, so the object part is scaled: written pixels get
+//   cam + span * (ue - cam), span = 2 for AFR and 1 for Synced Sequential
+//   (both eyes of a pair share one tick). Static pixels are unaffected.
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <utility>
@@ -88,6 +111,155 @@ private:
 // Process-wide ring the stereo hook pushes into.
 CameraRing& camera_ring();
 
+// --- Present serial ---------------------------------------------------------------
+// Counts presents the frame generation path has completed. Motion captures are
+// stamped with it, so a capture is "this present's" only when it was recorded
+// after the previous present (key = engine frame AND serial). That also tells
+// apart the two draws of a Hogwarts-class Synced pair, which share an engine
+// frame number. Bumped once per present by the compositor, after its lookups.
+uint64_t present_serial();
+void advance_present_serial();
+
+// --- Motion captures (tiers 1 and 2) -------------------------------------------------
+// One owned copy of a game motion source: the view's sub-rectangle copied to the
+// origin of an owned texture, keyed by (engine frame, present serial). Rests in
+// NON_PIXEL_SHADER_RESOURCE.
+struct MotionCapture {
+    Microsoft::WRL::ComPtr<ID3D12Resource> texture{};
+    D3D12_RESOURCE_STATES state{D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    DXGI_FORMAT srv_format{DXGI_FORMAT_UNKNOWN};
+    DXGI_FORMAT source_format{DXGI_FORMAT_UNKNOWN};
+    uint32_t w{0}, h{0};           // valid region (the view at the source's resolution)
+    float scale[2]{1.0f, 1.0f};    // DLSS: raw * scale = pixels of the region; UE velocity: (1,1)
+    uint32_t frame{0};
+    uint64_t serial{0};
+};
+
+// Frame-keyed ring of motion captures. capture() runs on whatever thread records
+// the game's command list (RHI thread); find() on the present thread. Replaced
+// textures are kept alive for a while (a frame in flight may still use them).
+class MotionRing {
+public:
+    static constexpr uint32_t kSlots = 4;
+
+    // unorm: the source is UE's UNORM-encoded velocity (typeless sources are read
+    // as UNORM); otherwise float vectors (DLSS).
+    MotionRing(const char* tag, bool unorm) : m_tag{tag}, m_unorm{unorm} {}
+
+    // Whether captures are wanted (set by the present thread, read by the hooks).
+    void set_enabled(bool on) { m_enabled.store(on, std::memory_order_relaxed); }
+    bool enabled() const { return m_enabled.load(std::memory_order_relaxed); }
+
+    // Records a copy of src's sub-rectangle (x, y, w, h) on cmd: src goes
+    // src_state -> COPY_SOURCE -> src_state around it. frame = the engine frame
+    // the command list belongs to. False (nothing recorded) for an unsupported
+    // source; reasons go to the census.
+    bool capture(ID3D12GraphicsCommandList* cmd, ID3D12Resource* src, D3D12_RESOURCE_STATES src_state, uint32_t x,
+                 uint32_t y, uint32_t w, uint32_t h, uint32_t frame, const float scale[2]);
+    // The capture of (frame, the current present serial), false if none.
+    bool find(uint32_t frame, MotionCapture& out) const;
+
+    struct Stats {
+        uint64_t captures{0};
+        uint64_t refused{0};
+        uint32_t last_frame{0};
+        uint64_t last_serial{0};
+        DXGI_FORMAT last_refused_format{DXGI_FORMAT_UNKNOWN};
+        const char* last_refusal{""};
+    };
+    Stats stats() const;
+
+    // Releases idle textures once nothing captured for a long while (present
+    // thread, after the frames that used them completed).
+    void trim(uint64_t serial_now);
+
+private:
+    struct Slot {
+        Microsoft::WRL::ComPtr<ID3D12Resource> tex{};
+        DXGI_FORMAT format{DXGI_FORMAT_UNKNOWN};
+        uint32_t alloc_w{0}, alloc_h{0};
+        MotionCapture cap{};
+        bool valid{false};
+        uint64_t seq{0};
+    };
+
+    mutable std::mutex m_mtx{};
+    const char* m_tag;
+    bool m_unorm{false};
+    std::atomic<bool> m_enabled{false};
+    Slot m_slots[kSlots]{};
+    uint64_t m_seq{0};
+    Stats m_stats{};
+    std::vector<std::pair<uint64_t, Microsoft::WRL::ComPtr<ID3D12Resource>>> m_graveyard{};
+};
+
+// Tier 1: the DLSS motion vectors (filled from the NGX EvaluateFeature hook).
+MotionRing& dlss_mv_ring();
+// Tier 2: UE's velocity target (filled by velocity_harvest()).
+MotionRing& velocity_ring();
+
+// Tier 2 harvest. Fed every ResourceBarrier call of the game (D3D12Hook's
+// post-original callback, no vtable patch of its own). Finds UE's velocity
+// target the way the AFW raw harvest does (R16G16B16A16_UNORM, or the UE4
+// R16G16_UNORM layout, going RENDER_TARGET / ALL_SHADER_RESOURCE -> a state with
+// NON_PIXEL_SHADER_RESOURCE) but matches the extent against the engine's stereo
+// render target (renderSize is not set under Flat3D without DLSS): the same
+// aspect as the double-wide, at 20..102% of its height (screen percentage). The
+// view is the left half of a double-wide-shaped target (AFR-family views render
+// there) or the whole of a single-eye one, copied into velocity_ring().
+class VelocityHarvest {
+public:
+    struct Config {
+        bool enabled{false};
+        uint32_t target_w{0}, target_h{0}; // the engine stereo render target (double-wide or single eye)
+        uint8_t eyes_in_target{2};          // 2: views render into the left half; 1: the whole target
+    };
+    void configure(const Config& c);
+    bool enabled() const { return m_enabled.load(std::memory_order_relaxed); }
+
+    // Game thread / RHI thread, AFTER the original ResourceBarrier. frame = the
+    // engine frame being recorded. Cheap when nothing matches (states first).
+    void on_barriers(ID3D12GraphicsCommandList* cmd, uint32_t count, const D3D12_RESOURCE_BARRIER* barriers,
+                     uint32_t frame);
+
+    struct Census {
+        uint64_t format_matches{0};  // barriers with a velocity-like state pair and format
+        uint64_t extent_matches{0};  // of those, the scene extent -> captured
+        uint64_t other_targets{0};   // of those, a second target in a frame that already had one (ignored)
+        uint32_t last_reject_w{0}, last_reject_h{0};
+        DXGI_FORMAT last_reject_format{DXGI_FORMAT_UNKNOWN};
+        uint32_t last_match_w{0}, last_match_h{0};
+        DXGI_FORMAT last_match_format{DXGI_FORMAT_UNKNOWN};
+    };
+    Census census() const;
+
+private:
+    mutable std::mutex m_mtx{};
+    std::atomic<bool> m_enabled{false};
+    Config m_cfg{};
+    Census m_census{};
+    static constexpr uint32_t kCensusLines = 16;
+    uint64_t m_logged_keys[kCensusLines]{};
+    uint32_t m_logged{0};
+    // The target captured for the frame being recorded (one per frame).
+    bool m_frame_valid{false};
+    uint32_t m_frame{0};
+    uint64_t m_frame_serial{0};
+    ID3D12Resource* m_frame_resource{nullptr}; // identity only, never dereferenced
+};
+VelocityHarvest& velocity_harvest();
+
+// Motion source for one resolve (tiers 1 and 2), filled from a MotionCapture.
+struct MotionInput {
+    MotionTier tier{MotionTier::CAMERA_ONLY};
+    ID3D12Resource* texture{nullptr};
+    D3D12_RESOURCE_STATES state{D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    DXGI_FORMAT srv_format{DXGI_FORMAT_UNKNOWN};
+    uint32_t x{0}, y{0}, w{0}, h{0}; // region of texture holding the view
+    float scale[2]{1.0f, 1.0f};      // DLSS: raw * scale = region pixels
+    float object_span{1.0f};         // see the header comment ("Object span")
+};
+
 // One eye's source depth for the resolve pass.
 struct DepthSource {
     ID3D12Resource* texture{nullptr};
@@ -138,8 +310,11 @@ public:
     // in flight.
     // Returns false (nothing recorded, out untouched) when not ready, the
     // camera is missing or the source is unusable; status() says why.
+    // motion (optional): a tier 1 / tier 2 source for this eye's frame; null or
+    // CAMERA_ONLY = the camera-only tier. EyeInputs::tier reports what was used
+    // (an unusable motion source falls back to the camera tier, status() notes it).
     bool resolve_eye(ID3D12GraphicsCommandList* cmd, int eye, uint32_t frame, const DepthSource& depth,
-                     uint32_t out_w, uint32_t out_h, EyeInputs& out);
+                     uint32_t out_w, uint32_t out_h, EyeInputs& out, const MotionInput* motion = nullptr);
 
     // Forget the previous camera of eye (0/1, -1 = both): the next resolve has
     // reset_hint set and zero motion.
@@ -150,13 +325,7 @@ public:
     ID3D12Resource* motion_texture(int eye) const;
 
     static constexpr uint32_t kDescriptorSets = 16;
-
-    // EXTENSION POINTS (plan "Inputs", not implemented): tier 2 (UE velocity +
-    // camera reprojection) and tier 1 (DLSS motion vectors, crop of the
-    // double-wide subrect) add a velocity / motion-vector SRV to the root
-    // signature's table and a mode constant; resolve_eye() then takes the tier
-    // and the extra source, and EyeInputs::tier reports it. In AFR-family
-    // modes those tiers are trusted only while the ghosting fix is active.
+    static constexpr uint32_t kDescriptorsPerSet = 4; // t0 depth, t1 motion source, u0 depth, u1 motion
 
 private:
     struct EyeState {

@@ -166,22 +166,64 @@ struct Flat3DCompositorD3D12::FrameGen {
     uint32_t no_camera{0};
     uint32_t dispatch_fail{0};
     uint32_t history_restarts{0};
+    uint32_t tier_restarts{0};   // eye restarts because its motion vector tier changed
+    uint32_t no_record{0};       // AFR fresh presents without a measured eye record
+    uint32_t afr_crosscheck{0};  // AFR shows cancelled by the scene-frame cross-check
+    uint32_t tier_count[3][2]{}; // dispatches per MotionTier per eye (5 s window)
+
+    // Motion vector tier of each eye's last dispatch (0xff = none yet), the
+    // census key last logged per eye, and why the higher tiers were not used
+    // at that dispatch (static strings, UI note).
+    uint8_t eye_tier[2]{0xff, 0xff};
+    uintptr_t census_key[2]{0, 0};
+    std::chrono::steady_clock::time_point census_logged[2]{};
+    const char* why_dlss[2]{"", ""};
+    const char* why_vel[2]{"", ""};
+    uint8_t published_tier[2]{0xfe, 0xfe};
 
     // Coarse state for the status line and the transition log.
-    enum class State : uint8_t { OFF = 0, PROVING, GENERATING, NO_PAIR, NO_DEPTH, NO_CAMERA, DISPATCH_FAIL };
+    enum class State : uint8_t { OFF = 0, PROVING, GENERATING, NO_PAIR, NO_RECORD, NO_DEPTH, NO_CAMERA, DISPATCH_FAIL };
     State state{State::OFF};
     State logged_state{State::OFF};
     std::chrono::steady_clock::time_point last_state_log{};
     const char* depth_name{""};
 
+    static const char* tier_tag(uint8_t t) {
+        switch (t) {
+        case (uint8_t)framegen::MotionTier::DLSS_INPUTS:
+            return "dlss";
+        case (uint8_t)framegen::MotionTier::UE_VELOCITY:
+            return "ue-velocity";
+        case (uint8_t)framegen::MotionTier::CAMERA_ONLY:
+            return "camera";
+        default:
+            return "none";
+        }
+    }
+
+    static const char* tier_text(uint8_t t) {
+        switch (t) {
+        case (uint8_t)framegen::MotionTier::DLSS_INPUTS:
+            return "DLSS motion vectors";
+        case (uint8_t)framegen::MotionTier::UE_VELOCITY:
+            return "UE velocity + camera";
+        case (uint8_t)framegen::MotionTier::CAMERA_ONLY:
+            return "camera only";
+        default:
+            return "-";
+        }
+    }
+
     static const char* state_text(State s) {
         switch (s) {
         case State::PROVING:
-            return "waiting for two proven stereo pairs";
+            return "waiting for proven frames (two per eye)";
         case State::GENERATING:
             return "generating";
         case State::NO_PAIR:
             return "idle - no proven stereo pair (camera still, menu, or the pair lock is running naive)";
+        case State::NO_RECORD:
+            return "idle - no measured eye record for this frame (menu, loading, or an eye drawn twice)";
         case State::NO_DEPTH:
             return "idle - no trusted depth for this frame";
         case State::NO_CAMERA:
@@ -1813,6 +1855,13 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         if (framegen != nullptr) {
             framegen_publish(*framegen);
         }
+
+        // Motion captures recorded from here on belong to the next present; idle
+        // copies (frame generation off for a while) are released.
+        framegen::advance_present_serial();
+        const auto serial = framegen::present_serial();
+        framegen::dlss_mv_ring().trim(serial);
+        framegen::velocity_ring().trim(serial);
     }
 
     ++m_frame;
@@ -1948,6 +1997,7 @@ void Flat3DCompositorD3D12::framegen_release() {
     fg.active = false;
     fg.last_shown_generated = false;
     fg.state = FrameGen::State::OFF;
+    fg.eye_tier[0] = fg.eye_tier[1] = 0xff;
     fg.scheduler.request_reset();
 }
 
@@ -2017,6 +2067,7 @@ bool Flat3DCompositorD3D12::framegen_begin(const FrameGenInput* in, uint32_t slo
             fg.inactive_since = now;
             fg.last_shown_generated = false;
             fg.state = FrameGen::State::OFF;
+            fg.eye_tier[0] = fg.eye_tier[1] = 0xff;
             m_scene_frame[0] = -1;
             m_scene_frame[1] = -1;
             fg.scheduler.request_reset();
@@ -2163,6 +2214,97 @@ bool Flat3DCompositorD3D12::framegen_begin(const FrameGenInput* in, uint32_t slo
     return true;
 }
 
+namespace {
+// The view's rectangle inside a frame generation depth source. A rectangle the
+// source reported (DLSS input depth subrect) wins when it fits. Otherwise
+// AFR-family views render into the LEFT half of a double-wide depth buffer
+// (same rule as copy_half and the HUD depth sampling): double-wide shaped = at
+// least twice the eye width, or twice the eye aspect at any screen percentage;
+// anything else is the view itself.
+void framegen_depth_view_rect(const D3D12_RESOURCE_DESC& dd, const uint32_t (&rect)[4], uint32_t eye_w, uint32_t eye_h,
+                              framegen::DepthSource& ds) {
+    if (rect[2] != 0 && rect[3] != 0 && (uint64_t)rect[0] + rect[2] <= dd.Width && rect[1] + rect[3] <= dd.Height) {
+        ds.x = rect[0];
+        ds.y = rect[1];
+        ds.w = rect[2];
+        ds.h = rect[3];
+        return;
+    }
+
+    const double eye_aspect = eye_h != 0 ? (double)eye_w / (double)eye_h : 0.0;
+    const double aspect = dd.Height != 0 ? (double)dd.Width / (double)dd.Height : 0.0;
+    const bool double_wide = dd.Width >= (uint64_t)eye_w * 2 ||
+                             (eye_aspect > 0.0 && std::fabs(aspect - 2.0 * eye_aspect) <= 0.03 * 2.0 * eye_aspect);
+    if (double_wide) {
+        ds.x = 0;
+        ds.y = 0;
+        ds.w = (uint32_t)(dd.Width / 2);
+        ds.h = dd.Height;
+    }
+}
+
+// Motion vector tier for one eye's dispatch (DLSS > UE velocity > camera) and
+// why each higher tier was or was not used (static strings).
+struct MotionPick {
+    framegen::MotionInput input{};
+    framegen::MotionCapture keep{}; // holds the copy texture for this dispatch
+    const char* dlss_why{""};
+    const char* vel_why{""};
+};
+
+void framegen_pick_motion(const Flat3DCompositorD3D12::FrameGenInput& in, uint32_t frame, MotionPick& p) {
+    p = MotionPick{};
+    // Object span: UE's previous object transform is one ENGINE frame old, the
+    // eye's history two under AFR (see Flat3DFrameGenInputs.hpp).
+    const float span = in.afr ? 2.0f : 1.0f;
+
+    if (!in.mv_tiers_allowed) {
+        p.dlss_why = in.mv_tiers_why_not;
+        p.vel_why = in.mv_tiers_why_not;
+        return;
+    }
+
+    const auto use = [&](framegen::MotionTier tier) {
+        p.input.tier = tier;
+        p.input.texture = p.keep.texture.Get();
+        p.input.state = p.keep.state;
+        p.input.srv_format = p.keep.srv_format;
+        p.input.x = 0;
+        p.input.y = 0;
+        p.input.w = p.keep.w;
+        p.input.h = p.keep.h;
+        p.input.scale[0] = p.keep.scale[0];
+        p.input.scale[1] = p.keep.scale[1];
+        p.input.object_span = span;
+    };
+
+    if (framegen::dlss_mv_ring().find(frame, p.keep)) {
+        use(framegen::MotionTier::DLSS_INPUTS);
+        p.dlss_why = "used";
+        p.vel_why = "not needed (DLSS motion vectors)";
+        return;
+    }
+
+    const auto ds = framegen::dlss_mv_ring().stats();
+    p.dlss_why = ds.captures != 0 ? "no DLSS motion vectors for this frame"
+               : ds.refused != 0  ? "DLSS motion vectors refused (unsupported format or region)"
+                                  : "no DLSS motion vectors seen (DLSS off, or the game does not use it)";
+
+    if (framegen::velocity_ring().find(frame, p.keep)) {
+        use(framegen::MotionTier::UE_VELOCITY);
+        p.vel_why = "used";
+        return;
+    }
+
+    const auto& harvest = framegen::velocity_harvest();
+    const auto c = harvest.census();
+    p.vel_why = !harvest.enabled()    ? "harvest off (DLSS motion vectors arrived recently)"
+              : c.format_matches == 0 ? "no UE velocity target seen (no RGBA16 / RG16 UNORM target went to a compute read)"
+              : c.extent_matches == 0 ? "velocity-shaped targets seen, none with the scene extent"
+                                      : "no UE velocity capture for this frame";
+}
+} // namespace
+
 uint32_t Flat3DCompositorD3D12::framegen_present(ID3D12GraphicsCommandList* cmd, uint32_t slot,
                                                  ID3D12Resource* double_wide, ID3D12Resource* right_eye_src,
                                                  const Flat3DFrameParams& params, const FrameGenInput& in,
@@ -2170,34 +2312,78 @@ uint32_t Flat3DCompositorD3D12::framegen_present(ID3D12GraphicsCommandList* cmd,
     auto& fg = *m_fg;
     constexpr auto kRest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     alpha_fix_mask = 0;
+    const uint32_t frame = params.presenting_frame;
 
     // 1. Ingest into the HUD-less scene pair (rests in PSR). The pair lock is the
     // unchanged ingest_scene(): the pair-first stash still lands in m_pair_pending.
+    // AFR refreshes only the fresh eye; the other eye's copy keeps its real
+    // previous frame (the cross-check below reads both stamps).
     ID3D12Resource* const scene[2]{m_scene_tex[0].Get(), m_scene_tex[1].Get()};
+    const int64_t prev_scene_frame[2]{m_scene_frame[0], m_scene_frame[1]};
     const uint32_t refresh = ingest_scene(cmd, double_wide, right_eye_src, params, scene, kRest);
 
     for (int e = 0; e < 2; ++e) {
         if ((refresh & (1u << e)) != 0) {
-            m_scene_frame[e] = (int64_t)params.presenting_frame;
+            m_scene_frame[e] = (int64_t)frame;
         }
     }
 
-    // 2. Schedule this present (Synced Sequential: one eye per present).
+    // 2. Schedule this present: one dispatch per present in both cadences.
+    // fresh_eye is the MEASURED eye (AFR: the per-draw eye record; Synced: the
+    // popped pair record), set in VR::build_flat3d_frame_params.
     framegen::PresentInput pin{};
-    pin.method = framegen::Method::SYNCED;
+    pin.method = in.afr ? framegen::Method::AFR : framegen::Method::SYNCED;
     pin.armed = true;
     pin.synced_pair = params.afr_synced_pair;
     pin.pair_second = params.afr_pair_second;
     pin.record_valid = params.afr_pair_record_valid;
     pin.new_engine_frame = params.new_engine_frame;
-    pin.presenting_frame = params.presenting_frame;
+    pin.presenting_frame = frame;
     pin.drop_serial = params.afr_pair_drop_serial;
     pin.fresh_eye = (uint8_t)(params.afr_left_eye ? 0 : 1);
     pin.refresh_mask = refresh;
     const auto d = fg.scheduler.on_present(pin);
 
-    bool show_generated = d.show_generated == 0b11u;
+    // Motion vector census: one line per change of (tier, reasons) per eye, at
+    // most every 2 s (the first one always), so a single log tells which tier
+    // engaged and why the higher ones did not.
+    const auto log_census = [&](int eye, uint8_t tier, const MotionPick& p) {
+        fg.why_dlss[eye] = p.dlss_why;
+        fg.why_vel[eye] = p.vel_why;
+        const uintptr_t key = (uintptr_t)p.dlss_why * 31u + (uintptr_t)p.vel_why * 7u + tier + 1u;
+        const auto now = std::chrono::steady_clock::now();
+        if (key != fg.census_key[eye] &&
+            (fg.census_key[eye] == 0 || now - fg.census_logged[eye] >= std::chrono::seconds(2))) {
+            fg.census_key[eye] = key;
+            fg.census_logged[eye] = now;
+            spdlog::info("[Flat3D][framegen] mv census: eye={} frame={} cadence={} tier={} | dlss: {} | ue-velocity: {}",
+                         eye == 0 ? "L" : "R", frame, in.afr ? "afr" : "synced", FrameGen::tier_tag(tier), p.dlss_why,
+                         p.vel_why);
+        }
+    };
+
+    uint8_t show = d.show_generated;
     bool failed = false;
+    int failed_eye = -1;
+
+    // AFR cross-check on the compositor's own scene stamps (independent of the
+    // scheduler's bookkeeping): the generated eye's history is its real frame
+    // N-2, and the eye shown beside it holds its real frame N-1.
+    if (in.afr && show != 0 && d.dispatch != 0) {
+        const int e = pin.fresh_eye & 1;
+        const int o = 1 - e;
+        if (show != (uint8_t)(1u << e) || prev_scene_frame[e] != (int64_t)frame - 2 ||
+            m_scene_frame[o] != (int64_t)frame - 1) {
+            show = 0;
+            ++fg.afr_crosscheck;
+            fg.scheduler.on_show_cancelled();
+            fg.scheduler.request_reset();
+        }
+    }
+
+    if (in.afr && params.new_engine_frame && !params.afr_pair_record_valid) {
+        ++fg.no_record;
+    }
 
     // 3. Resolve + dispatch. Each resolve sits right next to its dispatch, on the
     // present whose depth belongs to that eye's draw.
@@ -2230,6 +2416,7 @@ uint32_t Flat3DCompositorD3D12::framegen_present(ID3D12GraphicsCommandList* cmd,
                 ++fg.no_depth;
                 fg.state = FrameGen::State::NO_DEPTH;
                 failed = true;
+                failed_eye = e;
                 break;
             }
 
@@ -2237,47 +2424,61 @@ uint32_t Flat3DCompositorD3D12::framegen_present(ID3D12GraphicsCommandList* cmd,
                 ++fg.dispatch_fail;
                 fg.state = FrameGen::State::DISPATCH_FAIL;
                 failed = true;
+                failed_eye = e;
                 break;
             }
 
-            // Depth: AFR-family views render into the LEFT half of a double-wide
-            // depth buffer (same rule as the HUD depth sampling); single-width
-            // sources (DLSS / observer snapshots) are the whole texture.
             framegen::DepthSource ds{};
             ds.texture = in.depth;
             ds.state = in.depth_state;
             ds.reversed_z = true;
-            const auto dd = in.depth->GetDesc();
-            if (dd.Width >= (uint64_t)m_eye_w * 2) {
-                ds.x = 0;
-                ds.y = 0;
-                ds.w = (uint32_t)(dd.Width / 2);
-                ds.h = dd.Height;
-            }
+            framegen_depth_view_rect(in.depth->GetDesc(), in.depth_rect, m_eye_w, m_eye_h, ds);
+
+            // Motion vector tier for this eye's frame (DLSS > UE velocity > camera).
+            MotionPick pick{};
+            framegen_pick_motion(in, frame, pick);
 
             framegen::EyeInputs inputs{};
-            if (!fg.resolver.resolve_eye(cmd, e, params.presenting_frame, ds, m_eye_w, m_eye_h, inputs)) {
+            if (!fg.resolver.resolve_eye(cmd, e, frame, ds, m_eye_w, m_eye_h, inputs,
+                                         pick.input.tier != framegen::MotionTier::CAMERA_ONLY ? &pick.input : nullptr)) {
                 ++fg.no_camera;
                 fg.state = FrameGen::State::NO_CAMERA;
                 failed = true;
+                failed_eye = e;
                 break;
             }
 
+            // A tier change restarts this eye's history (the vectors' meaning changed).
+            const uint8_t tier = (uint8_t)inputs.tier;
+            const bool tier_restart = fg.eye_tier[e] != 0xff && fg.eye_tier[e] != tier && (d.reset & bit) == 0;
+            log_census(e, tier, pick);
+
             if (!fg.backend.dispatch_eye(cmd, e, color, color_state, m_gen_tex[e].Get(), kRest, inputs,
-                                         (d.reset & bit) != 0)) {
+                                         (d.reset & bit) != 0 || tier_restart)) {
                 fg.resolver.reset_eye(e); // resolved but not dispatched
                 ++fg.dispatch_fail;
                 fg.state = FrameGen::State::DISPATCH_FAIL;
                 failed = true;
+                failed_eye = e;
                 break;
             }
 
-            // The interpolator restarted this eye on its own (camera jump hint):
-            // the pair it belongs to must not show generated.
+            fg.eye_tier[e] = tier;
+            if (tier < 3) {
+                ++fg.tier_count[tier][e];
+            }
+
+            // The interpolator restarted this eye on its own (camera jump hint, tier
+            // change): what it belongs to must not show generated (Synced: the pair,
+            // AFR: this eye).
             if (fg.backend.last_dispatch_was_reset(e) && (d.reset & bit) == 0) {
                 fg.scheduler.on_history_restarted(e);
-                ++fg.history_restarts;
-                show_generated = false;
+                if (tier_restart) {
+                    ++fg.tier_restarts;
+                } else {
+                    ++fg.history_restarts;
+                }
+                show = in.afr ? (uint8_t)(show & ~bit) : (uint8_t)0;
             }
         }
 
@@ -2290,26 +2491,34 @@ uint32_t Flat3DCompositorD3D12::framegen_present(ID3D12GraphicsCommandList* cmd,
     }
 
     if (failed) {
-        fg.scheduler.on_dispatch_failed();
-        show_generated = false;
-    } else if (refresh != 0) {
-        fg.state = show_generated ? FrameGen::State::GENERATING
-                 : d.dispatch != 0 ? FrameGen::State::PROVING
-                                   : FrameGen::State::NO_PAIR;
+        // AFR: the two eye histories are independent, only the failed one goes.
+        if (in.afr && failed_eye >= 0) {
+            fg.scheduler.on_dispatch_failed_eye(failed_eye);
+        } else {
+            fg.scheduler.on_dispatch_failed();
+        }
+        show = 0;
+    } else if (in.afr ? params.new_engine_frame : refresh != 0) {
+        fg.state = show != 0            ? FrameGen::State::GENERATING
+                 : d.dispatch != 0      ? FrameGen::State::PROVING
+                 : in.afr               ? FrameGen::State::NO_RECORD
+                                        : FrameGen::State::NO_PAIR;
     }
 
     // 4. The pair to show. Debug: 2 = real frames only (the real pair every
     // present, today's cadence), 1 = generated frames only (the generated pair
     // is held over the real present that follows it).
     if (in.debug_show == 2) {
-        show_generated = false;
+        show = 0;
     }
 
     ID3D12Resource* src[2]{};
-    if (show_generated) {
-        src[0] = m_gen_tex[0].Get();
-        src[1] = m_gen_tex[1].Get();
-        alpha_fix_mask = 0b11;
+    if (show != 0) {
+        // Generated eyes from m_gen_tex; AFR: the other eye is its real frame N-1.
+        for (int e = 0; e < 2; ++e) {
+            src[e] = (show & (1u << e)) != 0 ? m_gen_tex[e].Get() : (m_scene_frame[e] >= 0 ? scene[e] : nullptr);
+        }
+        alpha_fix_mask = show;
         fg.last_shown_generated = true;
         ++fg.shown_gen;
     } else if (in.debug_show == 1 && fg.last_shown_generated) {
@@ -2318,8 +2527,9 @@ uint32_t Flat3DCompositorD3D12::framegen_present(ID3D12GraphicsCommandList* cmd,
         fg.last_shown_generated = false;
         ++fg.shown_gen;
     } else {
-        // The real pair; an eye with no scene copy yet (first armed presents)
-        // keeps the image m_eye_tex already holds, without a re-bake.
+        // The real pair (AFR: fresh + stale, as without frame generation); an eye
+        // with no scene copy yet (first armed presents) keeps the image m_eye_tex
+        // already holds, without a re-bake.
         for (int e = 0; e < 2; ++e) {
             src[e] = m_scene_frame[e] >= 0 ? scene[e] : nullptr;
         }
@@ -2329,6 +2539,7 @@ uint32_t Flat3DCompositorD3D12::framegen_present(ID3D12GraphicsCommandList* cmd,
 
     return assemble_present_pair(cmd, src);
 }
+
 
 void Flat3DCompositorD3D12::framegen_force_alpha(ID3D12GraphicsCommandList* cmd, uint32_t mask) {
     if (m_fg == nullptr || m_fg->alpha_pso == nullptr || mask == 0) {
@@ -2381,15 +2592,37 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         const double disp_ms = fg.disp_samples != 0 ? fg.disp_ms_sum / (double)fg.disp_samples : 0.0;
         const uint64_t mem = fg.backend.context_memory_bytes(0) + fg.backend.context_memory_bytes(1);
 
-        spdlog::info("[Flat3D][framegen] method={} gen={} real={} idle={} resets={} chain_breaks={} depth={} mv={} "
-                     "disp_ms={:.2f} mem_mb={}",
+        // mv = the tier of each eye's last dispatch; mv_n = dispatches per tier in
+        // the window (dlss / ue-velocity / camera, left+right).
+        const auto tier_n = [&](framegen::MotionTier t) {
+            return fg.tier_count[(int)t][0] + fg.tier_count[(int)t][1];
+        };
+        spdlog::info("[Flat3D][framegen] method={} gen={} real={} idle={} resets={} chain_breaks={} depth={} "
+                     "mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} disp_ms={:.2f} mem_mb={}",
                      in.method, fg.shown_gen, fg.shown_real, st.idle, st.resets, st.chain_breaks, in.depth_tag,
-                     fg.active ? "camera" : "none", disp_ms, mem >> 20);
+                     FrameGen::tier_tag(fg.eye_tier[0]), FrameGen::tier_tag(fg.eye_tier[1]),
+                     tier_n(framegen::MotionTier::DLSS_INPUTS), tier_n(framegen::MotionTier::UE_VELOCITY),
+                     tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms, mem >> 20);
 
-        if (fg.no_depth != 0 || fg.no_camera != 0 || fg.dispatch_fail != 0 || fg.history_restarts != 0) {
-            spdlog::info("[Flat3D][framegen] misses: no_depth={} no_camera={} dispatch_failed={} fsr_restarts={} "
-                         "(resolver: {})",
-                         fg.no_depth, fg.no_camera, fg.dispatch_fail, fg.history_restarts, fg.resolver.status());
+        if (fg.no_depth != 0 || fg.no_camera != 0 || fg.dispatch_fail != 0 || fg.history_restarts != 0 ||
+            fg.tier_restarts != 0 || fg.no_record != 0 || fg.afr_crosscheck != 0) {
+            spdlog::info("[Flat3D][framegen] misses: no_depth={} no_camera={} no_eye_record={} dispatch_failed={} "
+                         "fsr_restarts={} tier_restarts={} afr_crosscheck={} (resolver: {})",
+                         fg.no_depth, fg.no_camera, fg.no_record, fg.dispatch_fail, fg.history_restarts,
+                         fg.tier_restarts, fg.afr_crosscheck, fg.resolver.status());
+        }
+
+        // Motion capture health (DLSS copies per frame, UE velocity census).
+        if (fg.active) {
+            const auto dl = framegen::dlss_mv_ring().stats();
+            const auto vr = framegen::velocity_ring().stats();
+            const auto vc = framegen::velocity_harvest().census();
+            spdlog::info("[Flat3D][framegen] mv sources: dlss_captures={} dlss_refused={} uev_harvest={} "
+                         "uev_candidates={} uev_matched={} uev_other_targets={} uev_captures={} last_match={}x{} "
+                         "last_reject={}x{} fmt={}",
+                         dl.captures, dl.refused, framegen::velocity_harvest().enabled() ? "on" : "off",
+                         vc.format_matches, vc.extent_matches, vc.other_targets, vr.captures, vc.last_match_w,
+                         vc.last_match_h, vc.last_reject_w, vc.last_reject_h, (uint32_t)vc.last_reject_format);
         }
 
         {
@@ -2405,17 +2638,34 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         fg.no_camera = 0;
         fg.dispatch_fail = 0;
         fg.history_restarts = 0;
+        fg.tier_restarts = 0;
+        fg.no_record = 0;
+        fg.afr_crosscheck = 0;
+        memset(fg.tier_count, 0, sizeof(fg.tier_count));
         fg.disp_ms_sum = 0.0;
         fg.disp_samples = 0;
         status_dirty = true;
     }
 
+    // Motion vector tiers per eye (UI), and why the higher tiers were not used.
+    status_dirty = status_dirty || fg.eye_tier[0] != fg.published_tier[0] || fg.eye_tier[1] != fg.published_tier[1];
     if (status_dirty || m_fg_status.active != fg.active) {
         std::scoped_lock lock{m_fg_status_mtx};
+        fg.published_tier[0] = fg.eye_tier[0];
+        fg.published_tier[1] = fg.eye_tier[1];
         m_fg_status.active = fg.active;
         m_fg_status.state = FrameGen::state_text(fg.active ? fg.state : FrameGen::State::OFF);
         m_fg_status.depth = in.depth_name;
-        m_fg_status.mv = "camera only (depth reprojection)";
+        m_fg_status.mv = std::string{"L: "} + FrameGen::tier_text(fg.eye_tier[0]) + ", R: " +
+                         FrameGen::tier_text(fg.eye_tier[1]);
+        m_fg_status.mv_note.clear();
+        for (int e = 0; e < 2 && m_fg_status.mv_note.empty(); ++e) {
+            if (fg.eye_tier[e] == (uint8_t)framegen::MotionTier::CAMERA_ONLY) {
+                m_fg_status.mv_note = std::string{"DLSS: "} + fg.why_dlss[e] + "; UE velocity: " + fg.why_vel[e];
+            } else if (fg.eye_tier[e] == (uint8_t)framegen::MotionTier::UE_VELOCITY) {
+                m_fg_status.mv_note = std::string{"DLSS: "} + fg.why_dlss[e];
+            }
+        }
         if (framegen_backend() == FrameGenBackend::READY) {
             m_fg_status.backend = fg.backend.status(); // a FAILED reason stays as written
         }

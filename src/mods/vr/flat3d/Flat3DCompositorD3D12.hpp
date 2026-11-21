@@ -62,13 +62,16 @@ public:
     Flat3DCompositorD3D12(const Flat3DCompositorD3D12&) = delete;
     Flat3DCompositorD3D12& operator=(const Flat3DCompositorD3D12&) = delete;
 
-    // --- Per-eye frame generation (AMD FSR 3.1, Synced Sequential for now) ---
+    // --- Per-eye frame generation (AMD FSR 3.1: Synced Sequential and AFR) ---
     // Everything below is idle (nothing loaded, allocated or recorded) until
     // composite() is handed a FrameGenInput with armed = true.
     enum class FrameGenBackend : uint8_t { UNTRIED = 0, READY, FAILED };
 
     struct FrameGenInput {
         bool armed{false};       // VR::is_flat3d_framegen_armed() for this present
+        // Cadence: true = plain AFR (one eye per present, each eye's history two
+        // engine frames old), false = Synced Sequential.
+        bool afr{false};
         uint8_t debug_show{0};   // 0 = normal, 1 = generated frames only, 2 = real frames only
         bool debug_view{false};  // FSR debug view in the generated output
         // The Flat3D depth source of THIS present (the draw this present shows)
@@ -77,10 +80,20 @@ public:
         ID3D12Resource* depth{nullptr};
         D3D12_RESOURCE_STATES depth_state{D3D12_RESOURCE_STATE_COMMON};
         bool depth_trusted{false};
+        // The view's sub-rectangle of depth when the source reports one (DLSS
+        // input depth: input subrect base + render size; w == 0: derive it from
+        // the texture's shape).
+        uint32_t depth_rect[4]{};
         const char* depth_name{"none"};   // UI text (static string), includes why it is not trusted
         const char* depth_tag{"none"};    // one-word log token (static string)
         const char* method{"none"};       // one-word rendering method token for the log (static string)
         uint64_t timestamp_hz{0};         // command queue timestamp frequency (0 = no GPU timing)
+        // Motion vector tiers 1 / 2 (the game's DLSS vectors, UE's velocity) are
+        // usable: the engine keeps one view history per eye (ghosting fix
+        // active). Otherwise UE's motion of an eye references the OTHER eye's
+        // previous frame and only the camera tier is used; why_not says so.
+        bool mv_tiers_allowed{false};
+        const char* mv_tiers_why_not{""}; // static string
     };
 
     // Loads the FSR provider DLL from dll_dir (the backend DLL's directory) once.
@@ -95,7 +108,8 @@ public:
         std::string provider{};       // "3.1.6", empty before the first context
         std::string state{};          // "generating", "waiting for ...", ...
         std::string depth{};          // depth source name (+ trust)
-        std::string mv{};             // motion vector tier
+        std::string mv{};             // motion vector tier of each eye's last dispatch ("L: ..., R: ...")
+        std::string mv_note{};        // why a higher tier was not used (empty when both eyes use DLSS)
         uint32_t generated{0};        // last 5 s window
         uint32_t real{0};
         uint64_t memory_per_eye{0};   // FFX context memory of one eye, bytes

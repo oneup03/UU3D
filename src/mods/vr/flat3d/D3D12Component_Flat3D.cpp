@@ -16,6 +16,7 @@
 #include "../GameDepthCapture.hpp"
 
 #include "../D3D12Component.hpp"
+#include "Flat3DFrameGenInputs.hpp"
 
 #include <d3dcompiler.h>
 #pragma comment(lib, "d3dcompiler") // runtime shader compilation (D3DCompile)
@@ -29,6 +30,27 @@ namespace vrmod {
 // Flat3D compositor both run on the game's main command queue, so the warp (below)
 // is serialized before the compositor's read of the warped eye — no extra fence.
 namespace {
+// Flat3D frame generation, tier 2: D3D12Hook's post-original ResourceBarrier
+// callback (no vtable patch of our own, see uevr3d-afw-hook-callbacks). One
+// relaxed atomic load when the harvest is off. D3D12Hook keeps nested barriers
+// (the harvest's own copy) out of this callback. The AFW raw harvest is an
+// inline hook that only works under AFW, where frame generation (and with it
+// this harvest) is off, so the two never act on the same barrier.
+void WINAPI flat3d_framegen_on_barriers(ID3D12GraphicsCommandList* cmd, UINT count,
+                                        const D3D12_RESOURCE_BARRIER* barriers) {
+    auto& harvest = flat3d::framegen::velocity_harvest();
+    if (!harvest.enabled()) {
+        return;
+    }
+    const auto& vr = VR::get();
+    if (vr == nullptr) {
+        return;
+    }
+    // The engine frame these commands belong to: the frame the next present shows
+    // (same clock as the DLSS harvest's last_dlss_frame_count).
+    harvest.on_barriers(cmd, count, barriers, (uint32_t)vr->get_render_frame_count());
+}
+
 // UE velocity decode -> per-object pixel motion vectors for the AFW plugin.
 // UE EncodeVelocityToTexture(): xy = V * (0.499 * 0.5) + 32767/65535, where V is
 // the NDC delta (this - prev, y up) of a moving pixel; untouched (static) pixels
@@ -708,10 +730,10 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     auto params = vr->build_flat3d_frame_params(eye_w, eye_h);
     params.extreme_backbuffer_src = extreme;
 
-    // Per-eye frame generation (Synced Sequential). The option alone loads the
-    // FSR provider once (arming needs a healthy backend); the predicate decides
-    // this present. Option off: no FrameGenInput reaches the compositor, which
-    // then runs exactly the plain path.
+    // Per-eye frame generation (Synced Sequential, AFR). The option alone loads
+    // the FSR provider once (arming needs a healthy backend); the predicate
+    // decides this present. Option off: no FrameGenInput reaches the compositor,
+    // which then runs exactly the plain path, and no motion capture runs.
     const bool fg_option = vr->is_flat3d_framegen_requested();
     if (fg_option) {
         if (m_flat3d_compositor.framegen_backend() == flat3d::Flat3DCompositorD3D12::FrameGenBackend::UNTRIED) {
@@ -721,9 +743,36 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         // A capture requested this present begins below; stand down for it too.
         vr->set_flat3d_framegen_screenshot(m_flat3d_compositor.screenshot_active() ||
                                            vr->get_flat3d_runtime()->screenshot_requested.load());
+        // Tier 2 harvest: D3D12Hook's post-original ResourceBarrier callback (an
+        // unused slot otherwise; one patcher per vtable slot stays D3D12Hook).
+        D3D12Hook::RawResourceBarrierFn expected = nullptr;
+        D3D12Hook::s_on_raw_resource_barrier.compare_exchange_strong(expected, &flat3d_framegen_on_barriers,
+                                                                     std::memory_order_acq_rel);
     }
     vr->flat3d_framegen_log_transition();
     const bool fg_armed = fg_option && vr->is_flat3d_framegen_armed();
+    const bool fg_afr = fg_armed && vr->is_flat3d_framegen_afr_cadence();
+
+    // Motion vector tiers 1 / 2 for the frames recorded from here to the next
+    // present (the captures are keyed by that frame). Only while armed, and only
+    // while the engine keeps one view history per eye: otherwise UE's vectors of
+    // an eye are relative to the OTHER eye's previous frame.
+    const bool fg_mv_tiers = fg_armed && vr->is_ghosting_fix_active();
+    if (auto& dlss_ring = flat3d::framegen::dlss_mv_ring(); fg_option) {
+        dlss_ring.set_enabled(fg_mv_tiers);
+        // DLSS vectors win: no velocity copies while they keep arriving.
+        const auto dl = dlss_ring.stats();
+        const bool dlss_recent = dl.captures != 0 && flat3d::framegen::present_serial() - dl.last_serial <= 8;
+        flat3d::framegen::VelocityHarvest::Config hc{};
+        hc.enabled = fg_mv_tiers && !dlss_recent;
+        hc.target_w = (uint32_t)dw_desc.Width;
+        hc.target_h = dw_desc.Height;
+        hc.eyes_in_target = single_width_src ? 1 : 2;
+        flat3d::framegen::velocity_harvest().configure(hc);
+    } else if (dlss_ring.enabled() || flat3d::framegen::velocity_harvest().enabled()) {
+        dlss_ring.set_enabled(false);
+        flat3d::framegen::velocity_harvest().configure({});
+    }
 
     // VSync Override: force the present interval (consumed one-shot by the
     // present hook, so re-assert every frame). 0 = respect the game.
@@ -962,20 +1011,30 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     }
 
     // Frame generation: does this depth belong to the draw this present shows?
-    // Under Synced Sequential each present is one eye's draw, so a source that
-    // lags a draw holds the OTHER eye's depth - not trusted (no dispatch).
+    // Under Synced Sequential and AFR each present is one eye's draw, so a source
+    // that lags a draw holds the OTHER eye's depth - not trusted (no dispatch).
     const char* fg_depth_name = "none";
     const char* fg_depth_tag = "none";
     bool fg_depth_trusted = false;
+    uint32_t fg_depth_rect[4]{};
     if (fg_armed) {
         switch (vr->flat3d_depth_source()) {
         case VR::FLAT3D_DEPTH_DLSS: {
             // The NGX hook copies into the slot of the same eye-parity expression
             // during this frame's rendering; it is this frame's only when DLSS ran
             // this frame and the snapshot came from that slot (not the fallback).
+            // (Parity here only names the copy slot both sides use for this
+            // frame; the eye itself comes from the measured records.)
             const int n_eye = (vr->m_render_frame_count % 2 == vr->m_left_eye_interval) ? 0 : 1;
             const bool own_slot = scene_depth != nullptr && scene_depth.Get() == vr->get_dlss_depth_copy(n_eye).Get();
             fg_depth_trusted = own_slot && vr->last_dlss_frame_count == vr->m_render_frame_count;
+            // The DLSS input depth is the engine's scene depth with the view at
+            // the input subrect (the NGX hook records it with the frame).
+            if (fg_depth_trusted && vr->fg_dlss_depth_rect_frame.load(std::memory_order_acquire) == vr->m_render_frame_count) {
+                for (int i = 0; i < 4; ++i) {
+                    fg_depth_rect[i] = vr->fg_dlss_depth_rect[i].load(std::memory_order_relaxed);
+                }
+            }
             fg_depth_tag = fg_depth_trusted ? "dlss" : "dlss-stale";
             fg_depth_name = scene_depth == nullptr ? "DLSS Depth (no DLSS input yet)"
                           : fg_depth_trusted       ? "DLSS Depth"
@@ -1060,6 +1119,14 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
             }
         }
         fg_in.armed = fg_armed;
+        fg_in.afr = fg_afr;
+        fg_in.mv_tiers_allowed = fg_mv_tiers;
+        fg_in.mv_tiers_why_not = !vr->is_ghosting_fix_enabled()
+                                     ? "ghosting fix off (UE motion of an eye references the other eye's frame)"
+                                     : "ghosting fix not active yet (one view history for both eyes)";
+        for (int i = 0; i < 4; ++i) {
+            fg_in.depth_rect[i] = fg_depth_rect[i];
+        }
         fg_in.debug_show = (uint8_t)std::clamp(vr->flat3d_framegen_debug_show(), 0, 2);
         fg_in.debug_view = vr->flat3d_framegen_debug_view();
         fg_in.depth = fg_armed ? scene_depth.Get() : nullptr;
