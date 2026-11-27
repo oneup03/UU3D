@@ -1457,6 +1457,118 @@ void test_monotonic_and_factor(int& failures) {
         expect(!generated && dispatches == 0, "x3: synced and AFR never generate or dispatch");
     }
 }
+// Native Stereo Fix: the left eye's depth choice and the per-frame numbering of
+// the DLSS evaluates that feeds its DLSS_PAIR source.
+void test_nsf_left_depth(int& failures) {
+    const auto expect = [&](bool condition, const char* message) {
+        if (!condition) { ++failures; std::cerr << "FAILED: " << message << '\n'; }
+    };
+    using fg::NsfLeftDepth;
+
+    // 13. Order: DSV split > DLSS pair > reprojection; nothing without the right
+    // eye's depth (every source holds it at Present - no right eye, no left eye).
+    {
+        fg::NsfLeftDepthInput in{};
+        in.right_ok = true;
+        in.dsv_split_ok = true;
+        in.dlss_pair_ok = true;
+        in.reproject_ok = true;
+        expect(fg::pick_nsf_left_depth(in) == NsfLeftDepth::DSV_SPLIT, "nsf: the DSV split wins");
+        in.dsv_split_ok = false;
+        expect(fg::pick_nsf_left_depth(in) == NsfLeftDepth::DLSS_PAIR, "nsf: then the DLSS pair");
+        in.dlss_pair_ok = false;
+        expect(fg::pick_nsf_left_depth(in) == NsfLeftDepth::REPROJECTED, "nsf: then the reprojection");
+        in.reproject_ok = false;
+        expect(fg::pick_nsf_left_depth(in) == NsfLeftDepth::NONE, "nsf: no copy, no reprojection pass = none");
+        in.dlss_pair_ok = true;
+        expect(fg::pick_nsf_left_depth(in) == NsfLeftDepth::DLSS_PAIR,
+               "nsf: an exact copy needs no reprojection pass");
+        in = fg::NsfLeftDepthInput{};
+        in.dsv_split_ok = true;
+        in.dlss_pair_ok = true;
+        in.reproject_ok = true;
+        expect(fg::pick_nsf_left_depth(in) == NsfLeftDepth::NONE, "nsf: no right eye depth = none, copies or not");
+    }
+
+    const auto evaluate = [](fg::EvaluatePairBook& b, uint32_t frame, bool copied = true) {
+        const auto t = b.on_evaluate(frame);
+        b.on_copied(t, copied);
+        return t;
+    };
+
+    // 14. Exactly two evaluates in a frame: ordinals 0 (primary pass, left eye)
+    // and 1 (capture pass, right eye) in one slot, both copied = a pair.
+    {
+        fg::EvaluatePairBook b{};
+        expect(b.pair_slot(10) < 0 && b.count(10) == 0, "pairs: nothing recorded yet");
+        const auto a = evaluate(b, 10);
+        expect(a.ordinal == 0 && a.copy(), "pairs: first evaluate is ordinal 0 and copied");
+        expect(b.pair_slot(10) < 0 && b.count(10) == 1, "pairs: one evaluate is no pair (yet)");
+        const auto c = evaluate(b, 10);
+        expect(c.ordinal == 1 && c.copy() && c.slot == a.slot, "pairs: second evaluate, same slot, copied");
+        expect(b.pair_slot(10) == a.slot && b.count(10) == 2, "pairs: two evaluates = a pair");
+
+        // A third evaluate of the same frame voids it (which one is which eye is
+        // unknown) and is not copied.
+        const auto x = evaluate(b, 10);
+        expect(x.ordinal == 2 && !x.copy(), "pairs: a third evaluate is not copied");
+        expect(b.pair_slot(10) < 0 && b.count(10) == 3, "pairs: three evaluates = no pair");
+    }
+
+    // 15. One evaluate per frame (only one pass uses DLSS) never pairs, and a
+    // failed copy voids the frame.
+    {
+        fg::EvaluatePairBook b{};
+        for (uint32_t f = 20; f < 26; ++f) {
+            evaluate(b, f);
+            expect(b.pair_slot(f) < 0 && b.count(f) == 1, "pairs: one evaluate per frame is never a pair");
+        }
+        evaluate(b, 30);
+        evaluate(b, 30, false);
+        expect(b.pair_slot(30) < 0 && b.count(30) == 2, "pairs: a failed second copy voids the pair");
+        evaluate(b, 31, false);
+        evaluate(b, 31);
+        expect(b.pair_slot(31) < 0, "pairs: a failed first copy voids the pair");
+    }
+
+    // 16. Records rotate through kSlots frames (oldest reused): a frame stays
+    // findable for kSlots - 1 newer frames, and a late evaluate of an older frame
+    // that still has its record counts there (a third one voids it).
+    {
+        fg::EvaluatePairBook b{};
+        for (uint32_t f = 100; f < 100 + fg::EvaluatePairBook::kSlots; ++f) {
+            evaluate(b, f);
+            evaluate(b, f);
+        }
+        bool all = true;
+        for (uint32_t f = 100; f < 100 + fg::EvaluatePairBook::kSlots; ++f) {
+            all = all && b.pair_slot(f) >= 0;
+        }
+        expect(all, "pairs: kSlots frames are all findable");
+        evaluate(b, 200);
+        expect(b.pair_slot(100) < 0 && b.count(100) == 0, "pairs: the oldest frame's record was reused");
+        expect(b.pair_slot(101) >= 0, "pairs: the next one is still there");
+        evaluate(b, 200);
+        expect(b.pair_slot(200) >= 0, "pairs: the new frame pairs in the reused slot");
+        evaluate(b, 101);
+        expect(b.pair_slot(101) < 0 && b.count(101) == 3, "pairs: a late third evaluate voids an older frame");
+        b.clear();
+        expect(b.pair_slot(200) < 0 && b.count(200) == 0, "pairs: clear forgets everything");
+    }
+
+    // 17. Interleaved frames (an evaluate of the next frame before the second of
+    // this one) keep separate records.
+    {
+        fg::EvaluatePairBook b{};
+        const auto a0 = evaluate(b, 50);
+        const auto b0 = evaluate(b, 51);
+        const auto a1 = evaluate(b, 50);
+        const auto b1 = evaluate(b, 51);
+        expect(a0.slot == a1.slot && b0.slot == b1.slot && a0.slot != b0.slot, "pairs: one record per frame");
+        expect(a1.ordinal == 1 && b1.ordinal == 1, "pairs: ordinals counted per frame");
+        expect(b.pair_slot(50) >= 0 && b.pair_slot(51) >= 0, "pairs: both interleaved frames pair");
+    }
+}
 } // namespace
 
 int test_flat3d_framegen_scheduler() {
@@ -1468,5 +1580,6 @@ int test_flat3d_framegen_scheduler() {
     test_afw_cadence(failures);
     test_resets(failures);
     test_monotonic_and_factor(failures);
+    test_nsf_left_depth(failures);
     return failures;
 }

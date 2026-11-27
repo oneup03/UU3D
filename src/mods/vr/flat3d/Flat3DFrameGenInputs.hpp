@@ -68,6 +68,7 @@
 #include <wrl/client.h>
 
 #include "Flat3DFrameGen.hpp"
+#include "Flat3DFrameGenScheduler.hpp"
 
 namespace vrmod::flat3d::framegen {
 
@@ -210,6 +211,69 @@ private:
     Stats m_stats{};
     std::vector<std::pair<uint64_t, Microsoft::WRL::ComPtr<ID3D12Resource>>> m_graveyard{};
 };
+
+// --- Native Stereo Fix: the frame's two DLSS input depths (left eye, source b) --------
+// Under the Native Stereo Fix each scene pass evaluates DLSS once per engine
+// frame: the first evaluate is the primary pass (left eye), the second the
+// capture pass (right eye). capture() runs in the NGX EvaluateFeature hook for
+// every evaluate while enabled: it numbers the frame's evaluates
+// (EvaluatePairBook) and records an owned whole-resource copy of the first two
+// input depths on the game's command list, with each evaluate's depth subrect.
+// find() returns the frame's pair only when it had exactly two evaluates.
+// Copies rest in PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE.
+struct DepthPair {
+    Microsoft::WRL::ComPtr<ID3D12Resource> depth[2]{}; // [0] = first evaluate (left eye), [1] = second (right eye)
+    D3D12_RESOURCE_STATES state{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    uint32_t rect[2][4]{}; // each evaluate's depth subrect x, y, w, h (texels)
+    uint32_t frame{0};
+};
+
+class DlssDepthPairRing {
+public:
+    // Whether copies are wanted (present thread sets it, the NGX hook reads it).
+    void set_enabled(bool on) { m_enabled.store(on, std::memory_order_relaxed); }
+    bool enabled() const { return m_enabled.load(std::memory_order_relaxed); }
+
+    // One DLSS evaluate of engine frame `frame` (the hook's render frame): src
+    // is its input depth in src_state, rect its depth subrect. src goes
+    // src_state -> COPY_SOURCE -> src_state around the copy. Returns the
+    // evaluate's ordinal in its frame (0 = first).
+    uint32_t capture(ID3D12GraphicsCommandList* cmd, ID3D12Resource* src, D3D12_RESOURCE_STATES src_state,
+                     const uint32_t rect[4], uint32_t frame);
+    // The pair of frame (exactly two evaluates, both copied), false otherwise.
+    bool find(uint32_t frame, DepthPair& out) const;
+    // DLSS evaluates recorded for frame (0 = none / no record any more).
+    uint32_t evaluates(uint32_t frame) const;
+
+    struct Stats {
+        uint64_t evaluates{0};
+        uint64_t copies{0};
+        uint64_t refused{0};
+        const char* last_refusal{""};
+    };
+    Stats stats() const;
+
+    // Releases the copies once disabled and nothing captured for a long while
+    // (present thread, after the frames that used them completed).
+    void trim(uint64_t serial_now);
+
+private:
+    struct Slot {
+        Microsoft::WRL::ComPtr<ID3D12Resource> tex[2]{};
+        uint32_t rect[2][4]{};
+    };
+
+    mutable std::mutex m_mtx{};
+    std::atomic<bool> m_enabled{false};
+    EvaluatePairBook m_book{};
+    Slot m_slots[EvaluatePairBook::kSlots]{};
+    Stats m_stats{};
+    uint64_t m_last_serial{0};
+    uint64_t m_seq{0};
+    std::vector<std::pair<uint64_t, Microsoft::WRL::ComPtr<ID3D12Resource>>> m_graveyard{};
+};
+DlssDepthPairRing& dlss_depth_pairs();
 
 // Tier 1: the DLSS motion vectors (filled from the NGX EvaluateFeature hook).
 MotionRing& dlss_mv_ring();
@@ -387,20 +451,24 @@ private:
     uint64_t m_resolves{0};
 };
 
-// --- Warped-eye depth (AFW frame generation, experimental) -----------------------------
+// --- Reprojected eye depth (AFW warped eye, Native Stereo Fix left eye) -----------------
 // Under Alternate Frame Warping the engine renders one eye per engine frame and the
 // PDAFW plugin warps it into the other eye; the warped eye has no depth of its own.
-// This pass builds one for it: the rendered eye's normalised depth (the resolver's
+// Under the Native Stereo Fix both eyes render, but every depth source holds the
+// right eye's depth at Present (the capture pass takes the same pooled depth after
+// the primary pass); without a copy of the first pass the left eye has none.
+// This pass builds one: the source eye's normalised depth (the resolver's
 // depth_texture() of that eye: R32_FLOAT, reversed-Z, eye size) is reprojected into
-// the other eye's view of the SAME frame, both cameras from camera_ring() (the
+// the other eye's view of the SAME frame, both cameras from camera_ring() (AFW: the
 // rendered eye's record and the stereo hook's record of the other eye's view, which
-// it pushes only under AFW frame generation). Forward splat, nearest surface wins
+// it pushes only under AFW frame generation; NSF: both views' own records). Forward
+// splat, nearest surface wins
 // (each source texel covers the destination pixel centres within +-0.55 px of its
 // reprojected centre on its row, so sub-pixel disparity steps leave no cracks); then
 // the disocclusion holes take the FARTHER of the nearest valid samples to the left
 // and right on the same row (the background a warp reveals; kHoleSearch px at most,
 // none found = sky). Output: R32_FLOAT reversed-Z at the eye size, resting in
-// NON_PIXEL_SHADER_RESOURCE: a DepthSource for resolve_eye() of the warped eye,
+// NON_PIXEL_SHADER_RESOURCE: a DepthSource for resolve_eye() of the target eye,
 // whose camera-only motion vectors then come from it.
 // Same conventions as InputResolver (Mat4 layout, h = (x/D, y/D, -1, 1/D) with
 // 1/D = d / near: sky texels reproject as directions; output depth = d / w').

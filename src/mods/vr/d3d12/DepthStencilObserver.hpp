@@ -44,6 +44,10 @@ public:
     bool captures_same_frame_depth() const {
         return m_opening_capture_seen.load(std::memory_order_acquire);
     }
+    // Same-frame (opening-window) captures refresh the normal snapshot at most
+    // this many times between consumer re-arms (each is a full depth copy): with
+    // more windows per frame the snapshot holds an earlier one, not the last.
+    static constexpr uint32_t kOpeningCapturesPerFrame = 4;
 
     // Match a DSV/RDG candidate against the presentation source extent.
     void set_depth_trace_expected_extent(uint32_t width, uint32_t height);

@@ -222,6 +222,14 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
                     }
                     vr->fg_dlss_depth_rect_view_frame[view].store(render_frame_count, std::memory_order_release);
                 }
+                // Native Stereo Fix + DLSS Depth source: an owned copy of each
+                // evaluate's input depth, numbered per render frame (the first of
+                // exactly two = the primary pass, left eye; the second = the capture
+                // pass, right eye). Enabled by the D3D12 side only then.
+                if (auto& pairs = vrmod::flat3d::framegen::dlss_depth_pairs(); pairs.enabled()) {
+                    pairs.capture(InCmdList, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, r,
+                                  (uint32_t)render_frame_count);
+                }
             }
             auto& ring = vrmod::flat3d::framegen::dlss_mv_ring();
             if (ring.enabled() && motionVectors != nullptr && view != -2) {

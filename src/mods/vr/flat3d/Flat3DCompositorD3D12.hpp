@@ -13,6 +13,7 @@
 #include "../d3d12/CommandContext.hpp"
 
 #include "Flat3DShaders.hpp"
+#include "Flat3DFrameGenScheduler.hpp" // D3D-free: framegen::NsfLeftDepth
 
 namespace vrmod::flat3d::framegen {
 class Backend;
@@ -94,12 +95,24 @@ public:
         const char* afw_warp_mode{""}; // static string (log)
         // Native Stereo Fix layout: the right eye comes from the scene-capture
         // target (right_eye_src) and `depth` holds the RIGHT eye's single-width
-        // depth; the left eye's depth is depth_left (the DSV observer's
-        // first-pass copy).
+        // depth (every depth source's depth at Present; its view rectangle in
+        // depth_rect_eye[1] when known). The left eye's depth, best first
+        // (framegen::pick_nsf_left_depth): an exact copy of the primary pass
+        // offered in depth_left (nsf_left_offer = DSV_SPLIT: the DSV Observer's
+        // first-pass copy; DLSS_PAIR: the first of the frame's two DLSS
+        // evaluates, view rectangle depth_left_rect), else the right eye's
+        // resolved depth reprojected into the left eye's view (REPROJECTED,
+        // framegen::DepthReprojector). nsf_left_why: why no exact copy was
+        // offered (static string), nsf_dlss_evaluates / nsf_dsv_windows: the
+        // counts behind it (log).
         bool nsf{false};
+        framegen::NsfLeftDepth nsf_left_offer{framegen::NsfLeftDepth::NONE};
         ID3D12Resource* depth_left{nullptr};
         D3D12_RESOURCE_STATES depth_left_state{D3D12_RESOURCE_STATE_COMMON};
-        bool depth_left_trusted{false};
+        uint32_t depth_left_rect[4]{};
+        const char* nsf_left_why{""};
+        uint32_t nsf_dlss_evaluates{0};
+        uint32_t nsf_dsv_windows{0};
         // Native: each view's sub-rectangle of `depth` (DLSS input depth per
         // view; w == 0: the eye's half of a double-wide depth, or the whole of a
         // single-width one).

@@ -23,9 +23,11 @@ bases depending on which branch produced them.
     pair is generated. Latency rises by about one pair interval.
   - Works with *Synchronized Sequential*, *Alternating* (where it also turns
     the half-stale pairs into pairs from one moment in time) and *Native
-    Stereo*, including *Native Stereo Fix* (needs the *DSV Observer* depth
-    source). Under AFW it stays off unless you enable the experimental option
-    below.
+    Stereo*, including *Native Stereo Fix* with any depth source (the left
+    eye's depth comes from a copy of the first scene pass where the source has
+    one, otherwise it is rebuilt from the right eye's). Under AFW it stays off
+    unless you tick *Frame Gen on AFW (Experimental)*, which appears under the
+    checkbox when AFW is the rendering method.
   - It needs a working depth source. Motion comes from the game's DLSS inputs
     or its velocity buffer when available (Alternating and Synchronized
     Sequential need the Ghosting Fix active for that), otherwise from camera
@@ -42,11 +44,11 @@ bases depending on which branch produced them.
     so; use Synchronized Sequential or Alternating there.
   - Each eye costs about 1.5-2 ms of GPU time and 150 MB of video memory at
     1080p, and about 5-6 ms and 430 MB at 4K (measured on an RTX 2080 Ti). The first time it turns on, the driver may pause for under a second.
-  - Advanced options: *Frame Gen Debug Show* (generated or real frames only),
-    *Frame Gen FSR Debug View*, and *Frame Gen on AFW (Experimental)*, which
-    stacks frame generation on AFW. Each eye is then rendered once every four
-    frames you see, so expect artifacts; Alternating with Frame Generation is
-    the better choice in most games.
+  - *Frame Gen on AFW (Experimental)* stacks frame generation on AFW. Each eye
+    is then rendered once every four frames you see, so expect artifacts;
+    Alternating with Frame Generation is the better choice in most games.
+  - Advanced options: *Frame Gen Debug Show* (generated or real frames only)
+    and *Frame Gen FSR Debug View*.
 
 ## Nightly 00054
 

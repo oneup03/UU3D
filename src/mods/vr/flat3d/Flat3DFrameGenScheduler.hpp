@@ -83,8 +83,10 @@
 // reset (the reset flag is what restarts a history).
 //
 // Also here (D3D-free, replay-tested): NativeSkipGate, the game-thread skip of
-// every other engine tick / viewport draw, and SkipPresentMonitor, which tells
-// from present / draw / skip counts whether a skipped tick still presents.
+// every other engine tick / viewport draw, SkipPresentMonitor, which tells
+// from present / draw / skip counts whether a skipped tick still presents, and
+// the Native Stereo Fix left-eye depth choice (pick_nsf_left_depth,
+// EvaluatePairBook).
 
 #include <cstdint>
 
@@ -758,6 +760,143 @@ public:
 private:
     SkipVerdict m_verdict{SkipVerdict::MEASURING};
     uint32_t m_strikes{0};
+};
+
+// --- Native Stereo Fix: where the left eye's depth comes from -------------------------
+// The Native Stereo Fix renders a pair as two full scene passes per engine frame:
+// the primary pass (left eye) first, then the scene-capture pass (right eye),
+// both on the same pooled scene depth. Every depth source therefore holds the
+// RIGHT eye's depth at Present. The left eye's depth, best first:
+//   DSV_SPLIT    the DSV Observer's copy of the first pass (Depth Source = DSV
+//                Observer, the frame's depth windows split evenly between passes),
+//   DLSS_PAIR    the first of exactly two DLSS evaluates of the frame (Depth
+//                Source = DLSS Depth, per-evaluate copies, EvaluatePairBook),
+//   REPROJECTED  the right eye's depth reprojected into the left eye's view (any
+//                source: both eyes' camera records of the frame + the
+//                reprojection pass).
+// NONE: no left-eye depth - always when the right eye's depth is missing.
+enum class NsfLeftDepth : uint8_t { NONE = 0, DSV_SPLIT, DLSS_PAIR, REPROJECTED };
+
+struct NsfLeftDepthInput {
+    bool right_ok{false};     // the right eye's depth is this frame's and trusted
+    bool dsv_split_ok{false}; // a verified first-pass DSV copy of this frame
+    bool dlss_pair_ok{false}; // this frame had exactly two DLSS evaluates, both copied
+    bool reproject_ok{false}; // the reprojection pass is ready (camera records checked by the caller)
+};
+
+constexpr NsfLeftDepth pick_nsf_left_depth(const NsfLeftDepthInput& in) {
+    if (!in.right_ok) {
+        return NsfLeftDepth::NONE;
+    }
+    if (in.dsv_split_ok) {
+        return NsfLeftDepth::DSV_SPLIT;
+    }
+    if (in.dlss_pair_ok) {
+        return NsfLeftDepth::DLSS_PAIR;
+    }
+    return in.reproject_ok ? NsfLeftDepth::REPROJECTED : NsfLeftDepth::NONE;
+}
+
+// --- Native Stereo Fix: the DLSS evaluates of each engine frame (NGX hook side) -------
+// Numbers the DLSS evaluates of each engine frame in call order and keeps one
+// record per frame in kSlots records (a new frame takes the oldest one). A
+// frame is a usable pair when it had EXACTLY two evaluates and both depth
+// copies were recorded: the first evaluate is the primary pass (left eye), the
+// second the capture pass (right eye). One evaluate (only one pass uses DLSS)
+// or a third one (something else evaluates DLSS too) leaves the eyes unknown:
+// no pair for that frame. The caller copies the depth of ordinals 0 and 1 into
+// the ticket's slot (Ticket::copy()) and reports the outcome (on_copied). Not
+// thread-safe: the caller holds its own lock.
+class EvaluatePairBook {
+public:
+    static constexpr uint32_t kSlots = 3;
+
+    struct Ticket {
+        int slot{-1};
+        uint32_t ordinal{0}; // 0 = the frame's first evaluate
+        bool copy() const { return slot >= 0 && ordinal < 2; }
+    };
+
+    Ticket on_evaluate(uint32_t frame) {
+        Rec* r = nullptr;
+        for (auto& s : m_recs) {
+            if (s.used && s.frame == frame) {
+                r = &s;
+                break;
+            }
+        }
+        if (r == nullptr) {
+            r = &m_recs[0];
+            for (auto& s : m_recs) {
+                if (!s.used) {
+                    r = &s;
+                    break;
+                }
+                if (s.seq < r->seq) {
+                    r = &s;
+                }
+            }
+            *r = Rec{};
+            r->used = true;
+            r->frame = frame;
+            r->seq = ++m_seq;
+        }
+        Ticket t{};
+        t.slot = (int)(r - m_recs);
+        t.ordinal = r->count;
+        if (r->count < 0xffffffffu) {
+            ++r->count;
+        }
+        return t;
+    }
+
+    // The copy a ticket asked for was recorded (ok) or not (the pair is void).
+    void on_copied(const Ticket& t, bool ok) {
+        if (!t.copy()) {
+            return;
+        }
+        auto& r = m_recs[t.slot];
+        if (ok) {
+            r.copied |= (uint8_t)(1u << t.ordinal);
+        } else {
+            r.failed = true;
+        }
+    }
+
+    // The slot of frame's record when it is a usable pair, -1 otherwise.
+    int pair_slot(uint32_t frame) const {
+        for (int i = 0; i < (int)kSlots; ++i) {
+            const auto& r = m_recs[i];
+            if (r.used && r.frame == frame) {
+                return (r.count == 2 && r.copied == 0b11u && !r.failed) ? i : -1;
+            }
+        }
+        return -1;
+    }
+
+    // Evaluates recorded for frame so far (0 = no record of it).
+    uint32_t count(uint32_t frame) const {
+        for (const auto& r : m_recs) {
+            if (r.used && r.frame == frame) {
+                return r.count;
+            }
+        }
+        return 0;
+    }
+
+    void clear() { *this = EvaluatePairBook{}; }
+
+private:
+    struct Rec {
+        bool used{false};
+        uint32_t frame{0};
+        uint32_t count{0};
+        uint8_t copied{0}; // bit N = the copy of ordinal N was recorded
+        bool failed{false};
+        uint64_t seq{0};
+    };
+    Rec m_recs[kSlots]{};
+    uint64_t m_seq{0};
 };
 
 } // namespace vrmod::flat3d::framegen

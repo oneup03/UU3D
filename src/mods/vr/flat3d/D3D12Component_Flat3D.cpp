@@ -797,6 +797,10 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         dlss_ring.set_enabled(false);
         flat3d::framegen::velocity_harvest().configure({});
     }
+    // Native Stereo Fix + DLSS Depth source: the NGX hook copies every evaluate's
+    // input depth (the left eye's depth from the frame's first of two evaluates).
+    // Requested, armed or not, so the depth verdict below sees it.
+    flat3d::framegen::dlss_depth_pairs().set_enabled(fg_nsf && vr->flat3d_wants_dlss_depth());
 
     // Native frame generation pacing (the skip runs): the generated pair and the
     // real pair are submitted back to back - the present-only frame costs almost
@@ -980,11 +984,11 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     // AFW without DLSS: the warp needs this frame's scene depth too, so resolve
     // the Flat3D depth source on warp frames even when no depth feature wants it.
     // Armed frame generation needs it on every present (its motion vectors); a
-    // requested NSF one keeps the observer's two-window measurement going.
+    // requested NSF one keeps measuring the eyes' depth (the verdict that arms
+    // it) and the observer's two-window split going.
     d3d12::DepthStencilCaptureObserver::TwoWindowFrame dsv_tw{};
     ComPtr<ID3D12Resource> dsv_first{};
-    if (params.want_depth || params.hud_depth_mode == 1 || params.warp_frame || fg_armed ||
-        (fg_nsf && wants_dsv_depth)) {
+    if (params.want_depth || params.hud_depth_mode == 1 || params.warp_frame || fg_armed || fg_nsf) {
         switch (vr->flat3d_depth_source()) {
         case VR::FLAT3D_DEPTH_DLSS: {
             // Our own plugin-free snapshot of the DLSS input depth (captured in the
@@ -1076,49 +1080,225 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     const char* fg_depth_tag = "none";
     bool fg_depth_trusted = false;
     uint32_t fg_depth_rect[4]{};
-    // Native: per-view rectangles; NSF: the left eye's own capture.
+    // Native: per-view rectangles (NSF: [1] = the right eye's view of its depth).
     uint32_t fg_depth_rect_eye[2][4]{};
+    // NSF: the right eye's depth when it is not scene_depth (the frame's second
+    // DLSS evaluate), and the offered exact copy of the first scene pass (left
+    // eye) with its view rectangle, which kind it is, and why there is none.
+    ComPtr<ID3D12Resource> fg_depth_nsf_right{};
     ComPtr<ID3D12Resource> fg_depth_left{};
-    bool fg_depth_left_trusted = false;
+    uint32_t fg_depth_left_rect[4]{};
+    auto fg_nsf_offer = flat3d::framegen::NsfLeftDepth::NONE;
+    const char* fg_nsf_why = "";
+    uint32_t fg_nsf_dlss_evals = 0;
 
-    // Native Stereo Fix: can the left eye's depth be captured (the DSV observer's
-    // two-window split)? Judged on scene-fresh presents while the option is
-    // requested, published to VR only once a failure held for 3 s (the arming
-    // predicate turns it into FG_NSF_LEFT_DEPTH), cleared by one good frame.
-    if (fg_nsf && wants_dsv_depth) {
+    // Native Stereo Fix, any depth source. Measured while frame generation is
+    // requested, armed or not, so the verdict that arms it can recover. Every
+    // source holds the RIGHT eye's depth at Present: the capture pass (right eye)
+    // renders after the primary pass (left eye) on the same pooled scene depth -
+    // Engine Pool reads the pool's latest SceneDepthZ, Per-Draw the depth with the
+    // most draws, DLSS Depth the frame's last evaluate, the DSV Observer its last
+    // same-frame window. The left eye's depth: an exact copy of the first pass
+    // when the source has one (the DSV Observer's two-window split, the first of
+    // exactly two DLSS evaluates), else the compositor reprojects the right eye's
+    // into the left eye's view. So the pair is usable exactly when the right eye's
+    // depth is: judged on scene-fresh presents, published to VR once a failure
+    // held for 3 s (the arming predicate turns it into FG_NSF_LEFT_DEPTH),
+    // cleared by one good frame.
+    if (fg_nsf) {
         using Nsf = VR::Flat3DNsfLeftDepth;
-        auto verdict = (Nsf)vr->m_fg_nsf_left_depth.load(std::memory_order_relaxed);
-        if (params.new_engine_frame) {
-            Nsf now_verdict = Nsf::CHECKING;
-            if (dsv_tw.generation == 0 && dsv_tw.first_generation == 0) {
-                now_verdict = Nsf::NO_CAPTURE;
-            } else if (!m_flat3d_depth_observer.captures_same_frame_depth()) {
-                now_verdict = Nsf::PREVIOUS_FRAME_ONLY;
-            } else if (dsv_tw.windows == 0) {
-                now_verdict = verdict; // nothing counted this frame: keep the last verdict
-            } else if (dsv_tw.split == 0) {
-                now_verdict = (dsv_tw.windows % 2) != 0 ? Nsf::ODD_WINDOWS : Nsf::CHECKING;
-            } else if (!dsv_tw.verified()) {
-                now_verdict = Nsf::UNSTABLE;
-            } else {
-                now_verdict = Nsf::OK;
+        using Left = flat3d::framegen::NsfLeftDepth;
+        const bool fresh = params.new_engine_frame;
+        const int rf = (int)vr->m_render_frame_count;
+        Nsf now_verdict = Nsf::OK;
+        uint32_t detail = 0;
+
+        // A view rectangle for a render-resolution depth (Engine Pool / Per-Draw):
+        // the DLSS input depth subrect of this frame when the depth has the DLSS
+        // input depth's extent (UE pads pooled extents, e.g. 1281x721 in 1284x724).
+        const auto dlss_view_rect = [&](ID3D12Resource* tex, uint32_t (&out)[4]) {
+            if (tex == nullptr || vr->last_dlss_frame_count != vr->m_render_frame_count) {
+                return;
+            }
+            const auto td = tex->GetDesc();
+            if (td.Width != vr->renderSize[0] || td.Height != vr->renderSize[1]) {
+                return;
+            }
+            for (int v = 1; v >= 0; --v) {
+                if (vr->fg_dlss_depth_rect_view_frame[v].load(std::memory_order_acquire) == rf) {
+                    for (int i = 0; i < 4; ++i) {
+                        out[i] = vr->fg_dlss_depth_rect_view[v][i].load(std::memory_order_relaxed);
+                    }
+                    return;
+                }
+            }
+        };
+
+        switch (vr->flat3d_depth_source()) {
+        case VR::FLAT3D_DEPTH_DLSS: {
+            auto& pairs = flat3d::framegen::dlss_depth_pairs();
+            fg_nsf_dlss_evals = pairs.evaluates((uint32_t)rf);
+            flat3d::framegen::DepthPair pair{};
+            if (pairs.find((uint32_t)rf, pair)) {
+                // Exactly two evaluates: both eyes from the frame's own copies (the
+                // second is the depth the DLSS Depth source holds at Present).
+                fg_depth_nsf_right = pair.depth[1];
+                fg_depth_left = pair.depth[0];
+                for (int i = 0; i < 4; ++i) {
+                    fg_depth_rect_eye[1][i] = pair.rect[1][i];
+                    fg_depth_left_rect[i] = pair.rect[0][i];
+                }
+                fg_depth_trusted = true;
+                fg_nsf_offer = Left::DLSS_PAIR;
+                fg_depth_tag = "dlss-pair";
+                fg_depth_name = "DLSS Depth (the frame's two evaluates, one per scene pass)";
+                detail = fg_nsf_dlss_evals;
+                break;
+            }
+            // No pair: the right eye is the frame's last evaluate (the slot both
+            // evaluates copy into) once both views were named this frame, i.e. at
+            // least two evaluates. One evaluate cannot be assigned to an eye.
+            const int n_eye = (vr->m_render_frame_count % 2 == vr->m_left_eye_interval) ? 0 : 1;
+            const bool own_slot = scene_depth != nullptr && scene_depth.Get() == vr->get_dlss_depth_copy(n_eye).Get();
+            const bool this_frame = vr->last_dlss_frame_count == vr->m_render_frame_count;
+            const bool views = vr->fg_dlss_depth_rect_view_frame[0].load(std::memory_order_acquire) == rf &&
+                               vr->fg_dlss_depth_rect_view_frame[1].load(std::memory_order_acquire) == rf;
+            fg_depth_trusted = own_slot && this_frame && views;
+            if (fg_depth_trusted) {
+                for (int i = 0; i < 4; ++i) {
+                    fg_depth_rect_eye[1][i] = vr->fg_dlss_depth_rect_view[1][i].load(std::memory_order_relaxed);
+                }
+            }
+            fg_nsf_why = fg_nsf_dlss_evals > 2
+                             ? "DLSS evaluated more than twice this frame, the passes cannot be told apart"
+                         : fg_nsf_dlss_evals == 1 ? "DLSS evaluated once this frame, a pair needs two"
+                                                  : "no per-evaluate DLSS depth copy of this frame";
+            fg_depth_tag = fg_depth_trusted        ? "dlss"
+                         : scene_depth == nullptr ? "dlss-none"
+                         : !this_frame            ? "dlss-stale"
+                                                  : "dlss-one-pass";
+            fg_depth_name = fg_depth_trusted ? "DLSS Depth (right eye: the frame's last DLSS evaluate)"
+                          : scene_depth == nullptr
+                              ? "DLSS Depth (no DLSS input yet - is DLSS on in the game?)"
+                          : !this_frame ? "DLSS Depth (DLSS did not run this frame)"
+                                        : "DLSS Depth (DLSS ran for one scene pass only - its depth cannot be assigned "
+                                          "to an eye; try Engine Pool)";
+            now_verdict = fg_depth_trusted        ? Nsf::OK
+                        : scene_depth == nullptr ? Nsf::DLSS_NO_INPUT
+                        : !this_frame            ? Nsf::DLSS_STALE
+                                                 : Nsf::DLSS_ONE_PASS;
+            detail = fg_nsf_dlss_evals;
+            break;
+        }
+
+        case VR::FLAT3D_DEPTH_DSV_OBSERVER: {
+            // Two-window split (on while requested): the normal snapshot = the
+            // capture pass (right eye, its windows last), the first-pass copy = the
+            // left eye. Without a verified split the normal snapshot is still the
+            // last window only while the frame has no more windows than the
+            // observer refreshes it for (else an earlier one, maybe the left pass).
+            const bool same_frame = m_flat3d_depth_observer.captures_same_frame_depth();
+            const bool verified = dsv_tw.verified() && same_frame;
+            const bool right_fresh = dsv_tw.generation != 0 && dsv_tw.generation != m_flat3d_fg_dsv_fresh_generation;
+            const bool left_fresh =
+                dsv_tw.first_generation != 0 && dsv_tw.first_generation != m_flat3d_fg_dsv_first_generation;
+            const bool last_window =
+                verified ||
+                (dsv_tw.windows >= 1 && dsv_tw.windows <= d3d12::DepthStencilCaptureObserver::kOpeningCapturesPerFrame);
+            if (fresh) {
+                m_flat3d_fg_dsv_fresh_generation = dsv_tw.generation;
+                m_flat3d_fg_dsv_first_generation = dsv_tw.first_generation;
             }
             if (dsv_tw.windows != 0) {
                 m_flat3d_fg_nsf_last_windows = dsv_tw.windows;
             }
+            fg_depth_trusted = scene_depth != nullptr && same_frame && right_fresh && last_window;
+            if (fg_depth_trusted && verified && dsv_first != nullptr && left_fresh) {
+                fg_depth_left = dsv_first;
+                fg_nsf_offer = Left::DSV_SPLIT;
+            } else {
+                fg_nsf_why = !verified && dsv_tw.windows != 0 && (dsv_tw.windows % 2) != 0
+                                 ? "an odd number of depth windows this frame, the two scene passes cannot be split"
+                             : !verified ? "the two scene passes are not split (yet)"
+                                         : "no first-pass depth copy this frame";
+            }
 
+            // Nothing captured at all: with DLSS rendering below the eye size the
+            // observer (which adopts only display-size or half-width depth) cannot
+            // see this game's depth.
+            const bool dlss_recent =
+                vr->last_dlss_frame_count != 0 && vr->m_render_frame_count - vr->last_dlss_frame_count <= 10;
+            const bool below_display = dlss_recent && vr->renderSize[0] != 0 && vr->renderSize[1] != 0 &&
+                                       (vr->renderSize[0] < eye_w || vr->renderSize[1] < eye_h);
+
+            fg_depth_tag = fg_depth_trusted        ? (fg_nsf_offer == Left::DSV_SPLIT ? "dsv-2win" : "dsv")
+                         : scene_depth == nullptr ? "dsv-none"
+                         : !same_frame            ? "dsv-lagged"
+                         : !right_fresh           ? "dsv-stale"
+                                                  : "dsv-windows";
+            fg_depth_name = fg_depth_trusted
+                                ? (fg_nsf_offer == Left::DSV_SPLIT ? "DSV Observer (both scene passes)"
+                                                                   : "DSV Observer (right eye: the last depth window)")
+                          : scene_depth == nullptr
+                              ? (below_display ? "DSV Observer (nothing captured: the game renders depth below display "
+                                                 "resolution - use DLSS Depth or Engine Pool)"
+                                               : "DSV Observer (nothing captured yet - it sees no depth rendered below "
+                                                 "display resolution (DLSS, TSR): then use DLSS Depth or Engine Pool)")
+                          : !same_frame  ? "DSV Observer (previous-frame depth only in this title - pick another source)"
+                          : !right_fresh ? "DSV Observer (no capture this frame)"
+                                         : "DSV Observer (more depth windows per frame than it captures and no even "
+                                           "split - the right eye's is not certain; pick another source)";
+            now_verdict = fg_depth_trusted        ? Nsf::OK
+                        : scene_depth == nullptr ? (below_display ? Nsf::DSV_BELOW_DISPLAY : Nsf::DSV_NO_CAPTURE)
+                        : !same_frame            ? Nsf::DSV_PREVIOUS_FRAME
+                        : !right_fresh           ? Nsf::DSV_STALE
+                                                 : Nsf::DSV_WINDOWS;
+            detail = now_verdict == Nsf::DSV_BELOW_DISPLAY
+                         ? ((vr->renderSize[0] & 0xffffu) << 16) | (vr->renderSize[1] & 0xffffu)
+                         : m_flat3d_fg_nsf_last_windows;
+            break;
+        }
+
+        case VR::FLAT3D_DEPTH_ENGINE_POOL:
+            fg_depth_trusted = scene_depth != nullptr;
+            if (fg_depth_trusted) {
+                dlss_view_rect(scene_depth.Get(), fg_depth_rect_eye[1]);
+            }
+            fg_depth_tag = fg_depth_trusted ? "pool" : "pool-missing";
+            fg_depth_name = fg_depth_trusted ? "Engine Pool (right eye: the capture pass's SceneDepthZ)"
+                                             : "Engine Pool (SceneDepthZ not found yet)";
+            fg_nsf_why = "Engine Pool keeps no copy of the first scene pass";
+            now_verdict = fg_depth_trusted ? Nsf::OK : Nsf::POOL_MISSING;
+            break;
+
+        default:
+            // Already nulled above unless draw attribution picked it this frame.
+            fg_depth_trusted = scene_depth != nullptr;
+            if (fg_depth_trusted) {
+                dlss_view_rect(scene_depth.Get(), fg_depth_rect_eye[1]);
+            }
+            fg_depth_tag = fg_depth_trusted ? "per-draw" : "per-draw-missing";
+            fg_depth_name = fg_depth_trusted ? "Per-Draw Capture (right eye: the depth with the most draws)"
+                                             : "Per-Draw Capture (no draw-attributed depth)";
+            fg_nsf_why = "Per-Draw keeps no copy of the first scene pass";
+            now_verdict = fg_depth_trusted ? Nsf::OK : Nsf::PER_DRAW_MISSING;
+            break;
+        }
+
+        if (fresh) {
+            auto verdict = (Nsf)vr->m_fg_nsf_left_depth.load(std::memory_order_relaxed);
             const auto now = std::chrono::steady_clock::now();
-            const bool bad = now_verdict != Nsf::OK && now_verdict != Nsf::CHECKING;
-            if (!bad) {
+            if (now_verdict == Nsf::OK) {
                 m_flat3d_fg_nsf_bad_since = {};
-                verdict = now_verdict;
+                verdict = Nsf::OK;
             } else {
                 if (m_flat3d_fg_nsf_bad_since.time_since_epoch().count() == 0) {
                     m_flat3d_fg_nsf_bad_since = now;
                 }
                 verdict = now - m_flat3d_fg_nsf_bad_since >= std::chrono::seconds(3) ? now_verdict : Nsf::CHECKING;
             }
-            vr->m_fg_nsf_windows.store(m_flat3d_fg_nsf_last_windows, std::memory_order_relaxed);
+            vr->m_fg_nsf_windows.store(detail, std::memory_order_relaxed);
+            vr->m_fg_nsf_eye_extent.store(((eye_w & 0xffffu) << 16) | (eye_h & 0xffffu), std::memory_order_relaxed);
             vr->m_fg_nsf_left_depth.store((uint8_t)verdict, std::memory_order_release);
         }
     } else if (vr->m_fg_nsf_left_depth.load(std::memory_order_relaxed) != 0) {
@@ -1126,7 +1306,8 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         m_flat3d_fg_nsf_bad_since = {};
     }
 
-    if (fg_native) {
+    // Plain Native Stereo (NSF is handled above, any source).
+    if (fg_native && !fg_nsf) {
         const bool fresh = params.new_engine_frame;
         switch (vr->flat3d_depth_source()) {
         case VR::FLAT3D_DEPTH_DLSS: {
@@ -1158,53 +1339,29 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
             // the previous scene-fresh present (present-only frames render no
             // depth) and the title has same-frame windows.
             const bool same_frame = m_flat3d_depth_observer.captures_same_frame_depth();
-            if (fg_nsf) {
-                // Two-window split: the normal snapshot = the right eye (the
-                // capture pass, last), the first-pass copy = the left eye.
-                const bool verified = dsv_tw.verified() && same_frame;
-                const bool right_fresh = dsv_tw.generation != 0 && dsv_tw.generation != m_flat3d_fg_dsv_fresh_generation;
-                const bool left_fresh =
-                    dsv_tw.first_generation != 0 && dsv_tw.first_generation != m_flat3d_fg_dsv_first_generation;
-                fg_depth_trusted = scene_depth != nullptr && verified && right_fresh;
-                fg_depth_left = dsv_first;
-                fg_depth_left_trusted = dsv_first != nullptr && verified && left_fresh;
-                if (fresh) {
-                    m_flat3d_fg_dsv_fresh_generation = dsv_tw.generation;
-                    m_flat3d_fg_dsv_first_generation = dsv_tw.first_generation;
-                }
-                fg_depth_tag = fg_depth_trusted && fg_depth_left_trusted ? "dsv-2win" : !verified ? "dsv-2win-unsplit"
-                                                                                                   : "dsv-2win-stale";
-                fg_depth_name = scene_depth == nullptr ? "DSV Observer (no capture yet)"
-                              : !same_frame            ? "DSV Observer (previous-frame depth only in this title)"
-                              : !verified              ? "DSV Observer (the two scene passes are not split yet)"
-                              : !(fg_depth_trusted && fg_depth_left_trusted)
-                                  ? "DSV Observer (no capture of both passes this frame)"
-                                  : "DSV Observer (both scene passes)";
-            } else {
-                const auto generation = m_flat3d_depth_observer.captured_depth_generation();
-                const bool moved = scene_depth != nullptr && generation != 0 && generation != m_flat3d_fg_dsv_fresh_generation;
-                if (fresh) {
-                    m_flat3d_fg_dsv_fresh_generation = generation;
-                }
-                // One double-wide depth holds both views; a per-eye one (a
-                // two-slice array the observer copies slice 0 of) holds the left
-                // eye. Double-wide = twice the eye width, or twice its aspect.
-                bool both_views = false;
-                if (scene_depth != nullptr) {
-                    const auto sd = scene_depth->GetDesc();
-                    const double eye_aspect = eye_h != 0 ? (double)eye_w / (double)eye_h : 0.0;
-                    const double aspect = sd.Height != 0 ? (double)sd.Width / (double)sd.Height : 0.0;
-                    both_views = sd.Width + 8 >= (uint64_t)eye_w * 2 ||
-                                 (eye_aspect > 0.0 && std::fabs(aspect - 2.0 * eye_aspect) <= 0.03 * 2.0 * eye_aspect);
-                }
-                fg_depth_trusted = moved && same_frame && both_views;
-                fg_depth_tag = fg_depth_trusted ? "dsv" : !moved ? "dsv-stale" : !same_frame ? "dsv-lagged" : "dsv-one-view";
-                fg_depth_name = scene_depth == nullptr ? "DSV Observer (no capture yet)"
-                              : !moved                 ? "DSV Observer (no capture this frame)"
-                              : !same_frame            ? "DSV Observer (lags one frame in this title - pick another source)"
-                              : !both_views            ? "DSV Observer (captured one eye only - the depth is per eye here)"
-                                                       : "DSV Observer";
+            const auto generation = m_flat3d_depth_observer.captured_depth_generation();
+            const bool moved = scene_depth != nullptr && generation != 0 && generation != m_flat3d_fg_dsv_fresh_generation;
+            if (fresh) {
+                m_flat3d_fg_dsv_fresh_generation = generation;
             }
+            // One double-wide depth holds both views; a per-eye one (a
+            // two-slice array the observer copies slice 0 of) holds the left
+            // eye. Double-wide = twice the eye width, or twice its aspect.
+            bool both_views = false;
+            if (scene_depth != nullptr) {
+                const auto sd = scene_depth->GetDesc();
+                const double eye_aspect = eye_h != 0 ? (double)eye_w / (double)eye_h : 0.0;
+                const double aspect = sd.Height != 0 ? (double)sd.Width / (double)sd.Height : 0.0;
+                both_views = sd.Width + 8 >= (uint64_t)eye_w * 2 ||
+                             (eye_aspect > 0.0 && std::fabs(aspect - 2.0 * eye_aspect) <= 0.03 * 2.0 * eye_aspect);
+            }
+            fg_depth_trusted = moved && same_frame && both_views;
+            fg_depth_tag = fg_depth_trusted ? "dsv" : !moved ? "dsv-stale" : !same_frame ? "dsv-lagged" : "dsv-one-view";
+            fg_depth_name = scene_depth == nullptr ? "DSV Observer (no capture yet)"
+                          : !moved                 ? "DSV Observer (no capture this frame)"
+                          : !same_frame            ? "DSV Observer (lags one frame in this title - pick another source)"
+                          : !both_views            ? "DSV Observer (captured one eye only - the depth is per eye here)"
+                                                   : "DSV Observer";
             break;
         }
 
@@ -1220,7 +1377,7 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
             fg_depth_name = fg_depth_trusted ? "Per-Draw Capture" : "Per-Draw Capture (no draw-attributed depth)";
             break;
         }
-    } else if (fg_armed) {
+    } else if (fg_armed && !fg_native) {
         switch (vr->flat3d_depth_source()) {
         case VR::FLAT3D_DEPTH_DLSS: {
             // The NGX hook copies into the slot of the same eye-parity expression
@@ -1354,9 +1511,17 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         }
         fg_in.nsf = fg_native && fg_nsf;
         if (fg_in.nsf) {
+            // The left eye's depth: the offered copy of the first scene pass
+            // (DSV split / DLSS pair), else reprojected from the right eye's.
+            fg_in.nsf_left_offer = fg_nsf_offer;
             fg_in.depth_left = fg_depth_left.Get();
             fg_in.depth_left_state = kShaderReadState;
-            fg_in.depth_left_trusted = fg_depth_left_trusted;
+            for (int i = 0; i < 4; ++i) {
+                fg_in.depth_left_rect[i] = fg_depth_left_rect[i];
+            }
+            fg_in.nsf_left_why = fg_nsf_why;
+            fg_in.nsf_dlss_evaluates = fg_nsf_dlss_evals;
+            fg_in.nsf_dsv_windows = dsv_tw.windows;
             // The capture pass of the right eye reuses the left pass's DLSS /
             // velocity inputs (one pooled target, the later pass overwrites it)
             // and no capture-pass velocity target of its own was identified.
@@ -1379,8 +1544,11 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         }
         fg_in.debug_show = (uint8_t)std::clamp(vr->flat3d_framegen_debug_show(), 0, 2);
         fg_in.debug_view = vr->flat3d_framegen_debug_view();
-        fg_in.depth = fg_armed ? scene_depth.Get() : nullptr;
-        fg_in.depth_state = scene_depth_state;
+        // NSF with a DLSS pair: the right eye is the pair's second evaluate.
+        fg_in.depth = !fg_armed                     ? nullptr
+                    : fg_depth_nsf_right != nullptr ? fg_depth_nsf_right.Get()
+                                                    : scene_depth.Get();
+        fg_in.depth_state = fg_depth_nsf_right != nullptr ? kShaderReadState : scene_depth_state;
         fg_in.depth_trusted = fg_depth_trusted;
         fg_in.depth_name = fg_depth_name;
         fg_in.depth_tag = fg_depth_tag;
@@ -1389,18 +1557,26 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     }
 
     // Debug (Frame Gen NSF Left Depth Probe): the depth readback and the depth
-    // overlays sample the DSV observer's first-pass copy, named as the LEFT eye, so
-    // the [Flat3D][depth-sample] probe(uncorr/aim/mirror) trace shows whether the
-    // two-window split picked the left eye (frame generation keeps its inputs).
+    // overlays sample the first scene pass's depth copy - the DSV observer's
+    // first-pass copy, or the first of the frame's two DLSS evaluates - named as
+    // the LEFT eye, so the [Flat3D][depth-sample] probe(uncorr/aim/mirror) trace
+    // shows whether that copy is the left eye (frame generation keeps its inputs).
     ID3D12Resource* composite_depth = scene_depth.Get();
-    if (fg_nsf && wants_dsv_depth && vr->flat3d_framegen_nsf_left_depth_probe() && dsv_first != nullptr) {
-        composite_depth = dsv_first.Get();
-        params.depth_eye_override = 1;
-        static bool s_logged = false;
-        if (!s_logged) {
-            s_logged = true;
-            spdlog::info("[Flat3D][framegen] NSF left depth probe: the depth readback samples the first scene pass "
-                         "copy as the LEFT eye (expect eye=L and the target under probe aim=)");
+    if (fg_nsf && vr->flat3d_framegen_nsf_left_depth_probe()) {
+        ID3D12Resource* const first_pass = wants_dsv_depth ? dsv_first.Get()
+                                         : fg_nsf_offer == flat3d::framegen::NsfLeftDepth::DLSS_PAIR
+                                             ? fg_depth_left.Get()
+                                             : nullptr;
+        if (first_pass != nullptr) {
+            composite_depth = first_pass;
+            params.depth_eye_override = 1;
+            static bool s_logged = false;
+            if (!s_logged) {
+                s_logged = true;
+                spdlog::info("[Flat3D][framegen] NSF left depth probe: the depth readback samples the first scene "
+                             "pass copy ({}) as the LEFT eye (expect eye=L and the target under probe aim=)",
+                             wants_dsv_depth ? "DSV Observer" : "first DLSS evaluate");
+            }
         }
     }
 

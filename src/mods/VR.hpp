@@ -737,22 +737,35 @@ public:
         FG_GAME_FRAMEGEN,     // the game's own frame generation is active (flat3d_game_framegen_cause)
         FG_SCREENSHOT,        // a 3D screenshot is being captured (real pairs only)
         FG_NO_PRESENT_ON_SKIP, // Native: skipped ticks / draws do not present in this game (session latch)
-        FG_NSF_DEPTH_SOURCE,  // Native Stereo Fix: the left eye's depth needs the DSV Observer depth source
-        FG_NSF_LEFT_DEPTH,    // Native Stereo Fix: the DSV Observer cannot split the two scene passes
+        FG_NSF_DEPTH_SOURCE,  // unused since the Native Stereo Fix arms with any depth source (kept for the enum's order)
+        FG_NSF_LEFT_DEPTH,    // Native Stereo Fix: not even the right eye's depth (the source's depth at Present) is usable
         // AFW (experimental, Flat3D_FrameGenAfwExperimental):
         FG_AFW_WARMUP,        // AFW is in its warmup / method-switch / resolution-change window
         FG_AFW_WARP,          // the last AFW warp attempt did not engage (plugin or its depth missing)
         FG_AFW_SAME_EYE,      // with the skip running the game rendered the same eye every frame (session latch)
     };
-    // Native Stereo Fix left-eye depth, as the D3D12 side last measured it
-    // (m_fg_nsf_left_depth): CHECKING until the DSV Observer reported a frame.
+    // Native Stereo Fix: can the eyes' depth be obtained, as the D3D12 side last
+    // measured it (m_fg_nsf_left_depth, any depth source)? Every source holds the
+    // RIGHT eye's depth at Present (the capture pass renders after the primary
+    // pass on the same pooled depth); the left eye's comes from a copy of the
+    // first pass when there is one, else it is reprojected from the right eye's.
+    // So both are obtainable exactly when the right eye's is. CHECKING until a
+    // scene-fresh frame was judged; anything but CHECKING / OK held for 3 s
+    // blocks arming (FG_NSF_LEFT_DEPTH). m_fg_nsf_windows carries the number
+    // behind a reason (DSV windows, DLSS evaluates, or the DLSS render size).
     enum class Flat3DNsfLeftDepth : uint8_t {
         CHECKING = 0,
-        OK,                 // the frame's two scene passes split into two verified captures
-        NO_CAPTURE,         // no DSV capture at all (no matching scene depth seen)
-        PREVIOUS_FRAME_ONLY, // only closing windows: the observer sees the previous frame's depth
-        ODD_WINDOWS,        // an odd number of same-frame depth windows: the passes differ
-        UNSTABLE,           // the window count changes from frame to frame
+        OK,                  // the right eye's depth is this frame's (the left eye's follows)
+        DSV_NO_CAPTURE,      // DSV Observer: no capture at all (no matching scene depth seen)
+        DSV_PREVIOUS_FRAME,  // DSV Observer: only closing windows, the previous frame's depth
+        DSV_WINDOWS,         // DSV Observer: more same-frame windows than it captures and no even split (count in m_fg_nsf_windows)
+        DSV_STALE,           // DSV Observer: no capture this frame although it captured before
+        DSV_BELOW_DISPLAY,   // DSV Observer: nothing captured and DLSS renders below the eye size (m_fg_nsf_windows = w << 16 | h)
+        DLSS_NO_INPUT,       // DLSS Depth: no DLSS input depth yet (DLSS off in the game)
+        DLSS_STALE,          // DLSS Depth: DLSS did not evaluate this frame
+        DLSS_ONE_PASS,       // DLSS Depth: one evaluate per frame - one scene pass only uses DLSS
+        POOL_MISSING,        // Engine Pool: SceneDepthZ not found
+        PER_DRAW_MISSING,    // Per-Draw Capture: no draw-attributed depth
     };
     Flat3DFrameGenBlock flat3d_framegen_block() const;
     // The checks before the game's own frame generation (option, runtime, API,
@@ -761,7 +774,7 @@ public:
     // Per-eye frame generation armed: Flat3D_FrameGen on, Flat3D, D3D12, backend
     // loaded and healthy, Synced Sequential (strict: not the AFW warmup /
     // resolution-change windows), plain Alternating/AFR (not extreme
-    // compatibility), Native Stereo, or AFW only with the experimental advanced
+    // compatibility), Native Stereo, or AFW only with the experimental
     // option and only once AFW is engaged (past its windows, warp ENGAGED), the
     // game's own frame generation not active, no 3D screenshot in progress.
     // Armed is not "generating": the compositor still shows real pairs until it
@@ -793,8 +806,8 @@ public:
     bool flat3d_framegen_wants_native_eye_records() const {
         return is_flat3d_framegen_requested() && is_flat3d_framegen_native_cadence();
     }
-    // The AFW cadence (EXPERIMENTAL, the advanced Flat3D_FrameGenAfwExperimental
-    // option): Alternate Frame Warping with the Native present-only cadence on
+    // The AFW cadence (EXPERIMENTAL, the Flat3D_FrameGenAfwExperimental option):
+    // Alternate Frame Warping with the Native present-only cadence on
     // top - the engine skips every other tick / draw, each engine frame renders
     // one eye and the PDAFW plugin warps the other, FSR interpolates both eyes on
     // the scene-fresh present and the present-only one shows the real (rendered +
@@ -853,6 +866,11 @@ public:
     // Why frame generation is not running, one line for the 3D Display page
     // (empty once armed). VR_Flat3D.cpp.
     std::string flat3d_framegen_status_reason() const;
+    // 3D Display page: "Frame Gen on AFW (Experimental)" sits right under the
+    // Frame Generation checkbox while the method is AFW and Frame Generation is
+    // ticked, otherwise in the advanced view only. VR_Flat3D.cpp.
+    bool flat3d_framegen_afw_option_here() const;
+    void draw_flat3d_framegen_afw_option();
     // One log line per arm / disarm transition, with the reason (present thread).
     void flat3d_framegen_log_transition();
     // Game thread: keep the game's own frame generation off while ours is armed.
@@ -2466,10 +2484,12 @@ private:
     // Synced Sequential and Alternating/AFR; AFW only with the experimental
     // option below (is_flat3d_framegen_armed()).
     const ModToggle::Ptr m_flat3d_framegen{ ModToggle::create(generate_name("Flat3D_FrameGen"), false) };
-    // EXPERIMENTAL (advanced, off by default): frame generation on top of
-    // Alternate Frame Warping (is_flat3d_framegen_afw_cadence). Off: AFW keeps
-    // the "not supported" reason.
-    const ModToggle::Ptr m_flat3d_framegen_afw_experimental{ ModToggle::create(generate_name("Flat3D_FrameGenAfwExperimental"), false, true) };
+    // EXPERIMENTAL (off by default): frame generation on top of Alternate Frame
+    // Warping (is_flat3d_framegen_afw_cadence). Off: AFW reports FG_METHOD_AFW.
+    // Drawn right under the Frame Generation checkbox while the method is AFW and
+    // Frame Generation is ticked, otherwise in the advanced view only (one
+    // control; on_draw_sidebar_flat3d decides where).
+    const ModToggle::Ptr m_flat3d_framegen_afw_experimental{ ModToggle::create(generate_name("Flat3D_FrameGenAfwExperimental"), false) };
     // AFW frame generation: the last warp attempt engaged (D3D12 side), and the
     // same-eye session latch (bit per skip kind, see latch_flat3d_framegen_afw_same_eye).
     std::atomic<bool> m_fg_afw_warp_engaged{false};
@@ -2496,21 +2516,24 @@ private:
     // or viewport draw (the Synced Sequential Method picks which) with no forced
     // redraw, and log whether the skipped frames still present. Off by default.
     const ModToggle::Ptr m_flat3d_framegen_probe{ ModToggle::create(generate_name("Flat3D_FrameGenCadenceProbe"), false, true) };
-    // Debug (advanced): Native Stereo Fix + frame generation + DSV Observer - the
-    // depth readback (crosshair / auto-convergence and the [Flat3D][depth-sample]
-    // probe line) samples the observer's first-pass copy as the LEFT eye, so the
-    // probe(uncorr/aim/mirror) trace shows whether the two-window split is right.
+    // Debug (advanced): Native Stereo Fix + frame generation + DSV Observer or
+    // DLSS Depth - the depth readback (crosshair / auto-convergence and the
+    // [Flat3D][depth-sample] probe line) samples the first scene pass's copy (the
+    // observer's first-pass copy / the first of the frame's two DLSS evaluates)
+    // as the LEFT eye, so the probe(uncorr/aim/mirror) trace shows whether it is.
     const ModToggle::Ptr m_flat3d_framegen_nsf_left_probe{ ModToggle::create(generate_name("Flat3D_FrameGenNsfLeftDepthProbe"), false, true) };
     // Native Stereo frame generation, session latch: while the engine skipped
     // every other tick / draw, the skipped frames did not present (the
     // present-only frame does not exist in this game). Set once by the present
     // thread (VR_Flat3D.cpp, SkipPresentMonitor); never cleared.
     std::atomic<bool> m_fg_native_no_present{false};
-    // Native Stereo Fix: whether the left eye's depth can be captured (published
-    // by the D3D12 side every present while frame generation is requested;
-    // Flat3DNsfLeftDepth) and the same-frame depth window count behind it.
+    // Native Stereo Fix: whether the eyes' depth can be obtained (published by
+    // the D3D12 side every scene-fresh present while frame generation is
+    // requested; Flat3DNsfLeftDepth), the number behind the reason (DSV windows,
+    // DLSS evaluates, DLSS render size w << 16 | h) and the eye size (w << 16 | h).
     std::atomic<uint8_t> m_fg_nsf_left_depth{0};
     std::atomic<uint32_t> m_fg_nsf_windows{0};
+    std::atomic<uint32_t> m_fg_nsf_eye_extent{0};
     // HDR swapchains (PQ/scRGB) wash out the SDR-defined 3D output modes and
     // color correction — ask the engine to switch HDR output off while on.
     const ModToggle::Ptr m_flat3d_force_sdr{ ModToggle::create(generate_name("Flat3D_ForceSDR"), true) };
