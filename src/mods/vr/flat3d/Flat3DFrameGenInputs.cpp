@@ -101,7 +101,7 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
-// Warped-eye depth (AFW frame generation): see DepthReprojector in the header.
+// Reprojected eye depth (AFW warped eye, Native Stereo Fix left eye): see DepthReprojector.
 //   cs_clear: Splat = 0 (no sample).
 //   cs_splat: one thread per SOURCE texel of the rendered eye; h as in the resolve
 //     pass, previous-camera clip = Reproj * h with Reproj = P_dst * inverse(V_dst) *
@@ -725,6 +725,158 @@ void MotionRing::trim(uint64_t serial_now) {
     }
 }
 
+// --- DlssDepthPairRing (Native Stereo Fix, left eye source b) ----------------------
+
+DlssDepthPairRing& dlss_depth_pairs() {
+    static DlssDepthPairRing ring{};
+    return ring;
+}
+
+uint32_t DlssDepthPairRing::capture(ID3D12GraphicsCommandList* cmd, ID3D12Resource* src,
+                                    D3D12_RESOURCE_STATES src_state, const uint32_t rect[4], uint32_t frame) {
+    std::scoped_lock lock{m_mtx};
+    ++m_stats.evaluates;
+    m_last_serial = present_serial();
+    const auto t = m_book.on_evaluate(frame);
+    if (!t.copy()) {
+        return t.ordinal; // a third evaluate: the frame has no pair, nothing to copy
+    }
+
+    const char* refusal = nullptr;
+    D3D12_RESOURCE_DESC sd{};
+    Microsoft::WRL::ComPtr<ID3D12Device> dev{};
+    if (cmd == nullptr || src == nullptr) {
+        refusal = "no command list or depth";
+    } else {
+        sd = src->GetDesc();
+        if (sd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sd.SampleDesc.Count != 1 || sd.DepthOrArraySize != 1 ||
+            sd.MipLevels != 1 || sd.Width == 0 || sd.Height == 0 ||
+            (sd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+            refusal = "not a single-sample, single-mip, shader-readable 2D depth";
+        } else if (cmd->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT && cmd->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+            refusal = "not a direct / compute command list";
+        } else if (FAILED(cmd->GetDevice(IID_PPV_ARGS(&dev))) || dev == nullptr) {
+            refusal = "no device";
+        }
+    }
+    if (refusal != nullptr) {
+        ++m_stats.refused;
+        m_stats.last_refusal = refusal;
+        m_book.on_copied(t, false);
+        return t.ordinal;
+    }
+
+    // A replaced copy may still be read by a frame in flight: kept for a while.
+    ++m_seq;
+    m_graveyard.erase(std::remove_if(m_graveyard.begin(), m_graveyard.end(),
+                                     [&](const auto& it) { return m_seq - it.first > EvaluatePairBook::kSlots * 8; }),
+                      m_graveyard.end());
+
+    constexpr auto kRest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    auto& slot = m_slots[t.slot];
+    auto& tex = slot.tex[t.ordinal];
+    if (tex != nullptr) {
+        const auto cur = tex->GetDesc();
+        if (cur.Width != sd.Width || cur.Height != sd.Height || cur.Format != sd.Format) {
+            m_graveyard.emplace_back(m_seq, std::move(tex));
+            tex.Reset();
+        }
+    }
+    if (tex == nullptr) {
+        // A plain shader-readable copy (CopyResource needs the same format and
+        // extent; depth-stencil resources are copied whole).
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        auto rd = sd;
+        rd.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
+                      D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+        rd.Alignment = 0;
+        if (FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, kRest, nullptr, IID_PPV_ARGS(&tex)))) {
+            tex.Reset();
+            ++m_stats.refused;
+            m_stats.last_refusal = "copy texture creation failed";
+            m_book.on_copied(t, false);
+            return t.ordinal;
+        }
+        tex->SetName(t.ordinal == 0 ? L"Flat3D FrameGen NSF DLSS depth (first evaluate)"
+                                    : L"Flat3D FrameGen NSF DLSS depth (second evaluate)");
+    }
+
+    D3D12_RESOURCE_BARRIER b[2]{};
+    for (auto& it : b) {
+        it.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        it.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    }
+    b[0].Transition.pResource = src;
+    b[0].Transition.StateBefore = src_state;
+    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b[1].Transition.pResource = tex.Get();
+    b[1].Transition.StateBefore = kRest;
+    b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    const bool src_needs = src_state != D3D12_RESOURCE_STATE_COPY_SOURCE;
+    cmd->ResourceBarrier(src_needs ? 2 : 1, src_needs ? b : b + 1);
+    cmd->CopyResource(tex.Get(), src);
+    for (auto& it : b) {
+        std::swap(it.Transition.StateBefore, it.Transition.StateAfter);
+    }
+    cmd->ResourceBarrier(src_needs ? 2 : 1, src_needs ? b : b + 1);
+
+    for (int i = 0; i < 4; ++i) {
+        slot.rect[t.ordinal][i] = rect != nullptr ? rect[i] : 0u;
+    }
+    ++m_stats.copies;
+    m_book.on_copied(t, true);
+    return t.ordinal;
+}
+
+bool DlssDepthPairRing::find(uint32_t frame, DepthPair& out) const {
+    std::scoped_lock lock{m_mtx};
+    const int s = m_book.pair_slot(frame);
+    if (s < 0 || m_slots[s].tex[0] == nullptr || m_slots[s].tex[1] == nullptr) {
+        return false;
+    }
+    out = DepthPair{};
+    for (int e = 0; e < 2; ++e) {
+        out.depth[e] = m_slots[s].tex[e];
+        for (int i = 0; i < 4; ++i) {
+            out.rect[e][i] = m_slots[s].rect[e][i];
+        }
+    }
+    out.frame = frame;
+    return true;
+}
+
+uint32_t DlssDepthPairRing::evaluates(uint32_t frame) const {
+    std::scoped_lock lock{m_mtx};
+    return m_book.count(frame);
+}
+
+DlssDepthPairRing::Stats DlssDepthPairRing::stats() const {
+    std::scoped_lock lock{m_mtx};
+    return m_stats;
+}
+
+void DlssDepthPairRing::trim(uint64_t serial_now) {
+    std::scoped_lock lock{m_mtx};
+    if (m_enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (m_last_serial != 0 && serial_now - m_last_serial <= 600) {
+        return;
+    }
+    bool any = !m_graveyard.empty();
+    for (auto& s : m_slots) {
+        any = any || s.tex[0] != nullptr || s.tex[1] != nullptr;
+        s = Slot{};
+    }
+    m_graveyard.clear();
+    m_book.clear();
+    if (any) {
+        log_message(LogLevel::INFO, "[Flat3D][framegen] released the idle NSF DLSS depth copies");
+    }
+}
+
 // --- VelocityHarvest --------------------------------------------------------------
 
 VelocityHarvest& velocity_harvest() {
@@ -1313,7 +1465,7 @@ void DepthReprojector::fail(const char* why) {
     m_status = why;
     if (m_last_fail_logged != why) {
         m_last_fail_logged = why;
-        log_message(LogLevel::WARN, "[Flat3D][framegen] warped-eye depth: %s", why);
+        log_message(LogLevel::WARN, "[Flat3D][framegen] depth reprojection: %s", why);
     }
 }
 
@@ -1370,7 +1522,7 @@ bool DepthReprojector::init(ID3D12Device* device) {
         Microsoft::WRL::ComPtr<ID3DBlob> cs{}, err{};
         if (FAILED(D3DCompile(g_reproject_hlsl, strlen(g_reproject_hlsl), "flat3d_framegen_reproject", nullptr, nullptr,
                               entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err))) {
-            log_message(LogLevel::ERR, "[Flat3D][framegen] warped-eye depth shader %s compile failed: %s", entry,
+            log_message(LogLevel::ERR, "[Flat3D][framegen] depth reprojection shader %s compile failed: %s", entry,
                         err != nullptr ? (const char*)err->GetBufferPointer() : "?");
             return false;
         }
@@ -1392,14 +1544,15 @@ bool DepthReprojector::init(ID3D12Device* device) {
         fail("descriptor heap creation failed");
         return false;
     }
-    m_heap->SetName(L"Flat3D FrameGen warped-eye depth heap");
+    m_heap->SetName(L"Flat3D FrameGen reprojected depth heap");
     m_descriptor_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
     m_device = device;
     m_ready = true;
     m_status = "ready";
-    log_message(LogLevel::INFO, "[Flat3D][framegen] warped-eye depth pass ready (AFW: rendered eye's depth "
-                                "reprojected into the warped eye, holes from the farther neighbour)");
+    log_message(LogLevel::INFO, "[Flat3D][framegen] depth reprojection pass ready (one eye's depth reprojected into the "
+                                "other eye's view - AFW warped eye, Native Stereo Fix left eye - holes from the farther "
+                                "neighbour)");
     return true;
 }
 
@@ -1449,9 +1602,9 @@ bool DepthReprojector::ensure_textures(uint32_t w, uint32_t h) {
     bury(m_out);
     m_w = m_h = 0;
     m_splat = make_texture(m_device, w, h, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"Flat3D FrameGen warped-eye depth splat");
+                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"Flat3D FrameGen reprojected depth splat");
     m_out = make_texture(m_device, w, h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"Flat3D FrameGen warped-eye depth");
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"Flat3D FrameGen reprojected depth");
     if (m_splat == nullptr || m_out == nullptr) {
         m_splat.Reset();
         m_out.Reset();
@@ -1482,21 +1635,21 @@ bool DepthReprojector::reproject(ID3D12GraphicsCommandList* cmd, uint32_t frame,
 
     CameraRecord src{}, dst{};
     if (!camera_ring().find(frame, src_eye, src)) {
-        fail("no camera record of the rendered eye for the frame");
+        fail("no camera record of the source eye (AFW: rendered, NSF: right) for the frame");
         return false;
     }
     if (!camera_ring().find(frame, dst_eye, dst)) {
-        fail("no camera record of the warped eye for the frame");
+        fail("no camera record of the target eye (AFW: warped, NSF: left) for the frame");
         return false;
     }
     if (!(src.near_m > 0.0f) || src.projection.m[0] == 0.0f || src.projection.m[5] == 0.0f) {
-        fail("rendered eye's camera record has no usable projection / near plane");
+        fail("source eye's camera record has no usable projection / near plane");
         return false;
     }
 
     M4d dst_world_to_view{};
     if (!inverse(to_d(dst.view_to_world), dst_world_to_view)) {
-        fail("warped eye's camera matrix is singular");
+        fail("target eye's camera matrix is singular");
         return false;
     }
     const M4d reproj = mul(to_d(dst.projection), mul(dst_world_to_view, to_d(src.view_to_world)));

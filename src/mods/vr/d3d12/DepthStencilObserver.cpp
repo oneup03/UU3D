@@ -36,7 +36,7 @@ constexpr auto CAPTURED_DEPTH_SHADER_READ =
 // UE commonly finishes depth in more than one write pass (prepass + base pass).
 // Each opening-window capture is a full depth copy, so bound the refreshes
 // between consumer re-arms; the last one before Present wins.
-constexpr uint32_t CAPTURE_OPENING_BUDGET_PER_FRAME = 4;
+constexpr uint32_t CAPTURE_OPENING_BUDGET_PER_FRAME = d3d12::DepthStencilCaptureObserver::kOpeningCapturesPerFrame;
 } // namespace
 
 namespace d3d12 {

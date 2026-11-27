@@ -4197,7 +4197,8 @@ VR::Flat3DFrameGenBlock VR::flat3d_framegen_block() const {
 
     // Native cadence, measured at runtime: a game whose skipped ticks / draws do
     // not present has no present-only frame (session latch), and under the
-    // Native Stereo Fix the left eye's depth must be obtainable.
+    // Native Stereo Fix the eyes' depth must be obtainable (it is whenever the
+    // right eye's depth, the source's depth at Present, is there).
     if (is_flat3d_framegen_native_cadence()) {
         if (m_fg_native_no_present.load(std::memory_order_acquire)) {
             return FG_NO_PRESENT_ON_SKIP;
@@ -4289,13 +4290,11 @@ VR::Flat3DFrameGenBlock VR::flat3d_framegen_block_before_game() const {
         return FG_EXTREME_COMPAT;
     }
 
-    // Native Stereo Fix: the pooled depth at Present is the right eye (the
-    // capture pass renders last); the left eye's depth exists only between the
-    // two scene passes, and only the DSV Observer captures it there.
-    if (is_native_stereo_fix_enabled() && flat3d_depth_source() != FLAT3D_DEPTH_DSV_OBSERVER) {
-        return FG_NSF_DEPTH_SOURCE;
-    }
-
+    // The Native Stereo Fix arms with any depth source: every source holds the
+    // right eye's depth at Present, and the left eye's is a copy of the first
+    // scene pass where the source has one (DSV Observer split, DLSS Depth pair)
+    // or else reprojected from the right eye's (flat3d_framegen_block measures
+    // whether the right eye's depth is there: FG_NSF_LEFT_DEPTH).
     return FG_ARMED;
 }
 
@@ -4321,31 +4320,56 @@ std::string VR::flat3d_framegen_status_reason() const {
     case FG_METHOD_NATIVE:
         return "Not supported with this rendering method.";
     case FG_METHOD_AFW:
-        return "Not supported with Alternate Frame Warping yet - Native Stereo, Synchronized Sequential and "
-               "Alternating/AFR only for now.";
+        return "Frame generation on Alternate Frame Warping is experimental and off. Tick \"Frame Gen on AFW "
+               "(Experimental)\" under Frame Generation to try it. Recommended instead: Rendering Method = "
+               "Alternating/AFR + Frame Generation (each eye is rendered every second frame you see instead of "
+               "every fourth).";
     case FG_NO_PRESENT_ON_SKIP:
         return "This game does not present on skipped frames - use Synced Sequential or AFR";
-    case FG_NSF_DEPTH_SOURCE:
-        return "Native Stereo Fix needs Depth Source = DSV Observer: the depth left at Present is the right eye's, "
-               "and only the DSV Observer captures the left eye's between the two scene passes.";
+    case FG_NSF_DEPTH_SOURCE: // no longer returned (any depth source arms)
+        return "Off - Native Stereo Fix: no usable depth source.";
     case FG_NSF_LEFT_DEPTH: {
-        const auto windows = m_fg_nsf_windows.load(std::memory_order_relaxed);
+        const auto detail = m_fg_nsf_windows.load(std::memory_order_relaxed);
+        const auto eye = m_fg_nsf_eye_extent.load(std::memory_order_relaxed);
+        const std::string count = std::to_string(detail);
         switch ((Flat3DNsfLeftDepth)m_fg_nsf_left_depth.load(std::memory_order_relaxed)) {
-        case Flat3DNsfLeftDepth::NO_CAPTURE:
-            return "Off - Native Stereo Fix: the DSV Observer has not captured any scene depth, so the left eye's "
-                   "depth cannot be obtained.";
-        case Flat3DNsfLeftDepth::PREVIOUS_FRAME_ONLY:
+        case Flat3DNsfLeftDepth::DSV_NO_CAPTURE:
+            return "Off - Native Stereo Fix: the DSV Observer has captured no scene depth. It only captures depth at the "
+                   "display resolution (or half its width); a game that renders its depth below that (DLSS, TSR, FSR, "
+                   "a screen percentage under 100) gives it nothing. Use Depth Source = DLSS Depth or Engine Pool.";
+        case Flat3DNsfLeftDepth::DSV_BELOW_DISPLAY:
+            return "Off - Native Stereo Fix: the DSV Observer has captured no scene depth because this game renders its "
+                   "depth below display resolution (DLSS depth " + std::to_string(detail >> 16) + "x" +
+                   std::to_string(detail & 0xffffu) + ", eye " + std::to_string(eye >> 16) + "x" +
+                   std::to_string(eye & 0xffffu) + ") and the observer only captures display-resolution depth. Use "
+                   "Depth Source = DLSS Depth or Engine Pool.";
+        case Flat3DNsfLeftDepth::DSV_PREVIOUS_FRAME:
             return "Off - Native Stereo Fix: the DSV Observer only sees the previous frame's depth in this title (no "
-                   "same-frame depth windows), so the left eye's depth between the two passes cannot be captured.";
-        case Flat3DNsfLeftDepth::ODD_WINDOWS:
-            return "Off - Native Stereo Fix: " + std::to_string(windows) +
-                   " same-frame depth windows per frame, an odd count - the two scene passes cannot be told apart, "
-                   "so the left eye's depth cannot be captured.";
-        case Flat3DNsfLeftDepth::UNSTABLE:
-            return "Off - Native Stereo Fix: the number of depth windows changes from frame to frame (" +
-                   std::to_string(windows) + " last) - the left eye's depth cannot be split from the right eye's.";
+                   "same-frame depth windows). Use Depth Source = DLSS Depth or Engine Pool.";
+        case Flat3DNsfLeftDepth::DSV_WINDOWS:
+            return "Off - Native Stereo Fix: " + count + " same-frame depth windows per frame - more than the DSV "
+                   "Observer captures, and they do not split evenly between the two scene passes, so its depth may "
+                   "be the left eye's. Use Depth Source = DLSS Depth or Engine Pool.";
+        case Flat3DNsfLeftDepth::DSV_STALE:
+            return "Off - Native Stereo Fix: the DSV Observer stopped capturing scene depth (none for 3 s). Use Depth "
+                   "Source = DLSS Depth or Engine Pool if this stays.";
+        case Flat3DNsfLeftDepth::DLSS_NO_INPUT:
+            return "Off - Native Stereo Fix: DLSS Depth has no DLSS input - turn DLSS on in the game, or use Depth "
+                   "Source = Engine Pool.";
+        case Flat3DNsfLeftDepth::DLSS_STALE:
+            return "Off - Native Stereo Fix: DLSS has not run for 3 s (menu or loading screen?) - DLSS Depth has no "
+                   "depth for the frames shown. Waiting for DLSS; Engine Pool works without it.";
+        case Flat3DNsfLeftDepth::DLSS_ONE_PASS:
+            return "Off - Native Stereo Fix: DLSS ran " + count + " time(s) per frame - only one of the two scene "
+                   "passes uses it, so its depth cannot be assigned to an eye. Use Depth Source = Engine Pool.";
+        case Flat3DNsfLeftDepth::POOL_MISSING:
+            return "Off - Native Stereo Fix: Engine Pool has not found SceneDepthZ (for 3 s). Try Depth Source = DLSS "
+                   "Depth or DSV Observer.";
+        case Flat3DNsfLeftDepth::PER_DRAW_MISSING:
+            return "Off - Native Stereo Fix: Per-Draw Capture has no draw-attributed scene depth (it cannot see depth "
+                   "created before UU3D loaded). Use Depth Source = Engine Pool or DLSS Depth.";
         default:
-            return "Off - Native Stereo Fix: the left eye's depth cannot be obtained.";
+            return "Off - Native Stereo Fix: the right eye's depth is missing, so neither eye has depth.";
         }
     }
     case FG_AFW_WARMUP:
@@ -4600,6 +4624,31 @@ void VR::flat3d_framegen_neutralise_game_framegen() {
     }
 }
 
+// Frame Gen on AFW (Experimental) is drawn right under the Frame Generation
+// checkbox while it matters (AFW + Frame Generation ticked), else in the
+// advanced view only. One control, one config key.
+bool VR::flat3d_framegen_afw_option_here() const {
+    return m_rendering_method->value() == RenderingMethod::ALTERNATE_FRAMEWARP && m_flat3d_framegen->value();
+}
+
+void VR::draw_flat3d_framegen_afw_option() {
+    if (!flat3d_framegen_afw_option_here() && !g_framework->is_advanced_view_enabled()) {
+        return;
+    }
+    m_flat3d_framegen_afw_experimental->draw("Frame Gen on AFW (Experimental)");
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(
+            "EXPERIMENTAL. Frame Generation on top of Alternate Frame Warping (needs Frame\n"
+            "Generation on, DX12, the real PDAFWPlugin.dll). The game skips every other tick\n"
+            "or draw (Synced Sequential Method picks which): each engine frame renders one\n"
+            "eye and warps the other, and FSR interpolates both eyes in between. Each eye is\n"
+            "rendered only once per four shown frames, and each eye alternates rendered and\n"
+            "warped images, so expect shimmer, warp holes and view-dependent mismatches in\n"
+            "motion. Arms only once AFW is engaged; a warp miss drops back to plain AFW.\n"
+            "Alternating/AFR + Frame Generation is the recommended alternative.");
+    }
+}
+
 void VR::on_draw_sidebar_flat3d() {
     auto flat3d = get_flat3d_runtime();
     const bool active = is_using_flat3d();
@@ -4724,12 +4773,21 @@ void VR::on_draw_sidebar_flat3d() {
                               "one engine frame late. Native Stereo (incl. Native Stereo Fix): the game\n"
                               "skips every other tick or draw (Synced Sequential Method picks which) and\n"
                               "the presents alternate between a generated pair and the real one, one\n"
-                              "engine frame late. AFW: experimental only (Advanced). DX12 only.\n"
+                              "engine frame late. AFW: experimental (Frame Gen on AFW). DX12 only.\n"
                               "Moving objects use the game's DLSS or UE velocity motion vectors\n"
                               "(AFR / Synced: while the Ghosting Fix is active), camera motion\n"
                               "otherwise. The game's own frame generation is switched off while\n"
                               "this runs. VSync Override keeps its meaning: No-Tear Fast caps the\n"
                               "game at 1x refresh (Native: interval 1).");
+        }
+
+        // Frame Gen on AFW (Experimental): right under the checkbox while the
+        // method is AFW and Frame Generation is ticked (the status reason names
+        // it), otherwise only in the advanced view (Advanced section below).
+        if (flat3d_framegen_afw_option_here()) {
+            ImGui::Indent();
+            draw_flat3d_framegen_afw_option();
+            ImGui::Unindent();
         }
 
         if (const auto reason = flat3d_framegen_status_reason(); !reason.empty()) {
@@ -4743,8 +4801,10 @@ void VR::on_draw_sidebar_flat3d() {
             const auto st = m_d3d12.get_flat3d_framegen_status();
             const std::string state = "State: " + (st.state.empty() ? std::string{"starting"} : st.state);
             text_disabled_wrapped(state.c_str());
-            ImGui::TextDisabled("FSR %s | depth: %s", st.provider.empty() ? "?" : st.provider.c_str(),
-                                st.depth.empty() ? "?" : st.depth.c_str());
+            // Wrapped: under the Native Stereo Fix the line names both eyes' depth.
+            const std::string depth_line = "FSR " + (st.provider.empty() ? std::string{"?"} : st.provider) +
+                                           " | depth: " + (st.depth.empty() ? std::string{"?"} : st.depth);
+            text_disabled_wrapped(depth_line.c_str());
             ImGui::TextDisabled("Motion vectors: %s", st.mv.empty() ? "?" : st.mv.c_str());
             if (!st.mv_note.empty()) {
                 text_disabled_wrapped(st.mv_note.c_str());
@@ -5428,28 +5488,20 @@ void VR::on_draw_sidebar_flat3d() {
                     "Leave off.");
             }
         }
-        if (m_flat3d_framegen_afw_experimental->should_draw_option()) {
-            m_flat3d_framegen_afw_experimental->draw("Frame Gen on AFW (Experimental)");
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip(
-                    "EXPERIMENTAL. Frame Generation on top of Alternate Frame Warping (needs Frame\n"
-                    "Generation on, DX12, the real PDAFWPlugin.dll). The game skips every other tick\n"
-                    "or draw (Synced Sequential Method picks which): each engine frame renders one\n"
-                    "eye and warps the other, and FSR interpolates both eyes in between. Each eye is\n"
-                    "rendered only once per four shown frames, and each eye alternates rendered and\n"
-                    "warped images, so expect shimmer, warp holes and view-dependent mismatches in\n"
-                    "motion. Arms only once AFW is engaged; a warp miss drops back to plain AFW.\n"
-                    "AFR + Frame Generation is the recommended alternative. Leave off.");
-            }
+        // The same control as under Frame Generation (drawn there instead while
+        // the method is AFW and Frame Generation is ticked).
+        if (!flat3d_framegen_afw_option_here()) {
+            draw_flat3d_framegen_afw_option();
         }
         if (m_flat3d_framegen_nsf_left_probe->should_draw_option()) {
             m_flat3d_framegen_nsf_left_probe->draw("Frame Gen NSF Left Depth Probe");
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip(
-                    "Debug, Native Stereo Fix + Frame Generation + DSV Observer depth.\n"
-                    "The crosshair / auto-convergence depth readback samples the LEFT eye's\n"
-                    "depth copy (taken between the two scene passes) instead of the right\n"
-                    "eye's. With the reticle on a near object, the [Flat3D][depth-sample] line\n"
+                    "Debug, Native Stereo Fix + Frame Generation, Depth Source = DSV Observer\n"
+                    "or DLSS Depth. The crosshair / auto-convergence depth readback samples\n"
+                    "the LEFT eye's depth copy (the DSV Observer's first-pass copy, or the\n"
+                    "first of the frame's two DLSS evaluates) instead of the right eye's.\n"
+                    "With the reticle on a near object, the [Flat3D][depth-sample] line\n"
                     "should show eye=L and the near depth under probe aim= (not mirror=).\n"
                     "Leave off.");
             }

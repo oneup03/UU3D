@@ -190,6 +190,44 @@ struct Flat3DCompositorD3D12::FrameGen {
     uint32_t afw_warp_miss{0};
     uint32_t afw_no_records{0};
     uint32_t afw_reproj_fail{0};
+    // Native Stereo Fix: the left eye's depth of the last scene-fresh present
+    // with inputs (framegen::NsfLeftDepth), fresh presents per kind in the same
+    // 5 s window, left-eye reprojections that failed, and the kind / reason last
+    // logged (a change logs one line, at most every 2 s).
+    framegen::NsfLeftDepth nsf_left{framegen::NsfLeftDepth::NONE};
+    uint32_t nsf_left_n[4]{};
+    uint32_t nsf_reproj_fail{0};
+    framegen::NsfLeftDepth nsf_left_logged{framegen::NsfLeftDepth::NONE};
+    const char* nsf_why_logged{nullptr};
+    std::chrono::steady_clock::time_point nsf_left_logged_at{};
+    framegen::NsfLeftDepth nsf_left_published{framegen::NsfLeftDepth::NONE};
+    const char* nsf_why_published{nullptr};
+
+    static const char* nsf_left_tag(framegen::NsfLeftDepth k) {
+        switch (k) {
+        case framegen::NsfLeftDepth::DSV_SPLIT:
+            return "dsv-split";
+        case framegen::NsfLeftDepth::DLSS_PAIR:
+            return "dlss-pair";
+        case framegen::NsfLeftDepth::REPROJECTED:
+            return "reproj";
+        default:
+            return "none";
+        }
+    }
+
+    static const char* nsf_left_text(framegen::NsfLeftDepth k) {
+        switch (k) {
+        case framegen::NsfLeftDepth::DSV_SPLIT:
+            return "the DSV Observer's copy of the first scene pass";
+        case framegen::NsfLeftDepth::DLSS_PAIR:
+            return "the first of the frame's two DLSS evaluates";
+        case framegen::NsfLeftDepth::REPROJECTED:
+            return "the right eye's depth reprojected into the left eye's view";
+        default:
+            return "not decided yet (needs the right eye's depth and both camera records)";
+        }
+    }
 
     // Motion vector tier of each eye's last dispatch (0xff = none yet), the
     // census key last logged per eye, and why the higher tiers were not used
@@ -1950,6 +1988,7 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         const auto serial = framegen::present_serial();
         framegen::dlss_mv_ring().trim(serial);
         framegen::velocity_ring().trim(serial);
+        framegen::dlss_depth_pairs().trim(serial);
     }
 
     ++m_frame;
@@ -2295,20 +2334,26 @@ bool Flat3DCompositorD3D12::framegen_begin(const FrameGenInput* in, uint32_t slo
 
     fg.backend.set_debug_view(in->debug_view);
 
-    // AFW (experimental) only: the warped-eye depth pass. A failure is not fatal
-    // for the other methods; the AFW path then reports the missing input.
-    if (in->afw && !fg.reprojector.ready() && !fg.reprojector.init(m_device)) {
+    // AFW (experimental) and the Native Stereo Fix: the depth reprojection pass
+    // (AFW: the warped eye's depth; NSF: the left eye's when no copy of the first
+    // scene pass exists). A failure is not fatal for the other methods; AFW then
+    // reports the missing input, NSF too unless a first-pass copy is offered.
+    if ((in->afw || in->nsf) && !fg.reprojector.ready() && !fg.reprojector.init(m_device)) {
         static bool s_warned = false;
         if (!s_warned) {
             s_warned = true;
-            spdlog::warn("[Flat3D][framegen] warped-eye depth pass unavailable: {} - AFW frame generation cannot "
-                         "dispatch", fg.reprojector.status());
+            spdlog::warn("[Flat3D][framegen] depth reprojection pass unavailable: {} - AFW frame generation, and Native "
+                         "Stereo Fix frame generation without a first-pass depth copy, cannot dispatch",
+                         fg.reprojector.status());
         }
     }
 
     if (!fg.active) {
         fg.active = true;
         fg.last_shown_generated = false;
+        fg.nsf_left = framegen::NsfLeftDepth::NONE;
+        fg.nsf_left_logged = framegen::NsfLeftDepth::NONE;
+        fg.nsf_why_logged = nullptr;
         fg.state = FrameGen::State::PROVING;
         fg.scheduler.request_reset();
         {
@@ -2713,6 +2758,18 @@ void framegen_native_depth_rect(const D3D12_RESOURCE_DESC& dd, const uint32_t (&
     }
 }
 
+// Native Stereo Fix: one view's depth (single width). A view rectangle the
+// source reported (DLSS input depth subrect) when it fits, the whole texture
+// otherwise.
+void framegen_fit_view_rect(const D3D12_RESOURCE_DESC& dd, const uint32_t (&rect)[4], framegen::DepthSource& ds) {
+    if (rect[2] != 0 && rect[3] != 0 && (uint64_t)rect[0] + rect[2] <= dd.Width && rect[1] + rect[3] <= dd.Height) {
+        ds.x = rect[0];
+        ds.y = rect[1];
+        ds.w = rect[2];
+        ds.h = rect[3];
+    }
+}
+
 // Whether a depth source is double-wide shaped for the eye size (Native needs
 // one that holds both views, or one depth per eye).
 bool framegen_depth_is_double_wide(const D3D12_RESOURCE_DESC& dd, uint32_t eye_w, uint32_t eye_h) {
@@ -2761,8 +2818,12 @@ uint32_t Flat3DCompositorD3D12::framegen_present_native(ID3D12GraphicsCommandLis
     }
 
     // 2. Inputs of both eyes for this frame (the skip's health): draw records,
-    // trusted depth (NSF: both passes' captures), camera records of both eyes.
+    // trusted depth, camera records of both eyes. NSF: `depth` is the right
+    // eye's; the left eye's is the offered first-pass copy or, failing that, the
+    // right eye's reprojected into the left eye's view (pick_nsf_left_depth).
     bool inputs_ok = false;
+    bool depth_missing = false;
+    framegen::NsfLeftDepth nsf_left = framegen::NsfLeftDepth::NONE;
     if (fresh) {
         const char* missing = "";
         framegen::CameraRecord cam{};
@@ -2772,17 +2833,50 @@ uint32_t Flat3DCompositorD3D12::framegen_present_native(ID3D12GraphicsCommandLis
             missing = "the right eye's scene-capture target is missing (Native Stereo Fix)";
         } else if (in.depth == nullptr || !in.depth_trusted) {
             missing = in.depth_name;
-        } else if (in.nsf && (in.depth_left == nullptr || !in.depth_left_trusted)) {
-            missing = "no left-eye depth capture for this frame (Native Stereo Fix)";
+            depth_missing = true;
         } else if (!in.nsf && !framegen_depth_is_double_wide(in.depth->GetDesc(), m_eye_w, m_eye_h) &&
                    in.depth_rect_eye[1][2] == 0) {
             missing = "the depth source holds one view only (not double-wide)";
         } else if (!framegen::camera_ring().find(frame, 0, cam) || !framegen::camera_ring().find(frame, 1, cam)) {
             missing = "no camera record of both eyes for this frame";
+        } else if (in.nsf) {
+            framegen::NsfLeftDepthInput li{};
+            li.right_ok = true;
+            li.dsv_split_ok = in.nsf_left_offer == framegen::NsfLeftDepth::DSV_SPLIT && in.depth_left != nullptr;
+            li.dlss_pair_ok = in.nsf_left_offer == framegen::NsfLeftDepth::DLSS_PAIR && in.depth_left != nullptr;
+            li.reproject_ok = fg.reprojector.ready();
+            nsf_left = framegen::pick_nsf_left_depth(li);
+            if (nsf_left == framegen::NsfLeftDepth::NONE) {
+                missing = "no left-eye depth: no copy of the first scene pass, and the depth reprojection pass is "
+                          "unavailable (see log)";
+                depth_missing = true;
+            } else {
+                inputs_ok = true;
+            }
         } else {
             inputs_ok = true;
         }
         fg.native_missing = missing;
+
+        // NSF: which left-eye depth this frame uses (one log line per change,
+        // at most every 2 s; the 5 s line counts them).
+        if (in.nsf && inputs_ok) {
+            fg.nsf_left = nsf_left;
+            ++fg.nsf_left_n[(int)nsf_left & 3];
+            const char* why = nsf_left == framegen::NsfLeftDepth::REPROJECTED ? in.nsf_left_why : "";
+            const auto now = std::chrono::steady_clock::now();
+            if ((nsf_left != fg.nsf_left_logged || why != fg.nsf_why_logged) &&
+                (fg.nsf_left_logged_at.time_since_epoch().count() == 0 ||
+                 now - fg.nsf_left_logged_at >= std::chrono::seconds(2))) {
+                fg.nsf_left_logged = nsf_left;
+                fg.nsf_why_logged = why;
+                fg.nsf_left_logged_at = now;
+                spdlog::info("[Flat3D][framegen] NSF depth: right eye = {}; left eye = {}{}{} (dlss_evaluates={} "
+                             "dsv_windows={})",
+                             in.depth_name, FrameGen::nsf_left_text(nsf_left), why[0] != '\0' ? " - " : "", why,
+                             in.nsf_dlss_evaluates, in.nsf_dsv_windows);
+            }
+        }
     }
 
     // 3. Schedule.
@@ -2803,7 +2897,7 @@ uint32_t Flat3DCompositorD3D12::framegen_present_native(ID3D12GraphicsCommandLis
     // A dispatch without its inputs must not run (the health above also stops
     // the skip after a while).
     if (d.dispatch != 0 && !inputs_ok) {
-        if (in.depth == nullptr || !in.depth_trusted || (in.nsf && !in.depth_left_trusted)) {
+        if (depth_missing) {
             ++fg.no_depth;
             fg.state = FrameGen::State::NO_DEPTH;
         } else {
@@ -2836,19 +2930,44 @@ uint32_t Flat3DCompositorD3D12::framegen_present_native(ID3D12GraphicsCommandLis
             cmd->EndQuery(fg.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
         }
 
-        for (int e = 0; e < 2 && !failed; ++e) {
+        // NSF: the right eye first - a reprojected left eye is built from its
+        // resolved depth.
+        const int order[2]{in.nsf ? 1 : 0, in.nsf ? 0 : 1};
+        bool right_resolved = false;
+        for (int k = 0; k < 2 && !failed; ++k) {
+            const int e = order[k];
             const uint8_t bit = (uint8_t)(1u << e);
             if ((d.dispatch & bit) == 0) {
                 continue;
             }
 
             framegen::DepthSource ds{};
-            const bool left_capture = in.nsf && e == 0;
-            ds.texture = left_capture ? in.depth_left : in.depth;
-            ds.state = left_capture ? in.depth_left_state : in.depth_state;
+            ds.texture = in.depth;
+            ds.state = in.depth_state;
             ds.reversed_z = true;
             if (!in.nsf) {
                 framegen_native_depth_rect(in.depth->GetDesc(), in.depth_rect_eye[e], e, m_eye_w, m_eye_h, ds);
+            } else if (e == 1) {
+                framegen_fit_view_rect(in.depth->GetDesc(), in.depth_rect_eye[1], ds);
+            } else if (nsf_left == framegen::NsfLeftDepth::REPROJECTED) {
+                // The right eye's normalised depth (resolved above) in the left eye's view.
+                constexpr auto kNpsr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                ID3D12Resource* const right_depth = right_resolved ? fg.resolver.depth_texture(1) : nullptr;
+                if (right_depth == nullptr ||
+                    !fg.reprojector.reproject(cmd, frame, 1, 0, right_depth, kNpsr, m_eye_w, m_eye_h)) {
+                    ++fg.nsf_reproj_fail;
+                    ++fg.dispatch_fail;
+                    fg.state = FrameGen::State::DISPATCH_FAIL;
+                    failed = true;
+                    break;
+                }
+                ds.texture = fg.reprojector.output();
+                ds.state = kNpsr;
+            } else {
+                // The offered copy of the first scene pass (DSV split / DLSS pair).
+                ds.texture = in.depth_left;
+                ds.state = in.depth_left_state;
+                framegen_fit_view_rect(in.depth_left->GetDesc(), in.depth_left_rect, ds);
             }
 
             // Motion vectors of this eye's view (DLSS per view > UE velocity half >
@@ -2869,6 +2988,7 @@ uint32_t Flat3DCompositorD3D12::framegen_present_native(ID3D12GraphicsCommandLis
                 failed = true;
                 break;
             }
+            right_resolved = right_resolved || e == 1;
 
             const uint8_t tier = (uint8_t)inputs.tier;
             const bool tier_restart = fg.eye_tier[e] != 0xff && fg.eye_tier[e] != tier && (d.reset & bit) == 0;
@@ -3297,7 +3417,12 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         fg.logged_state = fg.state;
         fg.last_state_log = now;
         status_dirty = true;
-        spdlog::info("[Flat3D][framegen] state: {} (depth={})", FrameGen::state_text(fg.state), in.depth_tag);
+        if (in.nsf) {
+            spdlog::info("[Flat3D][framegen] state: {} (depth={} ldepth={})", FrameGen::state_text(fg.state),
+                         in.depth_tag, FrameGen::nsf_left_tag(fg.nsf_left));
+        } else {
+            spdlog::info("[Flat3D][framegen] state: {} (depth={})", FrameGen::state_text(fg.state), in.depth_tag);
+        }
     }
 
     if (now - fg.window_start >= std::chrono::seconds(5)) {
@@ -3318,6 +3443,21 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                          "mem_mb={}",
                          in.method, fg.shown_gen, fg.shown_real, st.idle, st.resets, st.chain_breaks, in.depth_tag,
                          in.depth_tag, st.warp_breaks, FrameGen::tier_tag(fg.eye_tier[0]),
+                         FrameGen::tier_tag(fg.eye_tier[1]), tier_n(framegen::MotionTier::DLSS_INPUTS),
+                         tier_n(framegen::MotionTier::UE_VELOCITY), tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms,
+                         mem >> 20);
+        } else if (in.nsf) {
+            // Native Stereo Fix: depth = the right eye's source, ldepth = the
+            // left eye's depth of the last fresh frame, ldepth_n = fresh frames
+            // per left-eye depth in the window.
+            spdlog::info("[Flat3D][framegen] method={} gen={} real={} idle={} resets={} chain_breaks={} depth={} "
+                         "ldepth={} ldepth_n=split:{},pair:{},reproj:{} mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} "
+                         "disp_ms={:.2f} mem_mb={}",
+                         in.method, fg.shown_gen, fg.shown_real, st.idle, st.resets, st.chain_breaks, in.depth_tag,
+                         FrameGen::nsf_left_tag(fg.nsf_left),
+                         fg.nsf_left_n[(int)framegen::NsfLeftDepth::DSV_SPLIT],
+                         fg.nsf_left_n[(int)framegen::NsfLeftDepth::DLSS_PAIR],
+                         fg.nsf_left_n[(int)framegen::NsfLeftDepth::REPROJECTED], FrameGen::tier_tag(fg.eye_tier[0]),
                          FrameGen::tier_tag(fg.eye_tier[1]), tier_n(framegen::MotionTier::DLSS_INPUTS),
                          tier_n(framegen::MotionTier::UE_VELOCITY), tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms,
                          mem >> 20);
@@ -3347,6 +3487,20 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                          fg.native_fresh, fg.native_po, fg.native_no_records, fg.native_held_ui,
                          in.cadence_on ? "on" : "off", fg.native_health.ready() ? "yes" : "no",
                          fg.native_health.need(), fg.native_missing[0] != '\0' ? fg.native_missing : "-");
+        }
+
+        // Native Stereo Fix: where the left eye's depth came from (fresh frames
+        // with inputs, per kind), failed left-eye reprojections, and the counts
+        // behind the exact first-pass copies (DLSS evaluates of the last frame,
+        // DSV depth windows).
+        if (in.nsf && fg.native_fresh != 0) {
+            spdlog::info("[Flat3D][nsf-fg] left_depth={} split={} pair={} reproj={} reproj_fail={} dlss_evaluates={} "
+                         "dsv_windows={} no_copy_because={}",
+                         FrameGen::nsf_left_tag(fg.nsf_left), fg.nsf_left_n[(int)framegen::NsfLeftDepth::DSV_SPLIT],
+                         fg.nsf_left_n[(int)framegen::NsfLeftDepth::DLSS_PAIR],
+                         fg.nsf_left_n[(int)framegen::NsfLeftDepth::REPROJECTED], fg.nsf_reproj_fail,
+                         in.nsf_dlss_evaluates, in.nsf_dsv_windows,
+                         in.nsf_left_why[0] != '\0' ? in.nsf_left_why : "-");
         }
 
         // AFW cadence (experimental): the same alternation plus the warp. Each
@@ -3402,6 +3556,8 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         fg.afw_warp_miss = 0;
         fg.afw_no_records = 0;
         fg.afw_reproj_fail = 0;
+        memset(fg.nsf_left_n, 0, sizeof(fg.nsf_left_n));
+        fg.nsf_reproj_fail = 0;
         memset(fg.tier_count, 0, sizeof(fg.tier_count));
         fg.disp_ms_sum = 0.0;
         fg.disp_samples = 0;
@@ -3409,11 +3565,14 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
     }
 
     // Motion vector tiers per eye (UI), and why the higher tiers were not used.
-    status_dirty = status_dirty || fg.eye_tier[0] != fg.published_tier[0] || fg.eye_tier[1] != fg.published_tier[1];
+    status_dirty = status_dirty || fg.eye_tier[0] != fg.published_tier[0] || fg.eye_tier[1] != fg.published_tier[1] ||
+                   fg.nsf_left != fg.nsf_left_published || in.nsf_left_why != fg.nsf_why_published;
     if (status_dirty || m_fg_status.active != fg.active) {
         std::scoped_lock lock{m_fg_status_mtx};
         fg.published_tier[0] = fg.eye_tier[0];
         fg.published_tier[1] = fg.eye_tier[1];
+        fg.nsf_left_published = fg.nsf_left;
+        fg.nsf_why_published = in.nsf_left_why;
         m_fg_status.active = fg.active;
         m_fg_status.state = FrameGen::state_text(fg.active ? fg.state : FrameGen::State::OFF);
         if (fg.active && fg.state == FrameGen::State::NATIVE_WAIT && fg.native_missing[0] != '\0') {
@@ -3422,6 +3581,13 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         m_fg_status.depth = in.depth_name;
         if (in.afw) {
             m_fg_status.depth += " (warped eye: reprojected from the rendered eye)";
+        } else if (in.nsf) {
+            // The right eye's source, then where the left eye's depth comes from
+            // (and why there is no exact copy of the first pass when reprojected).
+            m_fg_status.depth += std::string{" | left eye: "} + FrameGen::nsf_left_text(fg.nsf_left);
+            if (fg.nsf_left == framegen::NsfLeftDepth::REPROJECTED && in.nsf_left_why[0] != '\0') {
+                m_fg_status.depth += std::string{" ("} + in.nsf_left_why + ")";
+            }
         }
         m_fg_status.mv = std::string{"L: "} + FrameGen::tier_text(fg.eye_tier[0]) + ", R: " +
                          FrameGen::tier_text(fg.eye_tier[1]);
