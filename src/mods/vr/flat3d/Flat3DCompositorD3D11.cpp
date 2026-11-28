@@ -657,7 +657,8 @@ bool Flat3DCompositorD3D11::composite(ID3D11DeviceContext* context,
 
                 if (device != nullptr && SUCCEEDED(device->CreateShaderResourceView(scene_depth, &srv_desc, &m_hud_depth_srv))) {
                     m_hud_depth_src = scene_depth;
-                    m_hud_depth_uscale = sd_desc.Width >= m_eye_w * 2 ? 0.5f : 1.0f;
+                    m_hud_depth_uscale =
+                        depth_is_double_wide(sd_desc.Width, sd_desc.Height, m_eye_w, m_eye_h) ? 0.5f : 1.0f;
                 }
             }
         }
@@ -1571,8 +1572,10 @@ void Flat3DCompositorD3D11::sample_depth(ID3D11DeviceContext* context, ID3D11Tex
     const bool is_d32s8 = false;
 
     // SceneDepthZ under stereo is double-wide; use the left-eye half. If it
-    // isn't (single-wide), use the whole width.
-    const uint32_t eye_w = sd_desc.Width >= m_eye_w * 2 ? sd_desc.Width / 2 : sd_desc.Width;
+    // isn't (single-wide), use the whole width. Render-resolution depth keeps
+    // the double-wide shape at a smaller size.
+    const bool depth_dw = depth_is_double_wide(sd_desc.Width, sd_desc.Height, m_eye_w, m_eye_h);
+    const uint32_t eye_w = depth_dw ? sd_desc.Width / 2 : sd_desc.Width;
     const uint32_t eye_h = sd_desc.Height;
 
     // ROI: central 84% x 90%.
@@ -1673,7 +1676,7 @@ void Flat3DCompositorD3D11::sample_depth(ID3D11DeviceContext* context, ID3D11Tex
     m_depth_aim[write_slot].bias_px = params.scene_shift_px * aim_px_scale;
     m_depth_aim[write_slot].inv_conv_uu = params.hud_inv_conv_uu;
     m_depth_aim[write_slot].eye_w = (float)eye_w;
-    m_depth_aim[write_slot].dir = sampled_eye_dir(params, sd_desc.Width >= m_eye_w * 2);
+    m_depth_aim[write_slot].dir = sampled_eye_dir(params, depth_dw);
 
     // Extract the stripes through the SRV into the R32_FLOAT target, then copy
     // THAT - whole, single-sample, not a depth format - into the staging ring.

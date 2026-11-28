@@ -1061,7 +1061,7 @@ Flat3DCompositorD3D12::UiInputs Flat3DCompositorD3D12::bind_ui_inputs(ID3D12Grap
             m_have_depth_srv = true;
             // Double-wide depth: sample the LEFT view's half. kEngineSrcDepth
             // already includes PIXEL_SHADER_RESOURCE — no barrier needed.
-            const bool dw = sd_desc.Width >= (uint64_t)m_eye_w * 2;
+            const bool dw = depth_is_double_wide(sd_desc.Width, sd_desc.Height, m_eye_w, m_eye_h);
             m_hud_depth_uscale = dw ? 0.5f : 1.0f;
             // Which eye this buffer is, for the shader-side lateral correction.
             m_depth_sampled_dir = sampled_eye_dir(params, dw);
@@ -1831,7 +1831,9 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
                               sd_desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
 
         if (is_r32 || is_r24g8 || is_d32s8) {
-            const uint32_t d_eye_w = sd_desc.Width >= (uint64_t)m_eye_w * 2 ? (uint32_t)(sd_desc.Width / 2) : (uint32_t)sd_desc.Width;
+            // Render-resolution depth keeps the double-wide shape at a smaller size.
+            const bool depth_dw = depth_is_double_wide(sd_desc.Width, sd_desc.Height, m_eye_w, m_eye_h);
+            const uint32_t d_eye_w = depth_dw ? (uint32_t)(sd_desc.Width / 2) : (uint32_t)sd_desc.Width;
             const uint32_t d_eye_h = sd_desc.Height;
             const uint32_t roi_x0 = (uint32_t)(d_eye_w * 0.08f);
             const uint32_t roi_w = (uint32_t)(d_eye_w * 0.92f) - roi_x0;
@@ -1895,7 +1897,7 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
                 m_depth_aim[slot].bias_px = params.scene_shift_px * aim_px_scale;
                 m_depth_aim[slot].inv_conv_uu = params.hud_inv_conv_uu;
                 m_depth_aim[slot].eye_w = (float)d_eye_w;
-                m_depth_aim[slot].dir = sampled_eye_dir(params, sd_desc.Width >= (uint64_t)m_eye_w * 2);
+                m_depth_aim[slot].dir = sampled_eye_dir(params, depth_dw);
 
                 barrier(cmd, scene_depth, scene_depth_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
@@ -2391,10 +2393,7 @@ void framegen_depth_view_rect(const D3D12_RESOURCE_DESC& dd, const uint32_t (&re
         return;
     }
 
-    const double eye_aspect = eye_h != 0 ? (double)eye_w / (double)eye_h : 0.0;
-    const double aspect = dd.Height != 0 ? (double)dd.Width / (double)dd.Height : 0.0;
-    const bool double_wide = dd.Width >= (uint64_t)eye_w * 2 ||
-                             (eye_aspect > 0.0 && std::fabs(aspect - 2.0 * eye_aspect) <= 0.03 * 2.0 * eye_aspect);
+    const bool double_wide = depth_is_double_wide(dd.Width, dd.Height, eye_w, eye_h);
     if (double_wide) {
         ds.x = 0;
         ds.y = 0;
@@ -2745,10 +2744,7 @@ void framegen_native_depth_rect(const D3D12_RESOURCE_DESC& dd, const uint32_t (&
         return;
     }
 
-    const double eye_aspect = eye_h != 0 ? (double)eye_w / (double)eye_h : 0.0;
-    const double aspect = dd.Height != 0 ? (double)dd.Width / (double)dd.Height : 0.0;
-    const bool double_wide = dd.Width >= (uint64_t)eye_w * 2 ||
-                             (eye_aspect > 0.0 && std::fabs(aspect - 2.0 * eye_aspect) <= 0.03 * 2.0 * eye_aspect);
+    const bool double_wide = depth_is_double_wide(dd.Width, dd.Height, eye_w, eye_h);
     if (double_wide) {
         const uint32_t half = (uint32_t)(dd.Width / 2);
         ds.x = eye == 0 ? 0 : half;
@@ -2773,10 +2769,7 @@ void framegen_fit_view_rect(const D3D12_RESOURCE_DESC& dd, const uint32_t (&rect
 // Whether a depth source is double-wide shaped for the eye size (Native needs
 // one that holds both views, or one depth per eye).
 bool framegen_depth_is_double_wide(const D3D12_RESOURCE_DESC& dd, uint32_t eye_w, uint32_t eye_h) {
-    const double eye_aspect = eye_h != 0 ? (double)eye_w / (double)eye_h : 0.0;
-    const double aspect = dd.Height != 0 ? (double)dd.Width / (double)dd.Height : 0.0;
-    return dd.Width >= (uint64_t)eye_w * 2 ||
-           (eye_aspect > 0.0 && std::fabs(aspect - 2.0 * eye_aspect) <= 0.03 * 2.0 * eye_aspect);
+    return depth_is_double_wide(dd.Width, dd.Height, eye_w, eye_h);
 }
 } // namespace
 

@@ -893,6 +893,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/UpscaleHelper.hpp"
 	"src/mods/vr/d3d12/ComPtr.hpp"
 	"src/mods/vr/d3d12/CommandContext.hpp"
+	"src/mods/vr/d3d12/DepthShape.hpp"
 	"src/mods/vr/d3d12/DepthStencilObserver.hpp"
 	"src/mods/vr/d3d12/DirectXTK.hpp"
 	"src/mods/vr/d3d12/TextureContext.hpp"

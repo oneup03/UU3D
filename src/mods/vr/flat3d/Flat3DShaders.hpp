@@ -355,6 +355,22 @@ struct Flat3DDepthAim {
     }
 };
 
+// Whether a scene-depth buffer holds both views side by side (the left view in
+// its left half): at least twice the eye width, or twice the eye aspect - a
+// render-resolution depth (DLSS, TSR, FSR, a screen percentage) is narrower than
+// two eyes but keeps the double-wide shape. Same rule as frame generation's.
+inline bool depth_is_double_wide(uint64_t depth_w, uint64_t depth_h, uint64_t eye_w, uint64_t eye_h) {
+    if (depth_w >= eye_w * 2) {
+        return true;
+    }
+    if (eye_h == 0 || depth_h == 0 || eye_w == 0) {
+        return false;
+    }
+    const double two_eye_aspect = 2.0 * (double)eye_w / (double)eye_h;
+    const double diff = (double)depth_w / (double)depth_h - two_eye_aspect;
+    return (diff < 0.0 ? -diff : diff) <= 0.03 * two_eye_aspect;
+}
+
 // Which eye a bound scene-depth buffer belongs to, in the COMPOSITOR's per-eye
 // convention (+1 = left).
 //

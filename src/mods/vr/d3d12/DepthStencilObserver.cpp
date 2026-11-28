@@ -77,6 +77,12 @@ void DepthStencilCaptureObserver::reset() {
         m_depth_trace_summary = "waiting for a DSV candidate";
         m_depth_trace_expected_width = 0;
         m_depth_trace_expected_height = 0;
+        m_depth_trace_expected_eye_width = 0;
+        m_adoption = {};
+        m_adopted_shape = depth_shape::Shape::NONE;
+        m_adopted_width = 0;
+        m_adopted_height = 0;
+        m_shape_change_logs = 0;
         m_barrier_discovery_logged = false;
     }
     m_depth_trace_candidate.store(0, std::memory_order_release);
@@ -91,7 +97,7 @@ std::string DepthStencilCaptureObserver::depth_trace_summary() const {
     return m_depth_trace_summary;
 }
 
-void DepthStencilCaptureObserver::set_depth_trace_expected_extent(uint32_t width, uint32_t height) {
+void DepthStencilCaptureObserver::set_depth_trace_expected_extent(uint32_t width, uint32_t height, uint32_t eye_width) {
     if (width == 0 || height == 0) {
         return;
     }
@@ -99,12 +105,20 @@ void DepthStencilCaptureObserver::set_depth_trace_expected_extent(uint32_t width
     bool changed{};
     {
         std::scoped_lock _{m_trace_mutex};
-        if (m_depth_trace_expected_width == width && m_depth_trace_expected_height == height) {
+        if (m_depth_trace_expected_width == width && m_depth_trace_expected_height == height &&
+            m_depth_trace_expected_eye_width == eye_width) {
             return;
         }
 
         m_depth_trace_expected_width = width;
         m_depth_trace_expected_height = height;
+        m_depth_trace_expected_eye_width = eye_width;
+        // A new extent re-learns which shape (exact or render resolution) and
+        // which render-resolution size this game's scene depth has.
+        m_adoption = {};
+        m_adopted_shape = depth_shape::Shape::NONE;
+        m_adopted_width = 0;
+        m_adopted_height = 0;
         m_barrier_discovery_logged = false;
         refresh_depth_trace_candidate_locked();
         changed = true;
@@ -130,7 +144,10 @@ void DepthStencilCaptureObserver::set_depth_trace_expected_extent(uint32_t width
         // whether same-frame opening windows exist for this source.
         m_capture_opening_budget.store(0, std::memory_order_release);
         m_opening_capture_seen.store(false, std::memory_order_release);
-        SPDLOG_INFO("[DepthObserver][RDG trace] presentation source is {}x{}; accepting matching full-size or per-eye DSV depth", width, height);
+        SPDLOG_INFO("[DepthObserver][RDG trace] presentation source is {}x{} (eye width {}); accepting matching "
+                    "full-size or per-eye DSV depth, or the same shape at a render resolution (DLSS, TSR, FSR, "
+                    "screen percentage) when no display-size depth takes a depth window for {} frames",
+                    width, height, eye_width, depth_shape::AdoptionPolicy::kExactGraceFrames);
     }
 }
 
@@ -179,6 +196,10 @@ void DepthStencilCaptureObserver::request_ue5_rdg_depth_capture() {
             }
             const auto split = (m_tw_reference >= 2 && (m_tw_reference % 2) == 0) ? m_tw_reference / 2 : 0u;
             m_tw_split.store(split, std::memory_order_release);
+        }
+        {
+            std::scoped_lock _{m_trace_mutex};
+            m_adoption.end_frame();
         }
         m_ue5_rdg_depth_capture_requested.store(true, std::memory_order_release);
         m_capture_opening_budget.store(CAPTURE_OPENING_BUDGET_PER_FRAME, std::memory_order_release);
@@ -263,11 +284,12 @@ void DepthStencilCaptureObserver::refresh_depth_trace_candidate_locked() {
     enum class MatchKind : uint8_t {
         None,
         Fallback,
+        Scaled,
         Eye,
         Full,
     } match_kind{MatchKind::None};
     uint64_t fallback_area{};
-    const auto expected_eye_width = m_depth_trace_expected_width / 2;
+    uint64_t scaled_area{};
 
     for (const auto& [resource, candidate] : m_traced_depth_resources) {
         if (candidate.sample_count != 1 ||
@@ -275,7 +297,8 @@ void DepthStencilCaptureObserver::refresh_depth_trace_candidate_locked() {
             continue;
         }
 
-        if (candidate.width == m_depth_trace_expected_width && candidate.height == m_depth_trace_expected_height) {
+        const auto shape = classify_locked(candidate.width, candidate.height);
+        if (shape == depth_shape::Shape::FULL) {
             selected = resource;
             selected_candidate = &candidate;
             match_kind = MatchKind::Full;
@@ -285,8 +308,7 @@ void DepthStencilCaptureObserver::refresh_depth_trace_candidate_locked() {
         // UE5.4+ RDG commonly keeps SceneDepthZ as a two-slice texture array:
         // the scene colour is packed stereo, but each DSV is one eye wide.
         // That is the intended depth source, not an arbitrary fallback.
-        if (expected_eye_width != 0 && candidate.width == expected_eye_width &&
-            candidate.height == m_depth_trace_expected_height && candidate.array_size >= 1) {
+        if (shape == depth_shape::Shape::EYE && candidate.array_size >= 1) {
             if (match_kind != MatchKind::Eye || candidate.array_size > selected_candidate->array_size) {
                 selected = resource;
                 selected_candidate = &candidate;
@@ -296,6 +318,18 @@ void DepthStencilCaptureObserver::refresh_depth_trace_candidate_locked() {
         }
 
         const auto area = candidate.width * candidate.height;
+        // Render-resolution depth (the game upscales): the largest such shape.
+        // Its capture windows still go through the adoption policy.
+        if (depth_shape::is_scaled(shape)) {
+            if (match_kind < MatchKind::Scaled || (match_kind == MatchKind::Scaled && area > scaled_area)) {
+                scaled_area = area;
+                selected = resource;
+                selected_candidate = &candidate;
+                match_kind = MatchKind::Scaled;
+            }
+            continue;
+        }
+
         if (match_kind == MatchKind::None && area > fallback_area) {
             fallback_area = area;
             selected = resource;
@@ -322,6 +356,7 @@ void DepthStencilCaptureObserver::refresh_depth_trace_candidate_locked() {
                 << " for scene " << m_depth_trace_expected_width << "x" << m_depth_trace_expected_height
                 << (match_kind == MatchKind::Full ? " (full-size exact)" :
                     match_kind == MatchKind::Eye ? " (per-eye exact)" :
+                    match_kind == MatchKind::Scaled ? " (render resolution)" :
                     " (largest fallback; not adoptable yet)")
                 << " candidate=" << selected_candidate->width << "x" << selected_candidate->height
                 << " format=" << static_cast<uint32_t>(selected_candidate->resource_format)
@@ -335,6 +370,11 @@ void DepthStencilCaptureObserver::refresh_depth_trace_candidate_locked() {
     }
 }
 
+depth_shape::Shape DepthStencilCaptureObserver::classify_locked(uint64_t width, uint32_t height) const {
+    return depth_shape::classify(width, height, m_depth_trace_expected_width, m_depth_trace_expected_height,
+                                 m_depth_trace_expected_eye_width);
+}
+
 bool DepthStencilCaptureObserver::is_trace_candidate_compatible_locked(uintptr_t resource) const {
     const auto it = m_traced_depth_resources.find(resource);
     if (it == m_traced_depth_resources.end() ||
@@ -345,10 +385,51 @@ bool DepthStencilCaptureObserver::is_trace_candidate_compatible_locked(uintptr_t
         return false;
     }
 
-    const auto expected_eye_width = m_depth_trace_expected_width / 2;
-    return it->second.height == m_depth_trace_expected_height &&
-        (it->second.width == m_depth_trace_expected_width ||
-         (expected_eye_width != 0 && it->second.width == expected_eye_width));
+    return classify_locked(it->second.width, it->second.height) != depth_shape::Shape::NONE;
+}
+
+bool DepthStencilCaptureObserver::accept_candidate_window_locked(uintptr_t resource) {
+    if (!is_trace_candidate_compatible_locked(resource)) {
+        return false;
+    }
+    const auto& candidate = m_traced_depth_resources.find(resource)->second;
+    return m_adoption.on_window(classify_locked(candidate.width, candidate.height), candidate.width,
+                                candidate.height);
+}
+
+bool DepthStencilCaptureObserver::note_adopted_shape_locked(depth_shape::Shape shape, uint64_t width,
+                                                            uint32_t height, std::string& log_line) {
+    if (shape == m_adopted_shape && width == m_adopted_width && height == m_adopted_height) {
+        return false;
+    }
+    const auto previous = m_adopted_shape;
+    m_adopted_shape = shape;
+    m_adopted_width = width;
+    m_adopted_height = height;
+
+    // A title that alternates between two shapes would log every change.
+    constexpr uint32_t kShapeLogLimit = 16;
+    if (m_shape_change_logs >= kShapeLogLimit) {
+        return true;
+    }
+    ++m_shape_change_logs;
+
+    std::ostringstream line{};
+    line << "capturing " << width << "x" << height << " depth (" << depth_shape::name(shape) << ") for scene "
+         << m_depth_trace_expected_width << "x" << m_depth_trace_expected_height;
+    if (depth_shape::is_scaled(shape)) {
+        line << ": no display-size depth took a depth window for "
+             << depth_shape::AdoptionPolicy::kExactGraceFrames
+             << " frames, so this game renders its scene depth at a render resolution (upscaling)";
+    }
+    if (previous != depth_shape::Shape::NONE) {
+        line << " (was " << depth_shape::name(previous) << ")";
+    }
+    if (m_shape_change_logs == kShapeLogLimit) {
+        line << "; further shape changes are not logged";
+    }
+    log_line = line.str();
+    return true;
 }
 
 bool DepthStencilCaptureObserver::try_adopt_depth_candidate_from_barrier(
@@ -389,20 +470,21 @@ bool DepthStencilCaptureObserver::try_adopt_depth_candidate_from_barrier(
     const auto resource_key = reinterpret_cast<uintptr_t>(resource);
     bool log_discovery{};
     std::string summary{};
+    std::string shape_change{};
     {
         std::scoped_lock _{m_trace_mutex};
-        if (m_depth_trace_expected_width == 0 || m_depth_trace_expected_height == 0 ||
-            resource_desc.Height != m_depth_trace_expected_height) {
+        if (m_depth_trace_expected_width == 0 || m_depth_trace_expected_height == 0) {
             return false;
         }
 
-        const auto expected_eye_width = m_depth_trace_expected_width / 2;
-        const auto full_size = resource_desc.Width == m_depth_trace_expected_width;
-        const auto per_eye =
-            expected_eye_width != 0 && resource_desc.Width == expected_eye_width;
-        if (!full_size && !per_eye) {
+        // Exact (display-size) shapes as always; a render-resolution shape only
+        // when the adoption policy lets it (no exact depth lately, the largest).
+        const auto shape = classify_locked(resource_desc.Width, resource_desc.Height);
+        if (shape == depth_shape::Shape::NONE ||
+            !m_adoption.on_window(shape, resource_desc.Width, resource_desc.Height)) {
             return false;
         }
+        const char* const shape_text = depth_shape::name(shape);
 
         auto& candidate = m_traced_depth_resources[resource_key];
         candidate = DepthTraceCandidate{
@@ -429,28 +511,36 @@ bool DepthStencilCaptureObserver::try_adopt_depth_candidate_from_barrier(
                    << resource_key << std::dec
                    << " for scene " << m_depth_trace_expected_width << "x"
                    << m_depth_trace_expected_height
-                   << (full_size ? " (full-size exact)" : " (per-eye exact)")
+                   << " (" << shape_text << ")"
                    << " candidate=" << resource_desc.Width << "x"
                    << resource_desc.Height
                    << " format=" << static_cast<uint32_t>(resource_desc.Format)
                    << " array=" << resource_desc.DepthOrArraySize
                    << " slice=" << array_slice
-                   << "; discovered from NPSR -> DEPTH_WRITE";
+                   << "; discovered from a depth read/write window";
             summary = stream.str();
+            m_barrier_discovery_logged = true;
+            log_discovery = true;
+        }
+
+        const bool shape_changed =
+            note_adopted_shape_locked(shape, resource_desc.Width, resource_desc.Height, shape_change);
+        if (shape_changed || log_discovery) {
             m_depth_trace_summary =
                 "live barrier depth pool active for scene " +
                 std::to_string(m_depth_trace_expected_width) + "x" +
-                std::to_string(m_depth_trace_expected_height) +
-                (full_size ? " (full-size exact)" : " (per-eye exact)") +
-                "; following the current RDG resource";
-            m_barrier_discovery_logged = true;
-            log_discovery = true;
+                std::to_string(m_depth_trace_expected_height) + ": " +
+                std::to_string(resource_desc.Width) + "x" + std::to_string(resource_desc.Height) +
+                " (" + shape_text + "); following the current RDG resource";
         }
     }
 
     selected_array_slice = array_slice;
     if (log_discovery) {
         SPDLOG_INFO("[DepthObserver][barrier discovery] {}", summary);
+    }
+    if (!shape_change.empty()) {
+        SPDLOG_INFO("[DepthObserver][shape] {}", shape_change);
     }
     return true;
 }
@@ -831,10 +921,20 @@ void DepthStencilCaptureObserver::on_resource_barriers(
             candidate = resource_key;
         } else if (capture_enabled && capture_window) {
             // Fallback DSVs are retained only for diagnostics. Revalidate the
-            // selected resource under the map lock before any game-state copy.
-            std::scoped_lock _{m_trace_mutex};
-            if (!is_trace_candidate_compatible_locked(resource_key)) {
-                continue;
+            // selected resource under the map lock before any game-state copy;
+            // a render-resolution shape also has to pass the adoption policy.
+            std::string shape_change{};
+            {
+                std::scoped_lock _{m_trace_mutex};
+                if (!accept_candidate_window_locked(resource_key)) {
+                    continue;
+                }
+                const auto& selected = m_traced_depth_resources.find(resource_key)->second;
+                note_adopted_shape_locked(classify_locked(selected.width, selected.height), selected.width,
+                                          selected.height, shape_change);
+            }
+            if (!shape_change.empty()) {
+                SPDLOG_INFO("[DepthObserver][shape] {}", shape_change);
             }
         }
 

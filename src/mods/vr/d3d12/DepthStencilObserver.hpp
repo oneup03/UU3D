@@ -12,10 +12,13 @@
 
 #include <hooks/D3D12Hook.hpp>
 
+#include "DepthShape.hpp"
+
 namespace d3d12 {
 // API-level scene-depth capture that rides the D3D12Hook depth-stencil observer.
 // It watches DSV creation and resource barriers, adopts the depth resource that
-// matches the presentation extent, and makes a self-contained shader-readable
+// matches the presentation extent (or, in a game that upscales, the same shape
+// at its render resolution - DepthShape.hpp), and makes a self-contained shader-readable
 // copy inside the game's own command list (state restored before the original
 // barrier runs). No engine hook, so it sees depth allocated at any time
 // (including at load) and is safe on titles where the engine render-target pool
@@ -49,8 +52,12 @@ public:
     // more windows per frame the snapshot holds an earlier one, not the last.
     static constexpr uint32_t kOpeningCapturesPerFrame = 4;
 
-    // Match a DSV/RDG candidate against the presentation source extent.
-    void set_depth_trace_expected_extent(uint32_t width, uint32_t height);
+    // Match a DSV/RDG candidate against the presentation source extent: exactly
+    // it, or half its width; when no such depth exists (the game upscales: DLSS,
+    // TSR, FSR, a screen percentage) the same shape at a render resolution - see
+    // DepthShape.hpp. eye_width: one view's width when the source holds two
+    // views side by side, 0 when it is a single view.
+    void set_depth_trace_expected_extent(uint32_t width, uint32_t height, uint32_t eye_width);
     void set_ue5_rdg_depth_capture_enabled(bool enabled);
     // A producer can present several matching depth transitions inside one
     // frame. Capture only the next verified window; the consumer re-arms this
@@ -103,7 +110,15 @@ private:
     bool ensure_first_depth_locked(ID3D12Device* device, const D3D12_RESOURCE_DESC& source_desc, std::string& reason);
     void retire_captured_depth_locked();
     void reset_two_window_locked(); // m_capture_mutex held
+    depth_shape::Shape classify_locked(uint64_t width, uint32_t height) const;
     bool is_trace_candidate_compatible_locked(uintptr_t resource) const;
+    // A capture window of the selected candidate: its shape may be captured now
+    // (the adoption policy's verdict, which also records the window).
+    bool accept_candidate_window_locked(uintptr_t resource);
+    // Records the adopted shape; true when it changed (log_line is then set,
+    // unless the change-log limit was reached).
+    bool note_adopted_shape_locked(depth_shape::Shape shape, uint64_t width, uint32_t height,
+                                   std::string& log_line);
     bool try_adopt_depth_candidate_from_barrier(
         ID3D12Resource* resource,
         UINT transition_subresource,
@@ -137,6 +152,13 @@ private:
     std::string m_depth_trace_summary{"waiting for a DSV candidate"};
     uint64_t m_depth_trace_expected_width{};
     uint32_t m_depth_trace_expected_height{};
+    uint32_t m_depth_trace_expected_eye_width{};
+    // Exact before render-resolution shapes, the largest render-resolution one.
+    depth_shape::AdoptionPolicy m_adoption{};
+    depth_shape::Shape m_adopted_shape{depth_shape::Shape::NONE};
+    uint64_t m_adopted_width{};
+    uint32_t m_adopted_height{};
+    uint32_t m_shape_change_logs{};
     bool m_barrier_discovery_logged{};
     std::atomic<uintptr_t> m_depth_trace_candidate{};
     std::atomic<uint32_t> m_depth_trace_candidate_array_slice{};
