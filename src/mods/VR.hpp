@@ -760,7 +760,6 @@ public:
         DSV_PREVIOUS_FRAME,  // DSV Observer: only closing windows, the previous frame's depth
         DSV_WINDOWS,         // DSV Observer: more same-frame windows than it captures and no even split (count in m_fg_nsf_windows)
         DSV_STALE,           // DSV Observer: no capture this frame although it captured before
-        DSV_BELOW_DISPLAY,   // DSV Observer: nothing captured and DLSS renders below the eye size (m_fg_nsf_windows = w << 16 | h)
         DLSS_NO_INPUT,       // DLSS Depth: no DLSS input depth yet (DLSS off in the game)
         DLSS_STALE,          // DLSS Depth: DLSS did not evaluate this frame
         DLSS_ONE_PASS,       // DLSS Depth: one evaluate per frame - one scene pass only uses DLSS
@@ -2529,11 +2528,10 @@ private:
     std::atomic<bool> m_fg_native_no_present{false};
     // Native Stereo Fix: whether the eyes' depth can be obtained (published by
     // the D3D12 side every scene-fresh present while frame generation is
-    // requested; Flat3DNsfLeftDepth), the number behind the reason (DSV windows,
-    // DLSS evaluates, DLSS render size w << 16 | h) and the eye size (w << 16 | h).
+    // requested; Flat3DNsfLeftDepth) and the number behind the reason (DSV
+    // windows, DLSS evaluates).
     std::atomic<uint8_t> m_fg_nsf_left_depth{0};
     std::atomic<uint32_t> m_fg_nsf_windows{0};
-    std::atomic<uint32_t> m_fg_nsf_eye_extent{0};
     // HDR swapchains (PQ/scRGB) wash out the SDR-defined 3D output modes and
     // color correction — ask the engine to switch HDR output off while on.
     const ModToggle::Ptr m_flat3d_force_sdr{ ModToggle::create(generate_name("Flat3D_ForceSDR"), true) };

@@ -715,9 +715,11 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     const auto eye_h = (uint32_t)dw_desc.Height;
 
     // The observer selects a DSV/RDG candidate by matching the scene source
-    // extent.
+    // extent (or its shape at a render resolution when the game upscales; a
+    // double-wide source also has a per-eye shape).
     if (wants_dsv_depth) {
-        m_flat3d_depth_observer.set_depth_trace_expected_extent((uint32_t)dw_desc.Width, dw_desc.Height);
+        m_flat3d_depth_observer.set_depth_trace_expected_extent((uint32_t)dw_desc.Width, dw_desc.Height,
+                                                                single_width_src ? 0u : eye_w);
     }
 
     if (!m_flat3d_compositor.setup(device, eye_w, eye_h, dw_desc.Format, bb_desc.Format, hook->is_swapchain_pq())) {
@@ -1105,6 +1107,34 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     // depth is: judged on scene-fresh presents, published to VR once a failure
     // held for 3 s (the arming predicate turns it into FG_NSF_LEFT_DEPTH),
     // cleared by one good frame.
+    // A view rectangle for a render-resolution depth that is not DLSS Depth's own
+    // copy (Engine Pool / Per-Draw / DSV Observer): the DLSS input depth subrect of
+    // this frame when the depth has the DLSS input depth's extent, i.e. is the same
+    // scene depth (UE pads pooled extents, e.g. a 1281x721 view in 1284x724).
+    // Without DLSS (TSR, FSR) the whole texture is the view, padding included.
+    const auto dlss_matches = [&](ID3D12Resource* tex) {
+        if (tex == nullptr || vr->last_dlss_frame_count != vr->m_render_frame_count) {
+            return false;
+        }
+        const auto td = tex->GetDesc();
+        return td.Width == vr->renderSize[0] && td.Height == vr->renderSize[1];
+    };
+    // NSF: one view per scene pass - the latest view rectangle of this frame.
+    const auto dlss_view_rect = [&](ID3D12Resource* tex, uint32_t (&out)[4]) {
+        if (!dlss_matches(tex)) {
+            return;
+        }
+        const int rf = (int)vr->m_render_frame_count;
+        for (int v = 1; v >= 0; --v) {
+            if (vr->fg_dlss_depth_rect_view_frame[v].load(std::memory_order_acquire) == rf) {
+                for (int i = 0; i < 4; ++i) {
+                    out[i] = vr->fg_dlss_depth_rect_view[v][i].load(std::memory_order_relaxed);
+                }
+                return;
+            }
+        }
+    };
+
     if (fg_nsf) {
         using Nsf = VR::Flat3DNsfLeftDepth;
         using Left = flat3d::framegen::NsfLeftDepth;
@@ -1112,27 +1142,6 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         const int rf = (int)vr->m_render_frame_count;
         Nsf now_verdict = Nsf::OK;
         uint32_t detail = 0;
-
-        // A view rectangle for a render-resolution depth (Engine Pool / Per-Draw):
-        // the DLSS input depth subrect of this frame when the depth has the DLSS
-        // input depth's extent (UE pads pooled extents, e.g. 1281x721 in 1284x724).
-        const auto dlss_view_rect = [&](ID3D12Resource* tex, uint32_t (&out)[4]) {
-            if (tex == nullptr || vr->last_dlss_frame_count != vr->m_render_frame_count) {
-                return;
-            }
-            const auto td = tex->GetDesc();
-            if (td.Width != vr->renderSize[0] || td.Height != vr->renderSize[1]) {
-                return;
-            }
-            for (int v = 1; v >= 0; --v) {
-                if (vr->fg_dlss_depth_rect_view_frame[v].load(std::memory_order_acquire) == rf) {
-                    for (int i = 0; i < 4; ++i) {
-                        out[i] = vr->fg_dlss_depth_rect_view[v][i].load(std::memory_order_relaxed);
-                    }
-                    return;
-                }
-            }
-        };
 
         switch (vr->flat3d_depth_source()) {
         case VR::FLAT3D_DEPTH_DLSS: {
@@ -1213,23 +1222,20 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
                 m_flat3d_fg_nsf_last_windows = dsv_tw.windows;
             }
             fg_depth_trusted = scene_depth != nullptr && same_frame && right_fresh && last_window;
+            if (fg_depth_trusted) {
+                dlss_view_rect(scene_depth.Get(), fg_depth_rect_eye[1]);
+            }
             if (fg_depth_trusted && verified && dsv_first != nullptr && left_fresh) {
                 fg_depth_left = dsv_first;
                 fg_nsf_offer = Left::DSV_SPLIT;
+                // Both passes render the same view size.
+                dlss_view_rect(dsv_first.Get(), fg_depth_left_rect);
             } else {
                 fg_nsf_why = !verified && dsv_tw.windows != 0 && (dsv_tw.windows % 2) != 0
                                  ? "an odd number of depth windows this frame, the two scene passes cannot be split"
                              : !verified ? "the two scene passes are not split (yet)"
                                          : "no first-pass depth copy this frame";
             }
-
-            // Nothing captured at all: with DLSS rendering below the eye size the
-            // observer (which adopts only display-size or half-width depth) cannot
-            // see this game's depth.
-            const bool dlss_recent =
-                vr->last_dlss_frame_count != 0 && vr->m_render_frame_count - vr->last_dlss_frame_count <= 10;
-            const bool below_display = dlss_recent && vr->renderSize[0] != 0 && vr->renderSize[1] != 0 &&
-                                       (vr->renderSize[0] < eye_w || vr->renderSize[1] < eye_h);
 
             fg_depth_tag = fg_depth_trusted        ? (fg_nsf_offer == Left::DSV_SPLIT ? "dsv-2win" : "dsv")
                          : scene_depth == nullptr ? "dsv-none"
@@ -1240,22 +1246,18 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
                                 ? (fg_nsf_offer == Left::DSV_SPLIT ? "DSV Observer (both scene passes)"
                                                                    : "DSV Observer (right eye: the last depth window)")
                           : scene_depth == nullptr
-                              ? (below_display ? "DSV Observer (nothing captured: the game renders depth below display "
-                                                 "resolution - use DLSS Depth or Engine Pool)"
-                                               : "DSV Observer (nothing captured yet - it sees no depth rendered below "
-                                                 "display resolution (DLSS, TSR): then use DLSS Depth or Engine Pool)")
+                              ? "DSV Observer (nothing captured yet - render-resolution depth is accepted after "
+                                "about half a second without display-size depth)"
                           : !same_frame  ? "DSV Observer (previous-frame depth only in this title - pick another source)"
                           : !right_fresh ? "DSV Observer (no capture this frame)"
                                          : "DSV Observer (more depth windows per frame than it captures and no even "
                                            "split - the right eye's is not certain; pick another source)";
             now_verdict = fg_depth_trusted        ? Nsf::OK
-                        : scene_depth == nullptr ? (below_display ? Nsf::DSV_BELOW_DISPLAY : Nsf::DSV_NO_CAPTURE)
+                        : scene_depth == nullptr ? Nsf::DSV_NO_CAPTURE
                         : !same_frame            ? Nsf::DSV_PREVIOUS_FRAME
                         : !right_fresh           ? Nsf::DSV_STALE
                                                  : Nsf::DSV_WINDOWS;
-            detail = now_verdict == Nsf::DSV_BELOW_DISPLAY
-                         ? ((vr->renderSize[0] & 0xffffu) << 16) | (vr->renderSize[1] & 0xffffu)
-                         : m_flat3d_fg_nsf_last_windows;
+            detail = m_flat3d_fg_nsf_last_windows;
             break;
         }
 
@@ -1298,7 +1300,6 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
                 verdict = now - m_flat3d_fg_nsf_bad_since >= std::chrono::seconds(3) ? now_verdict : Nsf::CHECKING;
             }
             vr->m_fg_nsf_windows.store(detail, std::memory_order_relaxed);
-            vr->m_fg_nsf_eye_extent.store(((eye_w & 0xffffu) << 16) | (eye_h & 0xffffu), std::memory_order_relaxed);
             vr->m_fg_nsf_left_depth.store((uint8_t)verdict, std::memory_order_release);
         }
     } else if (vr->m_fg_nsf_left_depth.load(std::memory_order_relaxed) != 0) {
@@ -1356,6 +1357,19 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
                              (eye_aspect > 0.0 && std::fabs(aspect - 2.0 * eye_aspect) <= 0.03 * 2.0 * eye_aspect);
             }
             fg_depth_trusted = moved && same_frame && both_views;
+            // Render-resolution depth that is the DLSS input: both views' subrects
+            // when both were evaluated this frame (else the halves).
+            if (fg_depth_trusted && dlss_matches(scene_depth.Get())) {
+                const int rf = (int)vr->m_render_frame_count;
+                if (vr->fg_dlss_depth_rect_view_frame[0].load(std::memory_order_acquire) == rf &&
+                    vr->fg_dlss_depth_rect_view_frame[1].load(std::memory_order_acquire) == rf) {
+                    for (int v = 0; v < 2; ++v) {
+                        for (int i = 0; i < 4; ++i) {
+                            fg_depth_rect_eye[v][i] = vr->fg_dlss_depth_rect_view[v][i].load(std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
             fg_depth_tag = fg_depth_trusted ? "dsv" : !moved ? "dsv-stale" : !same_frame ? "dsv-lagged" : "dsv-one-view";
             fg_depth_name = scene_depth == nullptr ? "DSV Observer (no capture yet)"
                           : !moved                 ? "DSV Observer (no capture this frame)"
@@ -1411,6 +1425,13 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
             m_flat3d_fg_dsv_generation = generation;
             const bool same_frame = m_flat3d_depth_observer.captures_same_frame_depth();
             fg_depth_trusted = fresh && same_frame;
+            // Render-resolution depth that is the DLSS input: its subrect.
+            if (fg_depth_trusted && dlss_matches(scene_depth.Get()) &&
+                vr->fg_dlss_depth_rect_frame.load(std::memory_order_acquire) == vr->m_render_frame_count) {
+                for (int i = 0; i < 4; ++i) {
+                    fg_depth_rect[i] = vr->fg_dlss_depth_rect[i].load(std::memory_order_relaxed);
+                }
+            }
             fg_depth_tag = fg_depth_trusted ? "dsv" : !fresh ? "dsv-stale" : "dsv-lagged";
             fg_depth_name = scene_depth == nullptr ? "DSV Observer (no capture yet)"
                           : !fresh                 ? "DSV Observer (no capture this frame)"

@@ -4328,19 +4328,12 @@ std::string VR::flat3d_framegen_status_reason() const {
         return "Off - Native Stereo Fix: no usable depth source.";
     case FG_NSF_LEFT_DEPTH: {
         const auto detail = m_fg_nsf_windows.load(std::memory_order_relaxed);
-        const auto eye = m_fg_nsf_eye_extent.load(std::memory_order_relaxed);
         const std::string count = std::to_string(detail);
         switch ((Flat3DNsfLeftDepth)m_fg_nsf_left_depth.load(std::memory_order_relaxed)) {
         case Flat3DNsfLeftDepth::DSV_NO_CAPTURE:
-            return "Off - Native Stereo Fix: the DSV Observer has captured no scene depth. It only captures depth at the "
-                   "display resolution (or half its width); a game that renders its depth below that (DLSS, TSR, FSR, "
-                   "a screen percentage under 100) gives it nothing. Use Depth Source = DLSS Depth or Engine Pool.";
-        case Flat3DNsfLeftDepth::DSV_BELOW_DISPLAY:
-            return "Off - Native Stereo Fix: the DSV Observer has captured no scene depth because this game renders its "
-                   "depth below display resolution (DLSS depth " + std::to_string(detail >> 16) + "x" +
-                   std::to_string(detail & 0xffffu) + ", eye " + std::to_string(eye >> 16) + "x" +
-                   std::to_string(eye & 0xffffu) + ") and the observer only captures display-resolution depth. Use "
-                   "Depth Source = DLSS Depth or Engine Pool.";
+            return "Off - Native Stereo Fix: the DSV Observer has captured no scene depth - it saw no depth buffer of "
+                   "the display's shape, at display or render resolution, being written and read. Use Depth Source "
+                   "= DLSS Depth or Engine Pool.";
         case Flat3DNsfLeftDepth::DSV_PREVIOUS_FRAME:
             return "Off - Native Stereo Fix: the DSV Observer only sees the previous frame's depth in this title (no "
                    "same-frame depth windows). Use Depth Source = DLSS Depth or Engine Pool.";
@@ -4959,6 +4952,8 @@ void VR::on_draw_sidebar_flat3d() {
                           "   barriers at the API level and snapshot the live scene depth.\n"
                           "   No engine hook (safe where Engine Pool crashes) and sees depth\n"
                           "   allocated at any time (works where Per-Draw stays flat).\n"
+                          "   Also follows render-resolution depth in games that upscale\n"
+                          "   (DLSS, TSR, FSR, screen percentage).\n"
                           "DLSS Depth (D3D12 only): copy the depth buffer the game hands to\n"
                           "   DLSS each frame. No plugin and no AFW needed; exact and cheap,\n"
                           "   but only has data while the game's DLSS is enabled and active\n"

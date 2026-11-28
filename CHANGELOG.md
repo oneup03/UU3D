@@ -43,12 +43,26 @@ bases depending on which branch produced them.
     game doesn't, frame generation turns itself off for the session and says
     so; use Synchronized Sequential or Alternating there.
   - Each eye costs about 1.5-2 ms of GPU time and 150 MB of video memory at
-    1080p, and about 5-6 ms and 430 MB at 4K (measured on an RTX 2080 Ti). The first time it turns on, the driver may pause for under a second.
+    1080p, and about 5-6 ms and 430 MB at 4K (measured on an RTX 2080 Ti).
+    The first time it turns on, the driver may pause for under a second.
   - *Frame Gen on AFW (Experimental)* stacks frame generation on AFW. Each eye
     is then rendered once every four frames you see, so expect artifacts;
     Alternating with Frame Generation is the better choice in most games.
   - Advanced options: *Frame Gen Debug Show* (generated or real frames only)
     and *Frame Gen FSR Debug View*.
+
+### Fixed
+- **Depth Source = DSV Observer found no depth in games that upscale.** It
+  only accepted a depth buffer at the display resolution, but with DLSS, TSR,
+  FSR, XeSS or a screen percentage below 100 the game renders its depth
+  smaller (Hogwarts Legacy with DLSS Quality: 1284x724 for a 1920x1080 eye),
+  so Auto-Convergence, the depth-based HUD and crosshair modes and frame
+  generation got nothing from it. It now also accepts the same shape at a
+  render resolution, picking the largest such buffer, but only once no
+  display-size depth has shown up for about half a second, so games where it
+  already worked keep the depth they had. Auto-Convergence and HUD depth also
+  read the correct half of a render-resolution depth buffer that holds both
+  eyes, with any depth source.
 
 ## Nightly 00054
 
