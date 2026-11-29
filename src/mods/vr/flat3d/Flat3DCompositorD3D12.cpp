@@ -238,6 +238,14 @@ struct Flat3DCompositorD3D12::FrameGen {
     const char* why_dlss[2]{"", ""};
     const char* why_vel[2]{"", ""};
     uint8_t published_tier[2]{0xfe, 0xfe};
+    // The eye's last dispatch took the other eye's object motion (Native Stereo
+    // Fix right eye), and the 5 s window's fresh frames it did / did not.
+    bool eye_borrowed[2]{};
+    bool published_borrowed[2]{};
+    uint32_t borrowed_n{0};
+    uint32_t borrow_miss_n{0};
+    // Video memory (5 s window): over the OS budget -> one warning per episode.
+    bool vram_over_logged{false};
 
     // Coarse state for the status line and the transition log.
     enum class State : uint8_t {
@@ -2128,6 +2136,7 @@ void Flat3DCompositorD3D12::framegen_release() {
     fg.last_shown_generated = false;
     fg.state = FrameGen::State::OFF;
     fg.eye_tier[0] = fg.eye_tier[1] = 0xff;
+    fg.eye_borrowed[0] = fg.eye_borrowed[1] = false;
     fg.scheduler.request_reset();
 }
 
@@ -2198,6 +2207,7 @@ bool Flat3DCompositorD3D12::framegen_begin(const FrameGenInput* in, uint32_t slo
             fg.last_shown_generated = false;
             fg.state = FrameGen::State::OFF;
             fg.eye_tier[0] = fg.eye_tier[1] = 0xff;
+            fg.eye_borrowed[0] = fg.eye_borrowed[1] = false;
             m_scene_frame[0] = -1;
             m_scene_frame[1] = -1;
             fg.scheduler.request_reset();
@@ -2924,9 +2934,14 @@ uint32_t Flat3DCompositorD3D12::framegen_present_native(ID3D12GraphicsCommandLis
         }
 
         // NSF: the right eye first - a reprojected left eye is built from its
-        // resolved depth.
+        // resolved depth. Both eyes are resolved before either is dispatched:
+        // an eye without motion vectors of its own (in.mv_borrow_eyes) takes
+        // the other eye's object motion from the two resolved inputs.
         const int order[2]{in.nsf ? 1 : 0, in.nsf ? 0 : 1};
         bool right_resolved = false;
+        framegen::EyeInputs eye_inputs[2]{};
+        MotionPick eye_pick[2]{};
+        bool eye_resolved[2]{};
         for (int k = 0; k < 2 && !failed; ++k) {
             const int e = order[k];
             const uint8_t bit = (uint8_t)(1u << e);
@@ -2964,8 +2979,9 @@ uint32_t Flat3DCompositorD3D12::framegen_present_native(ID3D12GraphicsCommandLis
             }
 
             // Motion vectors of this eye's view (DLSS per view > UE velocity half >
-            // camera). NSF right eye: camera only (in.mv_tier_eyes).
-            MotionPick pick{};
+            // camera). NSF right eye: no source of its own (in.mv_tier_eyes), the
+            // camera tier here and the left eye's object motion below.
+            MotionPick& pick = eye_pick[e];
             if ((in.mv_tier_eyes & bit) != 0) {
                 framegen_pick_motion(in, frame, pick, e);
             } else {
@@ -2973,15 +2989,41 @@ uint32_t Flat3DCompositorD3D12::framegen_present_native(ID3D12GraphicsCommandLis
                 pick.vel_why = in.mv_masked_why;
             }
 
-            framegen::EyeInputs inputs{};
-            if (!fg.resolver.resolve_eye(cmd, e, frame, ds, m_eye_w, m_eye_h, inputs,
+            if (!fg.resolver.resolve_eye(cmd, e, frame, ds, m_eye_w, m_eye_h, eye_inputs[e],
                                          pick.input.tier != framegen::MotionTier::CAMERA_ONLY ? &pick.input : nullptr)) {
                 ++fg.no_camera;
                 fg.state = FrameGen::State::NO_CAMERA;
                 failed = true;
                 break;
             }
+            eye_resolved[e] = true;
             right_resolved = right_resolved || e == 1;
+        }
+
+        // Other-eye object motion for the masked eyes (both eyes resolved).
+        for (int e = 0; e < 2 && !failed; ++e) {
+            if ((in.mv_borrow_eyes & (1u << e)) == 0 || !eye_resolved[e]) {
+                continue;
+            }
+            const bool borrowed =
+                eye_resolved[1 - e] && fg.resolver.borrow_object_motion(cmd, e, frame, eye_inputs[e]);
+            if (borrowed) {
+                eye_pick[e].dlss_why = in.mv_borrowed_note;
+                eye_pick[e].vel_why = in.mv_borrowed_note;
+                ++fg.borrowed_n;
+            } else {
+                ++fg.borrow_miss_n;
+            }
+        }
+
+        for (int k = 0; k < 2 && !failed; ++k) {
+            const int e = order[k];
+            const uint8_t bit = (uint8_t)(1u << e);
+            if (!eye_resolved[e]) {
+                continue;
+            }
+            const framegen::EyeInputs& inputs = eye_inputs[e];
+            const MotionPick& pick = eye_pick[e];
 
             const uint8_t tier = (uint8_t)inputs.tier;
             const bool tier_restart = fg.eye_tier[e] != 0xff && fg.eye_tier[e] != tier && (d.reset & bit) == 0;
@@ -2997,6 +3039,7 @@ uint32_t Flat3DCompositorD3D12::framegen_present_native(ID3D12GraphicsCommandLis
             }
 
             fg.eye_tier[e] = tier;
+            fg.eye_borrowed[e] = inputs.motion_from_other_eye;
             if (tier < 3) {
                 ++fg.tier_count[tier][e];
             }
@@ -3423,6 +3466,42 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         const double disp_ms = fg.disp_samples != 0 ? fg.disp_ms_sum / (double)fg.disp_samples : 0.0;
         const uint64_t mem = fg.backend.context_memory_bytes(0) + fg.backend.context_memory_bytes(1);
 
+        // Video memory of the adapter: use / budget in the 5 s line, a warning
+        // once per episode while the process is over the budget the OS gives it
+        // (it pages memory out then: stutter), and the UI line.
+        const framegen::VideoMemory vm = framegen::query_video_memory(m_device);
+        char vram_tag[48]{"?"};
+        {
+            std::string vram_text{};
+            bool vram_warn = false;
+            if (vm.valid) {
+                snprintf(vram_tag, sizeof(vram_tag), "%llu/%llu", (unsigned long long)(vm.usage >> 20),
+                         (unsigned long long)(vm.budget >> 20));
+                char b[224];
+                if (vm.usage > vm.budget) {
+                    vram_warn = true;
+                    snprintf(b, sizeof(b),
+                             "Video memory: %.1f of %.1f GB budget in use - over by %llu MB, expect stutter (frame "
+                             "generation holds %llu MB; lower the texture quality or the resolution)",
+                             (double)vm.usage / 1073741824.0, (double)vm.budget / 1073741824.0,
+                             (unsigned long long)((vm.usage - vm.budget) >> 20), (unsigned long long)(mem >> 20));
+                } else {
+                    snprintf(b, sizeof(b), "Video memory: %.1f of %.1f GB budget in use", (double)vm.usage / 1073741824.0,
+                             (double)vm.budget / 1073741824.0);
+                }
+                vram_text = b;
+                if (vram_warn && !fg.vram_over_logged) {
+                    spdlog::warn("[Flat3D][framegen] video memory over budget: {} of {} MB in use (frame generation "
+                                 "contexts {} MB) - the OS pages memory out, expect stutter",
+                                 vm.usage >> 20, vm.budget >> 20, mem >> 20);
+                }
+                fg.vram_over_logged = vram_warn;
+            }
+            std::scoped_lock lock{m_fg_status_mtx};
+            m_fg_status.vram = std::move(vram_text);
+            m_fg_status.vram_warn = vram_warn;
+        }
+
         // mv = the tier of each eye's last dispatch; mv_n = dispatches per tier in
         // the window (dlss / ue-velocity / camera, left+right).
         const auto tier_n = [&](framegen::MotionTier t) {
@@ -3433,34 +3512,37 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
             // eye's, reprojected) and the warp misses that broke a chain.
             spdlog::info("[Flat3D][framegen] method={} gen={} real={} idle={} resets={} chain_breaks={} depth={} "
                          "wdepth=reproj({}) warp_breaks={} mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} disp_ms={:.2f} "
-                         "mem_mb={}",
+                         "mem_mb={} vram_mb={}",
                          in.method, fg.shown_gen, fg.shown_real, st.idle, st.resets, st.chain_breaks, in.depth_tag,
                          in.depth_tag, st.warp_breaks, FrameGen::tier_tag(fg.eye_tier[0]),
                          FrameGen::tier_tag(fg.eye_tier[1]), tier_n(framegen::MotionTier::DLSS_INPUTS),
                          tier_n(framegen::MotionTier::UE_VELOCITY), tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms,
-                         mem >> 20);
+                         mem >> 20, vram_tag);
         } else if (in.nsf) {
             // Native Stereo Fix: depth = the right eye's source, ldepth = the
             // left eye's depth of the last fresh frame, ldepth_n = fresh frames
-            // per left-eye depth in the window.
+            // per left-eye depth in the window. R's tier is the left eye's when
+            // its object motion came from the left eye (rmv_from_left = fresh
+            // frames it did / frames it was wanted; the reason for a miss).
             spdlog::info("[Flat3D][framegen] method={} gen={} real={} idle={} resets={} chain_breaks={} depth={} "
                          "ldepth={} ldepth_n=split:{},pair:{},reproj:{} mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} "
-                         "disp_ms={:.2f} mem_mb={}",
+                         "rmv_from_left={}/{} ({}) disp_ms={:.2f} mem_mb={} vram_mb={}",
                          in.method, fg.shown_gen, fg.shown_real, st.idle, st.resets, st.chain_breaks, in.depth_tag,
                          FrameGen::nsf_left_tag(fg.nsf_left),
                          fg.nsf_left_n[(int)framegen::NsfLeftDepth::DSV_SPLIT],
                          fg.nsf_left_n[(int)framegen::NsfLeftDepth::DLSS_PAIR],
                          fg.nsf_left_n[(int)framegen::NsfLeftDepth::REPROJECTED], FrameGen::tier_tag(fg.eye_tier[0]),
                          FrameGen::tier_tag(fg.eye_tier[1]), tier_n(framegen::MotionTier::DLSS_INPUTS),
-                         tier_n(framegen::MotionTier::UE_VELOCITY), tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms,
-                         mem >> 20);
+                         tier_n(framegen::MotionTier::UE_VELOCITY), tier_n(framegen::MotionTier::CAMERA_ONLY),
+                         fg.borrowed_n, fg.borrowed_n + fg.borrow_miss_n, fg.resolver.borrow_status(), disp_ms,
+                         mem >> 20, vram_tag);
         } else {
             spdlog::info("[Flat3D][framegen] method={} gen={} real={} idle={} resets={} chain_breaks={} depth={} "
-                         "mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} disp_ms={:.2f} mem_mb={}",
+                         "mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} disp_ms={:.2f} mem_mb={} vram_mb={}",
                          in.method, fg.shown_gen, fg.shown_real, st.idle, st.resets, st.chain_breaks, in.depth_tag,
                          FrameGen::tier_tag(fg.eye_tier[0]), FrameGen::tier_tag(fg.eye_tier[1]),
                          tier_n(framegen::MotionTier::DLSS_INPUTS), tier_n(framegen::MotionTier::UE_VELOCITY),
-                         tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms, mem >> 20);
+                         tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms, mem >> 20, vram_tag);
         }
 
         if (fg.no_depth != 0 || fg.no_camera != 0 || fg.dispatch_fail != 0 || fg.history_restarts != 0 ||
@@ -3552,6 +3634,8 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         memset(fg.nsf_left_n, 0, sizeof(fg.nsf_left_n));
         fg.nsf_reproj_fail = 0;
         memset(fg.tier_count, 0, sizeof(fg.tier_count));
+        fg.borrowed_n = 0;
+        fg.borrow_miss_n = 0;
         fg.disp_ms_sum = 0.0;
         fg.disp_samples = 0;
         status_dirty = true;
@@ -3559,11 +3643,14 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
 
     // Motion vector tiers per eye (UI), and why the higher tiers were not used.
     status_dirty = status_dirty || fg.eye_tier[0] != fg.published_tier[0] || fg.eye_tier[1] != fg.published_tier[1] ||
+                   fg.eye_borrowed[0] != fg.published_borrowed[0] || fg.eye_borrowed[1] != fg.published_borrowed[1] ||
                    fg.nsf_left != fg.nsf_left_published || in.nsf_left_why != fg.nsf_why_published;
     if (status_dirty || m_fg_status.active != fg.active) {
         std::scoped_lock lock{m_fg_status_mtx};
         fg.published_tier[0] = fg.eye_tier[0];
         fg.published_tier[1] = fg.eye_tier[1];
+        fg.published_borrowed[0] = fg.eye_borrowed[0];
+        fg.published_borrowed[1] = fg.eye_borrowed[1];
         fg.nsf_left_published = fg.nsf_left;
         fg.nsf_why_published = in.nsf_left_why;
         m_fg_status.active = fg.active;
@@ -3582,8 +3669,15 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                 m_fg_status.depth += std::string{" ("} + in.nsf_left_why + ")";
             }
         }
-        m_fg_status.mv = std::string{"L: "} + FrameGen::tier_text(fg.eye_tier[0]) + ", R: " +
-                         FrameGen::tier_text(fg.eye_tier[1]);
+        // An eye whose object motion came from the other eye says so.
+        const auto tier_line = [&](int e) {
+            std::string t = FrameGen::tier_text(fg.eye_tier[e]);
+            if (fg.eye_borrowed[e]) {
+                t += e == 1 ? " (moving objects: from the left eye)" : " (moving objects: from the right eye)";
+            }
+            return t;
+        };
+        m_fg_status.mv = std::string{"L: "} + tier_line(0) + ", R: " + tier_line(1);
         m_fg_status.mv_note.clear();
         for (int e = 0; e < 2 && m_fg_status.mv_note.empty(); ++e) {
             if (fg.eye_tier[e] == (uint8_t)framegen::MotionTier::CAMERA_ONLY) {

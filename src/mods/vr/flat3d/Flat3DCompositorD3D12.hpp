@@ -123,6 +123,11 @@ public:
         // engine inputs).
         uint8_t mv_tier_eyes{0b11};
         const char* mv_masked_why{""}; // static string
+        // Native: masked eyes that take the OTHER eye's object motion through
+        // depth instead (framegen::InputResolver::borrow_object_motion; NSF
+        // right eye). mv_borrowed_note: what the log / UI say when it did.
+        uint8_t mv_borrow_eyes{0};
+        const char* mv_borrowed_note{""}; // static string
         uint8_t debug_show{0};   // 0 = normal, 1 = generated frames only, 2 = real frames only
         bool debug_view{false};  // FSR debug view in the generated output
         // The Flat3D depth source of THIS present (the draw this present shows)
@@ -168,6 +173,8 @@ public:
         std::string depth{};          // depth source name (+ trust)
         std::string mv{};             // motion vector tier of each eye's last dispatch ("L: ..., R: ...")
         std::string mv_note{};        // why a higher tier was not used (empty when both eyes use DLSS)
+        std::string vram{};           // video memory budget / use of the adapter (empty: not queried yet)
+        bool vram_warn{false};        // over budget, or not enough headroom for the contexts
         uint32_t generated{0};        // last 5 s window
         uint32_t real{0};
         uint64_t memory_per_eye{0};   // FFX context memory of one eye, bytes

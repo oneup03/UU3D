@@ -2458,6 +2458,12 @@ struct MvCfg {
     // both views in one double-wide target captured whole (both_views) and cropped per eye half.
     bool native = false;
     int tier = 1;               // 0 camera only (baseline), 1 DLSS, 2 UE velocity
+    // Native Stereo Fix: the right eye's scene pass leaves no motion source of its own (no DLSS
+    // capture of view 1, its half of the velocity target never offered): it is resolved on the
+    // camera tier and takes the LEFT eye's object motion through depth
+    // (InputResolver::borrow_object_motion). Its vectors are checked against the truth like the
+    // left eye's, mover included.
+    bool nsf_borrow = false;
 };
 
 static bool make_mv_case(const std::string& n, MvCfg& c) {
@@ -2471,6 +2477,8 @@ static bool make_mv_case(const std::string& n, MvCfg& c) {
     if (n == "module-mv-dlss-native") { c.tier = 1; c.afr = false; c.native = true; c.steps = 10; return true; }
     if (n == "module-mv-uevel-native") { c.tier = 2; c.afr = false; c.native = true; c.steps = 10; return true; }
     if (n == "module-mv-camera-native") { c.tier = 0; c.afr = false; c.native = true; c.steps = 10; return true; }
+    if (n == "module-mv-dlss-nsf") { c.tier = 1; c.afr = false; c.native = true; c.nsf_borrow = true; c.steps = 10; return true; }
+    if (n == "module-mv-uevel-nsf") { c.tier = 2; c.afr = false; c.native = true; c.nsf_borrow = true; c.steps = 10; return true; }
     return false;
 }
 
@@ -2656,8 +2664,10 @@ static int run_mv_case(const std::string& name, Gpu& gpu) {
 
     Image cur[2], prev[2];
     bool first[2]{true, true};
-    int fails = 0, scored = 0, tier_mismatch = 0;
+    int fails = 0, scored = 0, tier_mismatch = 0, borrow_fail = 0;
     double st_err_sum = 0, mo_err_sum = 0, mid_err_sum = 0, mid_cam_sum = 0;
+    double mo_err_eye[2]{};
+    long mo_n_eye[2]{};
     long st_n = 0, st_bad = 0, mo_n = 0, mo_bad = 0;
 
     std::vector<uint8_t> rmat_eye[2]{std::vector<uint8_t>((size_t)RW * RH), std::vector<uint8_t>((size_t)RW * RH)};
@@ -2797,7 +2807,7 @@ static int run_mv_case(const std::string& name, Gpu& gpu) {
         // the right view at its own subrect base, keyed by view (the hook names it by position)
         if (fg::dlss_mv_ring().enabled()) {
             if (cfg.native) {
-                for (int v = 0; v < 2; ++v) {
+                for (int v = 0; v < (cfg.nsf_borrow ? 1 : 2); ++v) { // NSF: the left view's evaluate only
                     fg::dlss_mv_ring().capture(cl, dlss_mv.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                                MVX + v * RW, MVY, RW, RH, key, mv_scale, v);
                 }
@@ -2812,13 +2822,16 @@ static int run_mv_case(const std::string& name, Gpu& gpu) {
                                                   : fg::MotionTier::CAMERA_ONLY;
         fg::EyeInputs in_eye[2]{};
         bool resolved[2]{}, dispatched[2]{};
+        // As the compositor does: every eye of the present is resolved first, then the masked
+        // eye takes the other eye's object motion, then the eyes are dispatched.
         for (int k = 0; k < n_eyes; ++k) {
             const int e = eyes[k];
             // the compositor's tier pick (DLSS > UE velocity > camera); Native: the eye's view
+            const bool masked = cfg.nsf_borrow && e == 1; // NSF right eye: no motion source of its own
             fg::MotionCapture capd{};
             fg::MotionInput mi{};
-            const bool have_dlss = fg::dlss_mv_ring().find(key, capd, cfg.native ? e : -1);
-            const bool have_vel = !have_dlss && fg::velocity_ring().find(key, capd);
+            const bool have_dlss = !masked && fg::dlss_mv_ring().find(key, capd, cfg.native ? e : -1);
+            const bool have_vel = !masked && !have_dlss && fg::velocity_ring().find(key, capd);
             if (have_dlss || have_vel) {
                 mi.tier = have_dlss ? fg::MotionTier::DLSS_INPUTS : fg::MotionTier::UE_VELOCITY;
                 mi.texture = capd.texture.Get();
@@ -2845,6 +2858,13 @@ static int run_mv_case(const std::string& name, Gpu& gpu) {
             }
             resolved[e] = res.resolve_eye(cl, e, key, ds, (uint32_t)W, (uint32_t)H, in_eye[e],
                                           mi.tier != fg::MotionTier::CAMERA_ONLY ? &mi : nullptr);
+        }
+        if (cfg.nsf_borrow && resolved[0] && resolved[1] && !res.borrow_object_motion(cl, 1, key, in_eye[1])) {
+            say("  step=%2d other-eye motion pass refused: %s\n", s, res.borrow_status());
+            ++borrow_fail;
+        }
+        for (int k = 0; k < n_eyes; ++k) {
+            const int e = eyes[k];
             if (resolved[e])
                 dispatched[e] = be.dispatch_eye(cl, e, color[e].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, gen[e].Get(),
                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, in_eye[e], first[e]);
@@ -2879,6 +2899,7 @@ static int run_mv_case(const std::string& name, Gpu& gpu) {
                 return 2;
             }
             if (in.tier != want) ++tier_mismatch;
+            if (cfg.nsf_borrow && in.motion_from_other_eye != (e == 1 && cfg.tier != 0)) ++tier_mismatch;
 
             // ---- analysis (from each eye's second dispatch on: it has a history)
             if (!first[e]) {
@@ -2924,6 +2945,7 @@ static int run_mv_case(const std::string& name, Gpu& gpu) {
                 rb_gen[e]->Unmap(0, &nw);
                 st_err_sum += ses; st_n += sn; st_bad += sb;
                 mo_err_sum += mes; mo_n += mn; mo_bad += mb;
+                mo_err_eye[e] += mes; mo_n_eye[e] += mn;
 
                 // generated eye vs the ideal temporal midpoint (camera AND mover at the midpoint)
                 const double tmid = 0.5 * (tc + tp);
@@ -2969,6 +2991,12 @@ static int run_mv_case(const std::string& name, Gpu& gpu) {
         scored ? mid_err_sum / scored : 0.0, scored ? mid_cam_sum / scored : 0.0, (unsigned long long)dl.captures,
         (unsigned long long)vr.captures, (unsigned long long)vc.format_matches, (unsigned long long)vc.extent_matches,
         (unsigned long long)vc.other_targets);
+    if (cfg.nsf_borrow) {
+        say("RESULT case=%s nsf: right eye from the left eye's vectors: borrow_refused=%d status=\"%s\" "
+            "mover_mean_err_px L=%.3f (n=%ld) R=%.3f (n=%ld)\n",
+            name.c_str(), borrow_fail, res.borrow_status(), mo_n_eye[0] ? mo_err_eye[0] / mo_n_eye[0] : 0.0, mo_n_eye[0],
+            mo_n_eye[1] ? mo_err_eye[1] / mo_n_eye[1] : 0.0, mo_n_eye[1]);
+    }
     fg::dlss_mv_ring().set_enabled(false);
     fg::velocity_harvest().configure({});
     const bool healthy = be.available();
@@ -2978,8 +3006,8 @@ static int run_mv_case(const std::string& name, Gpu& gpu) {
     gpu.drain("mv teardown");
     // the decoy was offered once per step and must never have been captured
     const bool decoy_ok = cfg.tier != 2 || (vc.other_targets == (uint64_t)cfg.steps && vr.captures == (uint64_t)cfg.steps);
-    const bool pass = fails == 0 && tier_mismatch == 0 && scored > 0 && healthy && decoy_ok && gpu.dbg_errors == 0 &&
-                      gpu.dbg_warnings == 0;
+    const bool pass = fails == 0 && tier_mismatch == 0 && borrow_fail == 0 && scored > 0 && healthy && decoy_ok &&
+                      gpu.dbg_errors == 0 && gpu.dbg_warnings == 0 && (!cfg.nsf_borrow || mo_n_eye[1] > 0);
     say("RESULT case=%s verdict=%s fails=%d decoy_ok=%d d3d_debug_errors=%d d3d_debug_warnings=%d\n", name.c_str(),
         pass ? "PASS" : "FAIL", fails, decoy_ok ? 1 : 0, gpu.dbg_errors, gpu.dbg_warnings);
     fg::set_log_sink(nullptr);
@@ -4067,6 +4095,9 @@ static int parent_main() {
     add("module-mv-dlss-native", true, "pass");
     add("module-mv-uevel-native", true, "pass");
     add("module-mv-camera-native", true, "info");
+    // Native Stereo Fix: the right eye takes the left eye's object motion through depth
+    add("module-mv-dlss-nsf", true, "pass");
+    add("module-mv-uevel-nsf", true, "pass");
     // AFW + frame generation (phase 5, experimental): eye streams alternating a true render and a
     // disparity warp of the other eye, against the AFR-like baseline (true renders only); the
     // warped eye's reprojected depth and camera motion vectors are the pass criteria

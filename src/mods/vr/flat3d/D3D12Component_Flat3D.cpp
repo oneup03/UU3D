@@ -1546,9 +1546,15 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
             // The capture pass of the right eye reuses the left pass's DLSS /
             // velocity inputs (one pooled target, the later pass overwrites it)
             // and no capture-pass velocity target of its own was identified.
+            // The right eye takes the left eye's object motion through its own
+            // depth instead (InputResolver::borrow_object_motion); camera motion
+            // only when that does not apply (the left eye on the camera tier).
             fg_in.mv_tier_eyes = 0b01;
+            fg_in.mv_borrow_eyes = 0b10;
             fg_in.mv_masked_why = "Native Stereo Fix right eye: camera motion only (its capture pass has no motion "
                                   "vectors of its own)";
+            fg_in.mv_borrowed_note = "Native Stereo Fix right eye: moving objects from the left eye's vectors, "
+                                     "looked up through depth (its capture pass has none of its own)";
         }
         for (int v = 0; v < 2; ++v) {
             for (int i = 0; i < 4; ++i) {
