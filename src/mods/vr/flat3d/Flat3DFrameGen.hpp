@@ -81,6 +81,18 @@ using LogSink = void (*)(LogLevel level, const char* message);
 void set_log_sink(LogSink sink); // nullptr restores the default
 void log_message(LogLevel level, const char* fmt, ...);
 
+// Video memory of the adapter the device runs on (DXGI local segment group: the
+// dedicated VRAM of a discrete GPU). budget = what the OS currently lets this
+// process commit before it starts demoting memory (paging, stutter); usage =
+// what the process has committed. valid = false when DXGI gives no answer.
+// One adapter lookup per device, then a single cheap query per call.
+struct VideoMemory {
+    bool valid{false};
+    uint64_t budget{0};
+    uint64_t usage{0};
+};
+VideoMemory query_video_memory(ID3D12Device* device);
+
 // Transfer function of the eye color the contexts interpolate. Anything but SRGB
 // creates the contexts with ENABLE_HIGH_DYNAMIC_RANGE.
 enum class ColorTransfer : uint8_t { SRGB = 0, PQ, SCRGB };
@@ -113,6 +125,9 @@ struct EyeInputs {
     float camera_forward[3]{0.0f, 0.0f, -1.0f};
     bool reset_hint{false};                             // no previous camera, or the camera jumped
     MotionTier tier{MotionTier::CAMERA_ONLY};
+    // The tier's object motion was taken from the other eye's vectors through
+    // depth (InputResolver::borrow_object_motion); tier names that eye's tier.
+    bool motion_from_other_eye{false};
     uint32_t frame{0};                                  // engine frame the inputs describe (informational)
 };
 
@@ -179,6 +194,14 @@ public:
 
     // FFX memory query of the eye's context (bytes, 0 = no context).
     uint64_t context_memory_bytes(int eye) const;
+    // What both contexts were expected to take when they were last created
+    // (bytes; the provider's own estimate, else a fit of measured sizes), and
+    // the video memory headroom (budget - usage) at that moment, 0 when DXGI
+    // gave none. ensure() logs both and warns when the headroom was smaller;
+    // it creates the contexts either way (the budget is advisory: an engine
+    // that fills it with streamed textures gives memory back under pressure).
+    uint64_t estimated_memory_bytes() const;
+    uint64_t headroom_at_create_bytes() const;
     // Frame ID the next dispatch of eye will use (rises by exactly one per
     // dispatch, back to 0 when the contexts are recreated).
     uint64_t next_frame_id(int eye) const;

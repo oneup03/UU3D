@@ -4804,6 +4804,15 @@ void VR::on_draw_sidebar_flat3d() {
             }
             ImGui::TextDisabled("Last 5 s: %u generated, %u real | %.0f MB per eye", st.generated, st.real,
                                 (double)st.memory_per_eye / (1024.0 * 1024.0));
+            if (!st.vram.empty()) {
+                if (st.vram_warn) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.65f, 0.2f, 1.0f));
+                    ImGui::TextWrapped("%s", st.vram.c_str());
+                    ImGui::PopStyleColor();
+                } else {
+                    text_disabled_wrapped(st.vram.c_str());
+                }
+            }
             if (is_flat3d_framegen_afw_cadence()) {
                 text_disabled_wrapped("Experimental AFW frame generation: each eye is rendered once per four shown "
                                       "frames and alternates rendered and warped images; the warped eye's depth is "

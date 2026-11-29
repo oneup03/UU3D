@@ -7,11 +7,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dxgi1_4.h>
 
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -253,6 +255,42 @@ struct Backend::Impl {
     // invalid-argument log throttle (per reason bit)
     uint32_t warned{0};
 
+    // video memory at the last context creation
+    uint64_t estimate_bytes{0};
+    uint64_t headroom_bytes{0};
+
+    // Expected memory of BOTH contexts. The provider's own estimate (GPU memory
+    // usage V2 query: no context needed) when it answers - it follows the size,
+    // format and flags but leaves out a fixed part: with FSR 3.1.6 a created
+    // context reports 42 MB more at 960x540, 1920x1080 and 3840x2160 alike, so
+    // that is added. Else a linear fit of the created sizes (72 / 148 / 434 MB
+    // per context at those sizes, 8-bit SDR). Never latches: information only.
+    uint64_t estimate_contexts(ID3D12Device* dev, uint32_t w, uint32_t h, uint32_t bb, uint32_t flags,
+                               bool& from_provider) {
+        from_provider = false;
+        FfxApiEffectMemoryUsage mem{};
+        ffxOverrideVersion ov{};
+        ov.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+        ov.versionId = version_id;
+        ffxQueryDescFrameGenerationGetGPUMemoryUsageV2 q{};
+        q.header.type = FFX_API_QUERY_DESC_TYPE_FRAMEGENERATION_GPU_MEMORY_USAGE_V2;
+        q.header.pNext = &ov.header;
+        q.device = dev;
+        q.maxRenderSize = {w, h};
+        q.displaySize = {w, h};
+        q.createFlags = flags;
+        q.dispatchFlags = 0;
+        q.backBufferFormat = bb;
+        q.hudlessBackBufferFormat = 0; // FFX_API_SURFACE_FORMAT_UNKNOWN: no HUD-less color
+        q.gpuMemoryUsageFrameGeneration = &mem;
+        if (query(nullptr, &q.header) == FFX_API_RETURN_OK && mem.totalUsageInBytes != 0) {
+            from_provider = true;
+            return (mem.totalUsageInBytes + (42ull << 20)) * 2;
+        }
+        const uint64_t per_context = (53ull << 20) + 46ull * w * h;
+        return per_context * 2;
+    }
+
     void latch(const char* what, ffxReturnCode_t rc) {
         if (latched) {
             return;
@@ -356,6 +394,33 @@ struct Backend::Impl {
             flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
         }
         const uint32_t bb = ffxApiGetSurfaceFormatDX12(typed);
+
+        // Video memory headroom before the two contexts exist. Information only
+        // (see estimated_memory_bytes() in the header): a warning, never a refusal.
+        {
+            bool from_provider = false;
+            estimate_bytes = estimate_contexts(dev, w, h, bb, flags, from_provider);
+            headroom_bytes = 0;
+            const VideoMemory vm = query_video_memory(dev);
+            if (!vm.valid) {
+                log_message(LogLevel::INFO,
+                            "[Flat3D][framegen] video memory: no budget from DXGI; the two contexts need about %llu MB "
+                            "(%s)",
+                            (unsigned long long)(estimate_bytes >> 20), from_provider ? "provider estimate" : "measured fit");
+            } else {
+                headroom_bytes = vm.budget > vm.usage ? vm.budget - vm.usage : 0;
+                const bool tight = headroom_bytes < estimate_bytes;
+                log_message(tight ? LogLevel::WARN : LogLevel::INFO,
+                            "[Flat3D][framegen] video memory: %llu of %llu MB budget in use, %llu MB free; the two "
+                            "contexts need about %llu MB (%s)%s",
+                            (unsigned long long)(vm.usage >> 20), (unsigned long long)(vm.budget >> 20),
+                            (unsigned long long)(headroom_bytes >> 20), (unsigned long long)(estimate_bytes >> 20),
+                            from_provider ? "provider estimate" : "measured fit",
+                            tight ? " - less than they need: expect stutter while the game gives memory back, or "
+                                    "lower the texture quality / resolution"
+                                  : "");
+            }
+        }
 
         const double t0 = now_ms();
         for (int e = 0; e < 2; ++e) {
@@ -775,6 +840,16 @@ uint64_t Backend::context_memory_bytes(int eye) const {
     return (eye >= 0 && eye <= 1) ? m_impl->ctx[eye].memory_bytes : 0;
 }
 
+uint64_t Backend::estimated_memory_bytes() const {
+    std::scoped_lock lock{m_mtx};
+    return m_impl->estimate_bytes;
+}
+
+uint64_t Backend::headroom_at_create_bytes() const {
+    std::scoped_lock lock{m_mtx};
+    return m_impl->headroom_bytes;
+}
+
 uint64_t Backend::next_frame_id(int eye) const {
     std::scoped_lock lock{m_mtx};
     return (eye >= 0 && eye <= 1) ? m_impl->ctx[eye].frame_id : 0;
@@ -783,6 +858,52 @@ uint64_t Backend::next_frame_id(int eye) const {
 Backend::Stats Backend::stats() const {
     std::scoped_lock lock{m_mtx};
     return m_impl->stats;
+}
+
+VideoMemory query_video_memory(ID3D12Device* device) {
+    VideoMemory out{};
+    if (device == nullptr) {
+        return out;
+    }
+    // The adapter is looked up once per device LUID and kept for the process
+    // lifetime (never released: this module is never unloaded safely either).
+    static std::mutex s_mtx{};
+    static IDXGIAdapter3* s_adapter = nullptr;
+    static LUID s_luid{};
+    static bool s_failed = false;
+    std::scoped_lock lock{s_mtx};
+    const LUID luid = device->GetAdapterLuid();
+    if (s_adapter == nullptr || s_luid.LowPart != luid.LowPart || s_luid.HighPart != luid.HighPart) {
+        if (s_failed && s_luid.LowPart == luid.LowPart && s_luid.HighPart == luid.HighPart) {
+            return out;
+        }
+        if (s_adapter != nullptr) {
+            s_adapter->Release();
+            s_adapter = nullptr;
+        }
+        s_luid = luid;
+        s_failed = true;
+        IDXGIFactory4* factory = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory != nullptr) {
+            if (SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&s_adapter))) && s_adapter != nullptr) {
+                s_failed = false;
+            } else {
+                s_adapter = nullptr;
+            }
+            factory->Release();
+        }
+        if (s_failed) {
+            log_message(LogLevel::INFO, "[Flat3D][framegen] video memory: the device's DXGI adapter is not available");
+            return out;
+        }
+    }
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (SUCCEEDED(s_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) && info.Budget != 0) {
+        out.valid = true;
+        out.budget = info.Budget;
+        out.usage = info.CurrentUsage;
+    }
+    return out;
 }
 
 } // namespace vrmod::flat3d::framegen
