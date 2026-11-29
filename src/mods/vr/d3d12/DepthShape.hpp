@@ -1,7 +1,8 @@
 #pragma once
 
 // D3D-free shape rules of the DSV Observer (DepthStencilCaptureObserver): which
-// depth buffers it may adopt as the scene depth, and which of several it keeps.
+// depth buffers it may adopt as the scene depth, and which of several it keeps
+// (AdoptionPolicy: by shape; SceneDepthPicker: among targets of the same shape).
 // Unit-tested in tests/Flat3DDepthShapeTests.cpp.
 //
 // The observer knows the presentation source extent (the engine's stereo target).
@@ -11,6 +12,7 @@
 // the same shape scaled down, padded by a few texels because UE quantizes scene
 // texture extents (multiples of 4 or 8) after rounding each axis on its own.
 
+#include <cstddef>
 #include <cstdint>
 
 namespace d3d12::depth_shape {
@@ -148,6 +150,150 @@ struct AdoptionPolicy {
         frame_best_area = 0;
         ++frame;
     }
+};
+
+// Which of several depth targets of the scene's shape IS the scene depth.
+//
+// The shape rules above cannot tell them apart: UE allocates CustomDepth (and a
+// few other depth-stencil targets) at the scene extent and format, and takes them
+// through the same write -> read windows. Following whichever had the last window
+// made the snapshot alternate between the scene depth and a nearly empty buffer
+// (Hogwarts Legacy: the waypoint's depth flickered between the scene's and none).
+//
+// Two signals, per resource identity (the pointer), between frame boundaries:
+//   - a HINT: the game's upscaler takes this resource as its depth input (DLSS
+//     EvaluateFeature). That is the scene depth by definition. While a hinted
+//     resource also takes depth windows, only hinted resources are captured.
+//   - window COUNTS: without a usable hint, the scene depth is written and read
+//     several times per frame (pre-pass, base pass, ...), a side target once. A
+//     resource is captured when its recent windows per frame are more than half
+//     of the busiest one's, so two scene depths (two scene passes with their own
+//     depth, an engine rotating two pooled targets) both stay in.
+// A resource never seen before is accepted in its first frame (no history to
+// judge it by: a reallocated scene depth must not cost a frame).
+class SceneDepthPicker {
+public:
+    static constexpr size_t kSlots = 8;
+    static constexpr uint64_t kHintFrames = 120;   // a hint counts this long without a refresh
+    static constexpr uint32_t kPeakHoldFrames = 8; // a resource's busiest frame is remembered this long
+
+    enum class Verdict : uint8_t {
+        ACCEPT = 0,
+        NOT_UPSCALER_INPUT, // another resource is the upscaler's depth input
+        FEWER_WINDOWS,      // fewer depth windows per frame than the busiest resource
+    };
+
+    // The upscaler evaluated with `resource` as its depth input this frame.
+    void hint(uintptr_t resource) {
+        if (resource == 0) {
+            return;
+        }
+        Slot& s = slot(resource);
+        s.hinted = true;
+        s.hint_frame = m_frame;
+    }
+
+    // A capture window of a shape-compatible depth resource: counts it, and says
+    // whether it may be captured.
+    Verdict on_window(uintptr_t resource) {
+        Slot& s = slot(resource);
+        ++s.cur;
+        s.last_frame = m_frame;
+        if (hint_fresh(s) || !s.seen_before) {
+            return Verdict::ACCEPT;
+        }
+        if (hints_usable()) {
+            return Verdict::NOT_UPSCALER_INPUT;
+        }
+        return (uint64_t)s.peak * 2 > m_peak_max ? Verdict::ACCEPT : Verdict::FEWER_WINDOWS;
+    }
+
+    // Frame boundary (the consumer re-arm). Frames without any window (present-
+    // only frames, loading screens) leave the counts alone.
+    void end_frame() {
+        bool any = false;
+        for (const Slot& s : m_slots) {
+            any = any || (s.used && s.cur != 0);
+        }
+        if (any) {
+            m_peak_max = 0;
+            for (Slot& s : m_slots) {
+                if (!s.used) {
+                    continue;
+                }
+                if (s.cur >= s.peak) {
+                    s.peak = s.cur;
+                    s.peak_age = 0;
+                } else if (++s.peak_age > kPeakHoldFrames) {
+                    s.peak = s.cur;
+                    s.peak_age = 0;
+                }
+                s.seen_before = s.seen_before || s.cur != 0;
+                s.cur = 0;
+                if (s.peak > m_peak_max) {
+                    m_peak_max = s.peak;
+                }
+            }
+        }
+        ++m_frame;
+    }
+
+    void reset() { *this = SceneDepthPicker{}; }
+
+    // The resource a NOT_UPSCALER_INPUT verdict was measured against (log), 0 if none.
+    uintptr_t hinted_resource() const {
+        for (const Slot& s : m_slots) {
+            if (s.used && hint_fresh(s) && (s.peak != 0 || s.cur != 0)) {
+                return s.key;
+            }
+        }
+        return 0;
+    }
+
+private:
+    struct Slot {
+        bool used{false};
+        bool hinted{false};
+        bool seen_before{false}; // took a depth window in an earlier frame
+        uintptr_t key{0};
+        uint32_t cur{0};         // windows since the last frame boundary
+        uint32_t peak{0};        // busiest recent frame
+        uint32_t peak_age{0};
+        uint64_t hint_frame{0};
+        uint64_t last_frame{0};
+    };
+
+    bool hint_fresh(const Slot& s) const { return s.hinted && m_frame - s.hint_frame <= kHintFrames; }
+
+    // A hinted resource that also takes depth windows: the hints name the scene
+    // depth. (An upscaler fed a COPY of the depth hints a resource that never
+    // takes a window; the counts decide then.)
+    bool hints_usable() const { return hinted_resource() != 0; }
+
+    Slot& slot(uintptr_t key) {
+        Slot* free_slot = nullptr;
+        Slot* evict = nullptr;
+        for (Slot& s : m_slots) {
+            if (s.used && s.key == key) {
+                return s;
+            }
+            if (!s.used) {
+                free_slot = free_slot != nullptr ? free_slot : &s;
+            } else if (evict == nullptr || s.last_frame < evict->last_frame) {
+                evict = &s; // least recently seen
+            }
+        }
+        Slot& s = free_slot != nullptr ? *free_slot : *evict;
+        s = Slot{};
+        s.used = true;
+        s.key = key;
+        s.last_frame = m_frame;
+        return s;
+    }
+
+    Slot m_slots[kSlots]{};
+    uint64_t m_frame{0};
+    uint32_t m_peak_max{0};
 };
 
 } // namespace d3d12::depth_shape

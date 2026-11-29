@@ -79,6 +79,12 @@ void DepthStencilCaptureObserver::reset() {
         m_depth_trace_expected_height = 0;
         m_depth_trace_expected_eye_width = 0;
         m_adoption = {};
+        m_picker.reset();
+        for (auto& k : m_picker_logged) {
+            k = 0;
+        }
+        m_picker_logs = 0;
+        m_picker_hint_logged = false;
         m_adopted_shape = depth_shape::Shape::NONE;
         m_adopted_width = 0;
         m_adopted_height = 0;
@@ -200,6 +206,7 @@ void DepthStencilCaptureObserver::request_ue5_rdg_depth_capture() {
         {
             std::scoped_lock _{m_trace_mutex};
             m_adoption.end_frame();
+            m_picker.end_frame();
         }
         m_ue5_rdg_depth_capture_requested.store(true, std::memory_order_release);
         m_capture_opening_budget.store(CAPTURE_OPENING_BUDGET_PER_FRAME, std::memory_order_release);
@@ -394,7 +401,55 @@ bool DepthStencilCaptureObserver::accept_candidate_window_locked(uintptr_t resou
     }
     const auto& candidate = m_traced_depth_resources.find(resource)->second;
     return m_adoption.on_window(classify_locked(candidate.width, candidate.height), candidate.width,
-                                candidate.height);
+                                candidate.height) &&
+           pick_scene_depth_locked(resource, candidate.width, candidate.height);
+}
+
+bool DepthStencilCaptureObserver::pick_scene_depth_locked(uintptr_t resource, uint64_t width, uint32_t height) {
+    using Verdict = depth_shape::SceneDepthPicker::Verdict;
+    const auto verdict = m_picker.on_window(resource);
+    if (verdict == Verdict::ACCEPT) {
+        return true;
+    }
+    // One line per refused resource (a handful at most: the log names them all).
+    bool logged = false;
+    for (const auto k : m_picker_logged) {
+        logged = logged || k == resource;
+    }
+    if (!logged && m_picker_logs < std::size(m_picker_logged)) {
+        m_picker_logged[m_picker_logs++] = resource;
+        if (verdict == Verdict::NOT_UPSCALER_INPUT) {
+            SPDLOG_INFO("[DepthObserver][scene-depth] ignoring depth 0x{:X} ({}x{}): same shape as the scene depth, but "
+                        "the game's upscaler takes 0x{:X} as its depth input (a side target such as CustomDepth)",
+                        resource, width, height, m_picker.hinted_resource());
+        } else {
+            SPDLOG_INFO("[DepthObserver][scene-depth] ignoring depth 0x{:X} ({}x{}): same shape as the scene depth, but "
+                        "it takes fewer depth windows per frame than another one (a side target such as CustomDepth)",
+                        resource, width, height);
+        }
+    }
+    return false;
+}
+
+void DepthStencilCaptureObserver::note_scene_depth_hint(ID3D12Resource* resource) {
+    if (resource == nullptr || !m_ue5_rdg_depth_capture_enabled.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto key = reinterpret_cast<uintptr_t>(resource);
+    bool log_first = false;
+    {
+        std::scoped_lock _{m_trace_mutex};
+        m_picker.hint(key);
+        if (!m_picker_hint_logged) {
+            m_picker_hint_logged = true;
+            log_first = true;
+        }
+    }
+    if (log_first) {
+        SPDLOG_INFO("[DepthObserver][scene-depth] the game's upscaler takes depth 0x{:X} as its input: while that "
+                    "resource has depth windows, other depth targets of the same shape are ignored",
+                    key);
+    }
 }
 
 bool DepthStencilCaptureObserver::note_adopted_shape_locked(depth_shape::Shape shape, uint64_t width,
@@ -482,6 +537,10 @@ bool DepthStencilCaptureObserver::try_adopt_depth_candidate_from_barrier(
         const auto shape = classify_locked(resource_desc.Width, resource_desc.Height);
         if (shape == depth_shape::Shape::NONE ||
             !m_adoption.on_window(shape, resource_desc.Width, resource_desc.Height)) {
+            return false;
+        }
+        // Several depth targets can share the shape: only the scene depth.
+        if (!pick_scene_depth_locked(resource_key, resource_desc.Width, resource_desc.Height)) {
             return false;
         }
         const char* const shape_text = depth_shape::name(shape);

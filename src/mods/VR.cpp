@@ -119,6 +119,12 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
         if (vr->flat3d_wants_dlss_depth() && depth) {
             vr->capture_dlss_depth_copy(InCmdList, depth, (int)nEye);
         }
+        // Flat3D "DSV Observer" source: the upscaler's depth input IS the scene
+        // depth, which tells it apart from other depth targets of the same shape
+        // (UE's CustomDepth). Identity only, nothing is copied.
+        if (vr->flat3d_wants_dsv_depth() && depth) {
+            vr->note_flat3d_scene_depth(depth);
+        }
 
         // Flat3D frame generation, motion vector tier 1: a plugin-free copy of the
         // view's region of the DLSS motion vectors (input MV subrect base + render
