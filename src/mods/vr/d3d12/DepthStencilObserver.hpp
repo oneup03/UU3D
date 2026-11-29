@@ -92,6 +92,12 @@ public:
     // The first-pass (left eye) copy of the two-window mode, null until one was made.
     Microsoft::WRL::ComPtr<ID3D12Resource> captured_first_depth_snapshot() const;
 
+    // The game's upscaler (DLSS EvaluateFeature) takes `resource` as its depth
+    // input: it is the scene depth. Other depth targets of the same shape (UE's
+    // CustomDepth) are then left alone - see depth_shape::SceneDepthPicker. Any
+    // thread; identity only, the pointer is never dereferenced.
+    void note_scene_depth_hint(ID3D12Resource* resource);
+
     void on_depth_stencil_view_created(
         ID3D12Resource* resource,
         const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
@@ -113,8 +119,12 @@ private:
     depth_shape::Shape classify_locked(uint64_t width, uint32_t height) const;
     bool is_trace_candidate_compatible_locked(uintptr_t resource) const;
     // A capture window of the selected candidate: its shape may be captured now
-    // (the adoption policy's verdict, which also records the window).
+    // (the adoption policy's verdict, which also records the window, then the
+    // scene depth picker's).
     bool accept_candidate_window_locked(uintptr_t resource);
+    // The picker's verdict for a capture window of a shape-compatible resource;
+    // logs a refused resource once.
+    bool pick_scene_depth_locked(uintptr_t resource, uint64_t width, uint32_t height);
     // Records the adopted shape; true when it changed (log_line is then set,
     // unless the change-log limit was reached).
     bool note_adopted_shape_locked(depth_shape::Shape shape, uint64_t width, uint32_t height,
@@ -155,6 +165,12 @@ private:
     uint32_t m_depth_trace_expected_eye_width{};
     // Exact before render-resolution shapes, the largest render-resolution one.
     depth_shape::AdoptionPolicy m_adoption{};
+    // Among depth targets of the same shape: the scene depth (upscaler hint, else
+    // depth windows per frame). Refused resources are logged once each.
+    depth_shape::SceneDepthPicker m_picker{};
+    uintptr_t m_picker_logged[8]{};
+    uint32_t m_picker_logs{};
+    bool m_picker_hint_logged{};
     depth_shape::Shape m_adopted_shape{depth_shape::Shape::NONE};
     uint64_t m_adopted_width{};
     uint32_t m_adopted_height{};

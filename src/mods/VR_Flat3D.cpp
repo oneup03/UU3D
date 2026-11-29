@@ -4276,10 +4276,7 @@ VR::Flat3DFrameGenBlock VR::flat3d_framegen_block_before_game() const {
     case RenderingMethod::NATIVE_STEREO:
         break;
     case RenderingMethod::ALTERNATE_FRAMEWARP:
-        if (!m_flat3d_framegen_afw_experimental->value()) {
-            return FG_METHOD_AFW;
-        }
-        break;
+        return FG_METHOD_AFW; // never under AFW (see is_flat3d_framegen_afw_cadence)
     default:
         return FG_METHOD_NATIVE;
     }
@@ -4318,10 +4315,8 @@ std::string VR::flat3d_framegen_status_reason() const {
     case FG_METHOD_NATIVE:
         return "Not supported with this rendering method.";
     case FG_METHOD_AFW:
-        return "Frame generation on Alternate Frame Warping is experimental and off. Tick \"Frame Gen on AFW "
-               "(Experimental)\" under Frame Generation to try it. Recommended instead: Rendering Method = "
-               "Alternating/AFR + Frame Generation (each eye is rendered every second frame you see instead of "
-               "every fourth).";
+        return "Not available with Alternate Frame Warping (AFW). Use Rendering Method = Alternating/AFR or "
+               "Synchronized Sequential with Frame Generation instead.";
     case FG_NO_PRESENT_ON_SKIP:
         return "This game does not present on skipped frames - use Synced Sequential or AFR";
     case FG_NSF_DEPTH_SOURCE: // no longer returned (any depth source arms)
@@ -4612,31 +4607,6 @@ void VR::flat3d_framegen_neutralise_game_framegen() {
     }
 }
 
-// Frame Gen on AFW (Experimental) is drawn right under the Frame Generation
-// checkbox while it matters (AFW + Frame Generation ticked), else in the
-// advanced view only. One control, one config key.
-bool VR::flat3d_framegen_afw_option_here() const {
-    return m_rendering_method->value() == RenderingMethod::ALTERNATE_FRAMEWARP && m_flat3d_framegen->value();
-}
-
-void VR::draw_flat3d_framegen_afw_option() {
-    if (!flat3d_framegen_afw_option_here() && !g_framework->is_advanced_view_enabled()) {
-        return;
-    }
-    m_flat3d_framegen_afw_experimental->draw("Frame Gen on AFW (Experimental)");
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip(
-            "EXPERIMENTAL. Frame Generation on top of Alternate Frame Warping (needs Frame\n"
-            "Generation on, DX12, the real PDAFWPlugin.dll). The game skips every other tick\n"
-            "or draw (Synced Sequential Method picks which): each engine frame renders one\n"
-            "eye and warps the other, and FSR interpolates both eyes in between. Each eye is\n"
-            "rendered only once per four shown frames, and each eye alternates rendered and\n"
-            "warped images, so expect shimmer, warp holes and view-dependent mismatches in\n"
-            "motion. Arms only once AFW is engaged; a warp miss drops back to plain AFW.\n"
-            "Alternating/AFR + Frame Generation is the recommended alternative.");
-    }
-}
-
 void VR::on_draw_sidebar_flat3d() {
     auto flat3d = get_flat3d_runtime();
     const bool active = is_using_flat3d();
@@ -4761,21 +4731,12 @@ void VR::on_draw_sidebar_flat3d() {
                               "one engine frame late. Native Stereo (incl. Native Stereo Fix): the game\n"
                               "skips every other tick or draw (Synced Sequential Method picks which) and\n"
                               "the presents alternate between a generated pair and the real one, one\n"
-                              "engine frame late. AFW: experimental (Frame Gen on AFW). DX12 only.\n"
+                              "engine frame late. Not available with AFW. DX12 only.\n"
                               "Moving objects use the game's DLSS or UE velocity motion vectors\n"
                               "(AFR / Synced: while the Ghosting Fix is active), camera motion\n"
                               "otherwise. The game's own frame generation is switched off while\n"
                               "this runs. VSync Override keeps its meaning: No-Tear Fast caps the\n"
                               "game at 1x refresh (Native: interval 1).");
-        }
-
-        // Frame Gen on AFW (Experimental): right under the checkbox while the
-        // method is AFW and Frame Generation is ticked (the status reason names
-        // it), otherwise only in the advanced view (Advanced section below).
-        if (flat3d_framegen_afw_option_here()) {
-            ImGui::Indent();
-            draw_flat3d_framegen_afw_option();
-            ImGui::Unindent();
         }
 
         if (const auto reason = flat3d_framegen_status_reason(); !reason.empty()) {
@@ -4807,12 +4768,6 @@ void VR::on_draw_sidebar_flat3d() {
                 } else {
                     text_disabled_wrapped(st.vram.c_str());
                 }
-            }
-            if (is_flat3d_framegen_afw_cadence()) {
-                text_disabled_wrapped("Experimental AFW frame generation: each eye is rendered once per four shown "
-                                      "frames and alternates rendered and warped images; the warped eye's depth is "
-                                      "reprojected from the rendered eye, motion vectors are camera motion only. AFR + "
-                                      "Frame Generation is the recommended alternative.");
             }
             if (is_flat3d_framegen_native_cadence() || is_flat3d_framegen_afw_cadence()) {
                 if (flat3d_framegen_native_pacing()) {
@@ -5486,11 +5441,6 @@ void VR::on_draw_sidebar_flat3d() {
                     "line every 5 seconds showing whether the skipped frames still present.\n"
                     "Leave off.");
             }
-        }
-        // The same control as under Frame Generation (drawn there instead while
-        // the method is AFW and Frame Generation is ticked).
-        if (!flat3d_framegen_afw_option_here()) {
-            draw_flat3d_framegen_afw_option();
         }
         if (m_flat3d_framegen_nsf_left_probe->should_draw_option()) {
             m_flat3d_framegen_nsf_left_probe->draw("Frame Gen NSF Left Depth Probe");

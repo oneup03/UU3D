@@ -1,4 +1,5 @@
-// The DSV Observer's depth shape rules and adoption policy (DepthShape.hpp).
+// The DSV Observer's depth shape rules, adoption policy and scene depth picker
+// (DepthShape.hpp).
 #include <cstdint>
 #include <iostream>
 #include <string>
@@ -158,6 +159,131 @@ void test_policy(Checker& c) {
         c.expect(p.on_window(Shape::SCALED_EYE, 1284, 724), "exact gone: scaled again after the grace frames");
     }
 }
+
+// Which of several same-shaped depth targets is the scene depth.
+void test_picker(Checker& c) {
+    using Picker = ds::SceneDepthPicker;
+    using V = Picker::Verdict;
+    const uintptr_t S = 0x1000, S2 = 0x2000, D = 0x3000, COPY = 0x4000, A = 0x5000, B = 0x6000;
+
+    // Hogwarts Legacy: the scene depth (two windows per scene pass) and CustomDepth
+    // (one), the same 1284x724 shape; DLSS takes the scene depth as its input, the
+    // hint arriving AFTER the frame's depth windows.
+    {
+        Picker p{};
+        // First frame: nothing is known yet, both are captured.
+        c.expect(p.on_window(S) == V::ACCEPT && p.on_window(D) == V::ACCEPT && p.on_window(S) == V::ACCEPT,
+                 "upscaler hint: the first frame accepts every resource (no history)");
+        p.hint(S);
+        p.end_frame();
+        bool scene_ok = true, side_refused = true;
+        for (int f = 0; f < 300; ++f) {
+            scene_ok &= p.on_window(S) == V::ACCEPT;
+            side_refused &= p.on_window(D) == V::NOT_UPSCALER_INPUT;
+            scene_ok &= p.on_window(S) == V::ACCEPT;
+            p.hint(S);
+            p.end_frame();
+        }
+        c.expect(scene_ok, "upscaler hint: the scene depth is always captured");
+        c.expect(side_refused, "upscaler hint: the side target is never captured after the first frame");
+        c.expect(p.hinted_resource() == S, "upscaler hint: the hinted resource is reported");
+
+        // The scene depth is reallocated: the new one is captured at once (new),
+        // then by its own hint; the side target stays out.
+        c.expect(p.on_window(S2) == V::ACCEPT, "reallocated scene depth: captured in its first frame");
+        c.expect(p.on_window(D) == V::NOT_UPSCALER_INPUT, "reallocated scene depth: the side target stays out");
+        p.hint(S2);
+        p.end_frame();
+        c.expect(p.on_window(S2) == V::ACCEPT, "reallocated scene depth: captured by its hint");
+        p.hint(S2);
+        p.end_frame();
+
+        // The upscaler is switched off: the hints run out, the window counts decide.
+        bool ok = true;
+        for (uint64_t f = 0; f < Picker::kHintFrames + 2; ++f) {
+            p.on_window(S2);
+            p.on_window(D);
+            p.on_window(S2);
+            p.end_frame();
+        }
+        ok &= p.on_window(S2) == V::ACCEPT;
+        c.expect(ok, "hints expired: the busier resource is captured");
+        c.expect(p.on_window(D) == V::FEWER_WINDOWS, "hints expired: the side target is refused by its window count");
+    }
+
+    // No upscaler: window counts. Two windows per frame against one.
+    {
+        Picker p{};
+        p.on_window(S);
+        p.on_window(D);
+        p.on_window(S);
+        p.end_frame();
+        c.expect(p.on_window(S) == V::ACCEPT, "counts: the scene depth (2 windows a frame)");
+        c.expect(p.on_window(D) == V::FEWER_WINDOWS, "counts: the side target (1 window a frame)");
+        p.on_window(S);
+        p.end_frame();
+        // A present-only frame (no windows) changes nothing.
+        p.end_frame();
+        c.expect(p.on_window(D) == V::FEWER_WINDOWS && p.on_window(S) == V::ACCEPT,
+                 "counts: a frame without windows keeps the verdicts");
+    }
+
+    // Two scene depths (two scene passes with their own depth): both stay in,
+    // also when one pass has a window more than the other.
+    {
+        Picker p{};
+        for (int f = 0; f < 4; ++f) {
+            p.on_window(S);
+            p.on_window(S);
+            p.on_window(S);
+            p.on_window(S2);
+            p.on_window(S2);
+            p.end_frame();
+        }
+        c.expect(p.on_window(S) == V::ACCEPT && p.on_window(S2) == V::ACCEPT,
+                 "two scene depths (3 and 2 windows): both captured");
+    }
+
+    // An engine rotating two pooled depth targets frame by frame: both stay in.
+    {
+        Picker p{};
+        bool ok = true;
+        for (int f = 0; f < 40; ++f) {
+            const uintptr_t r = (f & 1) != 0 ? B : A;
+            ok &= p.on_window(r) == V::ACCEPT;
+            ok &= p.on_window(r) == V::ACCEPT;
+            p.end_frame();
+        }
+        c.expect(ok, "rotating pooled depth targets: every frame captured");
+    }
+
+    // An upscaler fed a COPY of the depth: the hinted resource never takes a
+    // depth window, so the hints are not used and the counts decide.
+    {
+        Picker p{};
+        for (int f = 0; f < 4; ++f) {
+            p.on_window(S);
+            p.on_window(D);
+            p.on_window(S);
+            p.hint(COPY);
+            p.end_frame();
+        }
+        c.expect(p.on_window(S) == V::ACCEPT, "hint on a copy: the scene depth by its window count");
+        c.expect(p.on_window(D) == V::FEWER_WINDOWS, "hint on a copy: the side target by its window count");
+        c.expect(p.hinted_resource() == 0, "hint on a copy: no usable hint");
+    }
+
+    // A single depth target is never refused, whatever its count.
+    {
+        Picker p{};
+        bool ok = true;
+        for (int f = 0; f < 20; ++f) {
+            ok &= p.on_window(S) == V::ACCEPT;
+            p.end_frame();
+        }
+        c.expect(ok, "a single depth target is always captured");
+    }
+}
 } // namespace
 
 int test_flat3d_depth_shape() {
@@ -165,5 +291,6 @@ int test_flat3d_depth_shape() {
     Checker c{failures};
     test_classify(c);
     test_policy(c);
+    test_picker(c);
     return failures;
 }

@@ -739,7 +739,7 @@ public:
         FG_NO_PRESENT_ON_SKIP, // Native: skipped ticks / draws do not present in this game (session latch)
         FG_NSF_DEPTH_SOURCE,  // unused since the Native Stereo Fix arms with any depth source (kept for the enum's order)
         FG_NSF_LEFT_DEPTH,    // Native Stereo Fix: not even the right eye's depth (the source's depth at Present) is usable
-        // AFW (experimental, Flat3D_FrameGenAfwExperimental):
+        // AFW cadence (retired, see is_flat3d_framegen_afw_cadence; never reported):
         FG_AFW_WARMUP,        // AFW is in its warmup / method-switch / resolution-change window
         FG_AFW_WARP,          // the last AFW warp attempt did not engage (plugin or its depth missing)
         FG_AFW_SAME_EYE,      // with the skip running the game rendered the same eye every frame (session latch)
@@ -805,17 +805,15 @@ public:
     bool flat3d_framegen_wants_native_eye_records() const {
         return is_flat3d_framegen_requested() && is_flat3d_framegen_native_cadence();
     }
-    // The AFW cadence (EXPERIMENTAL, the Flat3D_FrameGenAfwExperimental option):
-    // Alternate Frame Warping with the Native present-only cadence on
-    // top - the engine skips every other tick / draw, each engine frame renders
-    // one eye and the PDAFW plugin warps the other, FSR interpolates both eyes on
-    // the scene-fresh present and the present-only one shows the real (rendered +
-    // warped) pair. Each eye is rendered once per four shown pairs. Not extreme
-    // compatibility. Off: AFW reports FG_METHOD_AFW as before.
-    bool is_flat3d_framegen_afw_cadence() const {
-        return m_rendering_method->value() == RenderingMethod::ALTERNATE_FRAMEWARP && !m_extreme_compat_mode->value() &&
-               m_flat3d_framegen_afw_experimental->value();
-    }
+    // The AFW cadence: RETIRED (2026-11-29). It was an experimental option
+    // (Flat3D_FrameGenAfwExperimental): Alternate Frame Warping with the Native
+    // present-only cadence on top - each engine frame renders one eye and the
+    // PDAFW plugin warps the other, FSR interpolates both eyes. Each eye was
+    // rendered once per four shown pairs and alternated rendered and warped
+    // images; in game (Hogwarts Legacy) the result was not usable, so the option
+    // is gone and frame generation never arms under AFW (FG_METHOD_AFW). Always
+    // false: the AFW cadence code behind it is dormant.
+    bool is_flat3d_framegen_afw_cadence() const { return false; }
     // AFW frame generation requested: the view-offset hook pushes one eye record
     // per draw (and the camera ring a record of the warped eye's view), consumed
     // in build_flat3d_frame_params; on_frame_flat3d feeds the warp scene-fresh
@@ -865,11 +863,6 @@ public:
     // Why frame generation is not running, one line for the 3D Display page
     // (empty once armed). VR_Flat3D.cpp.
     std::string flat3d_framegen_status_reason() const;
-    // 3D Display page: "Frame Gen on AFW (Experimental)" sits right under the
-    // Frame Generation checkbox while the method is AFW and Frame Generation is
-    // ticked, otherwise in the advanced view only. VR_Flat3D.cpp.
-    bool flat3d_framegen_afw_option_here() const;
-    void draw_flat3d_framegen_afw_option();
     // One log line per arm / disarm transition, with the reason (present thread).
     void flat3d_framegen_log_transition();
     // Game thread: keep the game's own frame generation off while ours is armed.
@@ -1046,6 +1039,11 @@ public:
     // per-draw path).
     bool flat3d_wants_dsv_depth() const {
         return flat3d_depth_source() == FLAT3D_DEPTH_DSV_OBSERVER && m_is_d3d12;
+    }
+    // NGX EvaluateFeature hook: the DLSS depth input is the scene depth. Tells
+    // the DSV Observer which of several same-shaped depth targets to capture.
+    void note_flat3d_scene_depth(ID3D12Resource* depth) {
+        m_d3d12.note_flat3d_scene_depth(depth);
     }
 
     // The "DLSS Depth" source snapshots the game's DLSS input depth into our own
@@ -2480,15 +2478,8 @@ private:
     // Per-eye frame generation (AMD FSR 3.1, D3D12 only): each eye is
     // interpolated on its own before the 3D pack, so every present carries a
     // complete new pair. Native Stereo (incl. the Native Stereo Fix layout),
-    // Synced Sequential and Alternating/AFR; AFW only with the experimental
-    // option below (is_flat3d_framegen_armed()).
+    // Synced Sequential and Alternating/AFR; never AFW (is_flat3d_framegen_armed()).
     const ModToggle::Ptr m_flat3d_framegen{ ModToggle::create(generate_name("Flat3D_FrameGen"), false) };
-    // EXPERIMENTAL (off by default): frame generation on top of Alternate Frame
-    // Warping (is_flat3d_framegen_afw_cadence). Off: AFW reports FG_METHOD_AFW.
-    // Drawn right under the Frame Generation checkbox while the method is AFW and
-    // Frame Generation is ticked, otherwise in the advanced view only (one
-    // control; on_draw_sidebar_flat3d decides where).
-    const ModToggle::Ptr m_flat3d_framegen_afw_experimental{ ModToggle::create(generate_name("Flat3D_FrameGenAfwExperimental"), false) };
     // AFW frame generation: the last warp attempt engaged (D3D12 side), and the
     // same-eye session latch (bit per skip kind, see latch_flat3d_framegen_afw_same_eye).
     std::atomic<bool> m_fg_afw_warp_engaged{false};
@@ -2876,7 +2867,6 @@ public:
             *m_flat3d_framegen_debug_view,
             *m_flat3d_framegen_probe,
             *m_flat3d_framegen_nsf_left_probe,
-            *m_flat3d_framegen_afw_experimental,
             *m_flat3d_force_sdr,
             *m_flat3d_window_hold,
             *m_flat3d_keep_saved_video_settings,
