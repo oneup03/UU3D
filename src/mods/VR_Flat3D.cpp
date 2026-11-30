@@ -445,10 +445,63 @@ void flat3d_pack_reread_poll() {
     });
 }
 
+// --- Packed-native cursor confinement ---------------------------------------
+// The engine's window is one eye's slice of the real one, so its UI and its
+// hit-testing live in that slice only (the left half of a full-SbS panel, the
+// top eye's rows of a frame-packed frame). The rest of the real window is dead
+// to the mouse: a pointer that wanders there clicks nothing and drops off the
+// per-eye cursor, which maps the slice over the whole eye. So while the game
+// is in the foreground the pointer is kept inside the slice.
+//
+// A poll rather than a ClipCursor hook: the game's own lock is computed from
+// the spoofed window rect and already sits inside the slice, so it is kept as
+// it is (the intersection); only a clip that reaches outside the slice - none
+// at all, or one a title built from the real window - is cut down to it.
+// Windows drops the clip itself when the foreground changes, so there is
+// nothing to hand back on alt-tab. Present thread.
+void flat3d_confine_cursor(HWND wnd, bool confine) {
+    static bool ours = false;
+
+    const bool foreground = wnd != nullptr && GetForegroundWindow() == wnd && !IsIconic(wnd);
+
+    if (!confine || !foreground) {
+        // Still in front but no longer packed-native: let the pointer out. The
+        // engine re-applies its own lock, if it has one, on the re-read.
+        if (ours && foreground) {
+            ClipCursor(nullptr);
+        }
+        ours = false;
+        return;
+    }
+
+    RECT slice{};
+    POINT origin{0, 0};
+    RECT current{};
+
+    // Plain GetClientRect: the spoofed rect IS the slice.
+    if (!GetClientRect(wnd, &slice) || !ClientToScreen(wnd, &origin) || !GetClipCursor(&current) ||
+        slice.right <= 0 || slice.bottom <= 0) {
+        return;
+    }
+
+    OffsetRect(&slice, origin.x, origin.y);
+
+    RECT wanted{};
+    if (!IntersectRect(&wanted, &current, &slice)) {
+        wanted = slice;
+    }
+
+    if (!EqualRect(&wanted, &current)) {
+        ClipCursor(&wanted);
+        ours = true;
+    }
+}
+
 // Stop showing the engine a slice and let it read the real rect again.
 void flat3d_clientspoof_release() {
     if (g_flat3d_clientspoof_active.exchange(false, std::memory_order_acq_rel)) {
         g_pack_reread.active = false;
+        flat3d_confine_cursor(g_flat3d_clientspoof_hwnd.load(std::memory_order_acquire), false);
         flat3d_post_size_reread(g_flat3d_clientspoof_hwnd.load(std::memory_order_acquire));
         spdlog::info("[Flat3D] Native Render + Upscale: client-rect spoof released");
     }
@@ -2730,6 +2783,8 @@ void VR::update_flat3d_params() {
             }
 
             flat3d_pack_reread_poll();
+            flat3d_confine_cursor(g_framework->get_window(),
+                                  g_flat3d_clientspoof_active.load(std::memory_order_acquire));
         } else {
             flat3d_clientspoof_release();
         }
@@ -3960,7 +4015,9 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
     // cursor is suppressed in on_message). Geometry mode lands it on the scene
     // surface under the tip, but flattens to GUI depth while a full-screen UI is
     // up (same rule as the other depth elements).
-    const int32_t cursor_mode = m_flat3d_cursor_mode->value(); // 0 None, 1 GUI, 2 Geometry
+    // On a packed-native output "None" acts as GUI Depth: the system cursor
+    // would show in one eye's slice only (flat3d_effective_cursor_mode).
+    const int32_t cursor_mode = flat3d_effective_cursor_mode(); // 0 None, 1 GUI, 2 Geometry
     p.cursor_size_px = (float)m_flat3d_cursor_size->value();
 
     if (cursor_mode != 0 && flat3d->game_wants_cursor.load()) {
@@ -5323,8 +5380,13 @@ void VR::on_draw_sidebar_flat3d() {
                               "scene surface under the tip (needs a scene depth source; falls\n"
                               "back to GUI depth over full-screen menus).");
         }
-        if (m_flat3d_cursor_mode->value() != 0) {
+        if (flat3d_effective_cursor_mode() != 0) {
             m_flat3d_cursor_size->draw("Cursor Size (px)");
+        }
+        if (m_flat3d_cursor_mode->value() == 0 && flat3d_native_pack_engaged()) {
+            text_disabled_wrapped("Full Side-by-Side / Frame Packed output: the per-eye cursor is used at "
+                                  "GUI Depth (the system cursor would show in one eye only), and the mouse "
+                                  "is kept inside the game's view.");
         }
         text_disabled_wrapped("Depths are relative to the (auto-)convergence: 1.0 = at the "
                               "screen plane (no shift, no scaling). Below 1 pops out, above 1 "
