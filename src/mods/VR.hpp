@@ -880,6 +880,15 @@ public:
         return m_flat3d_native_pack.load(std::memory_order_acquire);
     }
 
+    // The Stereo Cursor mode in effect (0 None, 1 GUI Depth, 2 Geometry). On a
+    // packed-native output the system cursor can only ever show inside ONE
+    // eye's slice of the display, so "None" becomes GUI Depth there: the
+    // per-eye cursor is the only one both eyes can see.
+    int32_t flat3d_effective_cursor_mode() const {
+        const auto mode = m_flat3d_cursor_mode->value();
+        return (mode == 0 && flat3d_native_pack_engaged()) ? 1 : mode;
+    }
+
 
     // The DSV-observer depth source is D3D12-only. It installs no engine hook
     // (unlike the pool path) and sees depth allocated at any time (unlike the
