@@ -4131,7 +4131,7 @@ bool VR::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_param) {
     // 3D Display stereo cursor: keep the game from arming a hardware cursor —
     // the OS composites it flat on top of the stereo output (one copy at
     // screen depth). The compositor draws the per-eye cursor instead.
-    if (message == WM_SETCURSOR && is_using_flat3d() && m_flat3d_cursor_mode->value() != 0) {
+    if (message == WM_SETCURSOR && is_using_flat3d() && flat3d_effective_cursor_mode() != 0) {
         SetCursor(nullptr);
         return false;
     }
