@@ -3069,8 +3069,8 @@ void VR::update_flat3d_params() {
                 if (cap != s_last_logged_cap) {
                     s_last_logged_cap = cap;
                     if (native_fg) {
-                        spdlog::info("[Flat3D] No-Tear Fast with {} frame generation: interval 1, t.MaxFPS "
-                                     "uncapped (display {} Hz)", is_flat3d_framegen_afw_cadence() ? "AFW" : "Native", hz);
+                        spdlog::info("[Flat3D] No-Tear Fast with Native frame generation: interval 1, t.MaxFPS "
+                                     "uncapped (display {} Hz)", hz);
                     } else {
                         spdlog::info("[Flat3D] No-Tear Fast cap: t.MaxFPS={} (display {} Hz x {})", cap, hz, mult);
                     }
@@ -3451,81 +3451,6 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
                 flat3d->pair_match_count = 0;
                 s_afr_pops = s_afr_missing = s_afr_ambiguous = s_afr_dups = s_afr_dropped = s_afr_slot_mismatch = 0;
             }
-        } else if (p.warp_frame && flat3d_framegen_wants_afw_eye_records()) {
-            // AFW frame generation (experimental): the view-offset hook pushes one
-            // record per draw (bit1 = the eye it rendered), keyed like the other
-            // cadences. AFW renders one eye per engine frame; the warp, the camera
-            // data and this present's eye slot all follow frame parity
-            // (afr_left_eye above), which is kept: a fresh frame is proven by
-            // records of its presenting frame naming exactly one eye, that eye.
-            // Records are consumed only on an engine-frame change (as Native), so
-            // a present-only present (the engine skipped this tick / draw) never
-            // eats the next frame's; older ones are dropped and move the serial.
-            static uint32_t s_afw_drop_serial = 0; // never reset
-            static uint32_t s_afw_fresh = 0;
-            static uint32_t s_afw_po = 0;
-            static uint32_t s_afw_proven = 0;
-            static uint32_t s_afw_missing = 0;
-            static uint32_t s_afw_both = 0;
-            static uint32_t s_afw_mismatch = 0;
-            static uint32_t s_afw_dropped = 0;
-            static uint32_t s_afw_late = 0;
-            static uint32_t s_afw_consumed = 0;
-            static bool s_afw_have_consumed = false;
-            static auto s_afw_last_diag = std::chrono::steady_clock::now();
-
-            const uint32_t presenting_frame = (uint32_t)m_render_frame_count;
-            uint8_t eyes = 0;
-            if (new_engine_frame) {
-                while (!flat3d->pair_second_fifo.empty() &&
-                       (int32_t)(flat3d->pair_second_fifo.front().frame - presenting_frame) < 0) {
-                    if (s_afw_have_consumed && flat3d->pair_second_fifo.front().frame == s_afw_consumed) {
-                        ++s_afw_late;
-                    } else {
-                        ++s_afw_dropped;
-                        ++s_afw_drop_serial;
-                    }
-                    flat3d->pair_second_fifo.pop_front();
-                }
-                while (!flat3d->pair_second_fifo.empty() && flat3d->pair_second_fifo.front().frame == presenting_frame) {
-                    eyes |= (uint8_t)(1u << ((flat3d->pair_second_fifo.front().flags >> 1) & 1u));
-                    flat3d->pair_second_fifo.pop_front();
-                }
-                if (eyes != 0) {
-                    s_afw_consumed = presenting_frame;
-                    s_afw_have_consumed = true;
-                }
-                ++s_afw_fresh;
-            } else {
-                ++s_afw_po;
-            }
-            const uint8_t parity_bit = (uint8_t)(1u << (p.afr_left_eye ? 0 : 1));
-            p.afr_pair_record_valid = new_engine_frame && eyes == parity_bit;
-            if (new_engine_frame) {
-                if (p.afr_pair_record_valid) {
-                    ++s_afw_proven;
-                } else if (eyes == 0) {
-                    ++s_afw_missing;
-                } else if (eyes == 0b11u) {
-                    ++s_afw_both;
-                } else {
-                    ++s_afw_mismatch; // the record's eye is not the parity eye the warp will use
-                }
-            }
-            p.afr_pair_drop_serial = s_afw_drop_serial + flat3d->pair_overflow_count;
-
-            const auto now = std::chrono::steady_clock::now();
-            if (now - s_afw_last_diag >= std::chrono::seconds(5)) {
-                s_afw_last_diag = now;
-                spdlog::info("[Flat3D][afw-eye] pushes={} fresh={} proven={} missing={} both_eyes={} slot_mismatch={} "
-                             "present_only={} drops={} late={} fifo={}",
-                             flat3d->pair_push_count, s_afw_fresh, s_afw_proven, s_afw_missing, s_afw_both,
-                             s_afw_mismatch, s_afw_po, s_afw_dropped, s_afw_late, flat3d->pair_second_fifo.size());
-                flat3d->pair_push_count = 0;
-                flat3d->pair_match_count = 0;
-                s_afw_fresh = s_afw_po = s_afw_proven = s_afw_missing = s_afw_both = s_afw_mismatch = 0;
-                s_afw_dropped = s_afw_late = 0;
-            }
         } else if (!p.afr_frame && flat3d_framegen_wants_native_eye_records()) {
             // Native Stereo with frame generation requested: the view-offset hook
             // pushes one draw record per eye per frame (deduplicated), keyed by
@@ -3667,9 +3592,8 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
     // whose skips do not present is latched off for the session (no present-only
     // frame, so frame generation could only halve the frame rate), with the
     // status "This game does not present on skipped frames - use Synced
-    // Sequential or AFR". No other pacing takes over. The experimental AFW
-    // cadence runs the same skip, so the same measurement and latch.
-    if (flat3d != nullptr && flat3d_framegen_wants_skip_cadence()) {
+    // Sequential or AFR". No other pacing takes over.
+    if (flat3d != nullptr && flat3d_framegen_wants_native_eye_records()) {
         static vrmod::flat3d::framegen::SkipPresentMonitor s_monitor{};
         static bool s_skipping = false;
         static uint32_t s_presents = 0;
@@ -3706,14 +3630,14 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
                     s_last_verdict = verdict;
                     if (verdict == vrmod::flat3d::framegen::SkipVerdict::NO_PRESENT) {
                         m_fg_native_no_present.store(true, std::memory_order_release);
-                        spdlog::warn("[Flat3D][framegen] {} frame generation off for this session: skipped "
+                        spdlog::warn("[Flat3D][framegen] Native frame generation off for this session: skipped "
                                      "frames do not present in this game (presents={} draws={} skipped={}) - use "
                                      "Synced Sequential or AFR",
-                                     is_flat3d_framegen_afw_cadence() ? "AFW" : "Native", s_presents, draws, skips);
+                                     s_presents, draws, skips);
                     } else if (verdict == vrmod::flat3d::framegen::SkipVerdict::PRESENTS) {
-                        spdlog::info("[Flat3D][framegen] {}: skipped frames present in this game (presents={} "
+                        spdlog::info("[Flat3D][framegen] native: skipped frames present in this game (presents={} "
                                      "draws={} skipped={})",
-                                     is_flat3d_framegen_afw_cadence() ? "afw" : "native", s_presents, draws, skips);
+                                     s_presents, draws, skips);
                     }
                 }
                 s_presents = 0;
@@ -4209,38 +4133,12 @@ VR::Flat3DFrameGenBlock VR::flat3d_framegen_block() const {
         }
     }
 
-    // AFW cadence (experimental): the same present-only skip, so the same latch;
-    // armed only while AFW is really engaged - past its warmup / method-switch /
-    // resolution-change windows and with the last warp attempt ENGAGED - and not
-    // latched for rendering the same eye every frame under this skip kind.
-    if (is_flat3d_framegen_afw_cadence()) {
-        if (m_fg_native_no_present.load(std::memory_order_acquire)) {
-            return FG_NO_PRESENT_ON_SKIP;
-        }
-        if (!flat3d_framegen_afw_windows_clear()) {
-            return FG_AFW_WARMUP;
-        }
-        if (!m_fg_afw_warp_engaged.load(std::memory_order_acquire)) {
-            return FG_AFW_WARP;
-        }
-        if ((m_fg_afw_same_eye.load(std::memory_order_acquire) & flat3d_framegen_skip_kind_bit()) != 0) {
-            return FG_AFW_SAME_EYE;
-        }
-    }
-
     return FG_ARMED;
 }
 
 bool VR::flat3d_framegen_native_skip_wanted() const {
-    return (is_flat3d_framegen_native_cadence() || is_flat3d_framegen_afw_cadence()) &&
-           flat3d_framegen_block() == FG_ARMED && m_d3d12.get_flat3d_framegen_native_ready();
-}
-
-bool VR::flat3d_framegen_afw_windows_clear() const {
-    // The windows of is_using_afw() (it is not const; plain ints written on the
-    // present thread, read here from either thread).
-    return m_rendering_method->value() == RenderingMethod::ALTERNATE_FRAMEWARP && afw_since_inject_frame_count >= 90 &&
-           afw_switching_skip_frames == 0 && afw_resolution_change_skip_frames == 0 && !is_using_2d_screen();
+    return is_flat3d_framegen_native_cadence() && flat3d_framegen_block() == FG_ARMED &&
+           m_d3d12.get_flat3d_framegen_native_ready();
 }
 
 VR::Flat3DFrameGenBlock VR::flat3d_framegen_block_before_game() const {
@@ -4268,15 +4166,14 @@ VR::Flat3DFrameGenBlock VR::flat3d_framegen_block_before_game() const {
     // Strict Synced Sequential (is_using_synchronized_afr() also covers AFW's
     // warmup / resolution-change windows and extreme-compat Native, which are
     // not this cadence), plain Alternating/AFR, or Native Stereo (incl. the
-    // Native Stereo Fix layout). AFW stays off unless the experimental option is
-    // on (its warmup windows block later, in flat3d_framegen_block).
+    // Native Stereo Fix layout). AFW, including its warmup windows, stays off.
     switch (m_rendering_method->value()) {
     case RenderingMethod::SYNCHRONIZED:
     case RenderingMethod::ALTERNATING:
     case RenderingMethod::NATIVE_STEREO:
         break;
     case RenderingMethod::ALTERNATE_FRAMEWARP:
-        return FG_METHOD_AFW; // never under AFW (see is_flat3d_framegen_afw_cadence)
+        return FG_METHOD_AFW;
     default:
         return FG_METHOD_NATIVE;
     }
@@ -4358,18 +4255,6 @@ std::string VR::flat3d_framegen_status_reason() const {
             return "Off - Native Stereo Fix: the right eye's depth is missing, so neither eye has depth.";
         }
     }
-    case FG_AFW_WARMUP:
-        return "Experimental AFW frame generation: waiting for Alternate Frame Warping to engage (warmup, method "
-               "switch or resolution change).";
-    case FG_AFW_WARP:
-        return "Experimental AFW frame generation: waiting for the AFW warp to engage (it needs the real "
-               "PDAFWPlugin.dll and depth for the warp - see Warp depth feed). Plain AFW meanwhile.";
-    case FG_AFW_SAME_EYE:
-        return std::string{"Off - experimental AFW frame generation: with every other "} +
-               (flat3d_framegen_skip_kind_bit() == 2u ? "viewport draw" : "engine tick") +
-               " skipped, this game rendered the same eye on every frame (its frame number counts the skipped "
-               "frames), so the warp never refreshed the other eye. Try the other Synced Sequential Method, or use "
-               "AFR + Frame Generation.";
     case FG_EXTREME_COMPAT:
         return "Not supported with Extreme Compatibility Mode yet.";
     case FG_GAME_FRAMEGEN: {
@@ -4769,7 +4654,7 @@ void VR::on_draw_sidebar_flat3d() {
                     text_disabled_wrapped(st.vram.c_str());
                 }
             }
-            if (is_flat3d_framegen_native_cadence() || is_flat3d_framegen_afw_cadence()) {
+            if (is_flat3d_framegen_native_cadence()) {
                 if (flat3d_framegen_native_pacing()) {
                     text_disabled_wrapped("The game runs at half the pair rate: every other tick / draw is skipped "
                                           "and its present shows the real pair.");

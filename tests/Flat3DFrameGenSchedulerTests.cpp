@@ -127,12 +127,12 @@ fg::PresentInput afr_repeat(uint32_t frame, int eye) {
     return in;
 }
 
-// Native / AFW with the skip cadence running: a fresh present carries an
+// Native with the skip cadence running: a fresh present carries an
 // engine-frame change, both eyes' draw records and both eyes ingested; a
 // present-only frame has none of them.
-fg::PresentInput native_fresh(uint32_t frame, Method method = Method::NATIVE, uint32_t serial = 0) {
+fg::PresentInput native_fresh(uint32_t frame, uint32_t serial = 0) {
     fg::PresentInput in{};
-    in.method = method;
+    in.method = Method::NATIVE;
     in.armed = true;
     in.cadence_on = true;
     in.record_valid = true;
@@ -143,34 +143,11 @@ fg::PresentInput native_fresh(uint32_t frame, Method method = Method::NATIVE, ui
     return in;
 }
 
-fg::PresentInput native_po(uint32_t frame, Method method = Method::NATIVE, uint32_t serial = 0) {
-    auto in = native_fresh(frame, method, serial);
+fg::PresentInput native_po(uint32_t frame, uint32_t serial = 0) {
+    auto in = native_fresh(frame, serial);
     in.new_engine_frame = false;
     in.record_valid = false;
     in.refresh_mask = 0;
-    return in;
-}
-
-// AFW (experimental) with the skip cadence running: a fresh present renders one
-// eye (it alternates with the frame) and the warp supplies the other; a
-// present-only frame is the Native one.
-fg::PresentInput afw_fresh(uint32_t frame, int eye, uint32_t serial = 0) {
-    auto in = native_fresh(frame, Method::AFW, serial);
-    in.rendered_eye = (int8_t)eye;
-    in.fresh_eye = (uint8_t)eye;
-    return in;
-}
-
-fg::PresentInput afw_po(uint32_t frame, uint32_t serial = 0) {
-    return native_po(frame, Method::AFW, serial);
-}
-
-// The warp did not produce the other eye: the compositor ingests the rendered
-// eye only (plain AFR fallback).
-fg::PresentInput afw_miss(uint32_t frame, int eye) {
-    auto in = afw_fresh(frame, eye);
-    in.warp_missed = true;
-    in.refresh_mask = 1u << eye;
     return in;
 }
 
@@ -660,29 +637,29 @@ void test_native(int& failures) {
         if (!condition) { ++failures; std::cerr << "FAILED: " << message << '\n'; }
     };
 
-    // 8. Fresh / present-only alternation, Native and AFW alike.
-    for (const auto method : {Method::NATIVE, Method::AFW}) {
+    // 8. Fresh / present-only alternation.
+    {
         Replay r{failures};
-        auto d = r.step(native_fresh(100, method), "native 100");
+        auto d = r.step(native_fresh(100), "native 100");
         expect(d.action == Action::RESET && d.dispatch == 0b11 && d.reset == 0b11, "native: first fresh restarts");
-        d = r.step(native_po(100, method), "native po 100");
+        d = r.step(native_po(100), "native po 100");
         expect(d.action == Action::SHOW_REAL && d.dispatch == 0, "native: present-only shows real");
-        d = r.step(native_fresh(101, method), "native 101");
+        d = r.step(native_fresh(101), "native 101");
         expect(d.action == Action::GENERATE && d.show_generated == 0b11 && d.generated_index == 1 && d.reset == 0,
                "native: fresh after a present-only generates");
-        d = r.step(native_po(101, method), "native po 101");
+        d = r.step(native_po(101), "native po 101");
         expect(d.action == Action::SHOW_REAL, "native: present-only shows the real pair");
-        d = r.step(native_fresh(102, method), "native 102");
+        d = r.step(native_fresh(102), "native 102");
         expect(d.action == Action::GENERATE, "native: steady alternation generates");
-        d = r.step(native_fresh(103, method), "native 103 (no present-only)");
+        d = r.step(native_fresh(103), "native 103 (no present-only)");
         expect(d.action == Action::RESET && d.dispatch == 0b11 && d.reset == 0b11 && d.show_generated == 0 &&
                    d.chain_break,
                "native: doubled fresh (no present-only between) restarts both eyes, shows real");
-        r.step(native_po(103, method), "native po 103");
-        d = r.step(native_fresh(104, method), "native 104");
+        r.step(native_po(103), "native po 103");
+        d = r.step(native_fresh(104), "native 104");
         expect(d.action == Action::GENERATE, "native: back to generating");
-        r.step(native_po(104, method), "native po 104");
-        d = r.step(native_fresh(106, method), "native 106 (gap)");
+        r.step(native_po(104), "native po 104");
+        d = r.step(native_fresh(106), "native 106 (gap)");
         expect(d.action == Action::RESET && d.reset == 0b11 && d.chain_break, "native: frame gap restarts");
     }
 
@@ -845,15 +822,15 @@ void test_native_cadence(int& failures) {
     // A dropped draw record between two fresh frames (drop serial moved).
     {
         Replay r{failures};
-        r.step(native_fresh(100, Method::NATIVE, 0), "native drop 100");
-        r.step(native_po(100, Method::NATIVE, 0), "native drop po0");
-        auto d = r.step(native_fresh(101, Method::NATIVE, 0), "native drop 101");
+        r.step(native_fresh(100, 0), "native drop 100");
+        r.step(native_po(100, 0), "native drop po0");
+        auto d = r.step(native_fresh(101, 0), "native drop 101");
         expect(d.action == Action::GENERATE, "native drop: generating");
-        r.step(native_po(101, Method::NATIVE, 0), "native drop po1");
-        d = r.step(native_fresh(102, Method::NATIVE, 4), "native drop 102");
+        r.step(native_po(101, 0), "native drop po1");
+        d = r.step(native_fresh(102, 4), "native drop 102");
         expect(d.action == Action::RESET && d.reset == 0b11 && d.chain_break, "native drop: serial change restarts");
-        r.step(native_po(102, Method::NATIVE, 4), "native drop po2");
-        d = r.step(native_fresh(103, Method::NATIVE, 4), "native drop 103");
+        r.step(native_po(102, 4), "native drop po2");
+        d = r.step(native_fresh(103, 4), "native drop 103");
         expect(d.action == Action::GENERATE, "native drop: generates under the new serial");
     }
 
@@ -1031,255 +1008,6 @@ void test_native_cadence(int& failures) {
     }
 }
 
-// Phase 5 (experimental): frame generation on top of AFW. The Native
-// present-only cadence where each fresh frame renders one eye and warps the
-// other; the warp, the rendered-eye alternation, AFW's warmup windows and the
-// skip gate / health around a warp miss.
-void test_afw_cadence(int& failures) {
-    const auto expect = [&](bool condition, const char* message) {
-        if (!condition) { ++failures; std::cerr << "FAILED: " << message << '\n'; }
-    };
-
-    // Fresh / present-only alternation with the warp: both eyes dispatched on
-    // every fresh present (one rendered, one warped), the generated pair shown
-    // there from the second fresh frame on, the real (rendered + warped) pair on
-    // every present-only one.
-    {
-        Replay r{failures};
-        for (uint32_t k = 0; k < 16; ++k) {
-            const uint32_t f = 500 + k;
-            auto d = r.step(afw_fresh(f, (int)(f & 1u)), "afw long fresh");
-            expect(d.dispatch == 0b11, "afw long: both eyes dispatched on every fresh present");
-            if (k == 0) {
-                expect(d.action == Action::RESET && d.reset == 0b11 && !d.chain_break, "afw long: first fresh restarts");
-            } else {
-                expect(d.action == Action::GENERATE && d.show_generated == 0b11 && d.generated_index == 1 && d.reset == 0 &&
-                           !d.chain_break,
-                       "afw long: fresh presents generate");
-            }
-            d = r.step(afw_po(f), "afw long po");
-            expect(d.action == Action::SHOW_REAL && d.dispatch == 0 && !d.chain_break,
-                   "afw long: present-only shows the real (rendered + warped) pair");
-        }
-        const auto st = r.s.consume_stats();
-        expect(st.presents == 32 && st.generated == 15 && st.real == 17 && st.dispatches == 32 && st.resets == 2 &&
-                   st.chain_breaks == 0 && st.warp_breaks == 0 && st.same_eye == 0,
-               "afw long: stats");
-        expect(r.last_id[0] == 16 && r.last_id[1] == 16 && r.s.same_eye_streak() == 0,
-               "afw long: per-eye frame IDs rise by one per fresh frame");
-    }
-
-    // A warp miss mid-chain: no pair for that fresh frame, both histories go and
-    // the miss is counted as a chain break; a miss with nothing valid left is
-    // not counted again. The next warped fresh frame restarts, the one after
-    // generates.
-    {
-        Replay r{failures};
-        r.step(afw_fresh(600, 0), "afw miss 600");
-        r.step(afw_po(600), "afw miss po0");
-        auto d = r.step(afw_fresh(601, 1), "afw miss 601");
-        expect(d.action == Action::GENERATE, "afw miss: generating");
-        r.step(afw_po(601), "afw miss po1");
-        d = r.step(afw_miss(602, 0), "afw miss 602 (warp missed)");
-        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0 && d.show_generated == 0,
-               "afw miss: a warp miss breaks the chain, nothing dispatched");
-        d = r.step(afw_po(602), "afw miss po2");
-        expect(d.action == Action::SHOW_REAL && !d.chain_break && d.dispatch == 0,
-               "afw miss: the present-only frame after it is just real");
-        d = r.step(afw_miss(603, 1), "afw miss 603 (missed again)");
-        expect(d.action == Action::SHOW_REAL && !d.chain_break && d.dispatch == 0,
-               "afw miss: a second miss with no history left breaks nothing");
-        auto st = r.s.consume_stats();
-        expect(st.warp_breaks == 1 && st.chain_breaks == 1, "afw miss: one warp break counted");
-        d = r.step(afw_fresh(604, 0), "afw miss 604");
-        expect(d.action == Action::RESET && d.reset == 0b11 && !d.chain_break, "afw miss: next warped fresh restarts");
-        r.step(afw_po(604), "afw miss po4");
-        d = r.step(afw_fresh(605, 1), "afw miss 605");
-        expect(d.action == Action::GENERATE, "afw miss: generates again");
-        st = r.s.consume_stats();
-        expect(st.warp_breaks == 0, "afw miss: no further warp breaks");
-    }
-
-    // The same eye on every fresh frame (a frame number that also counts the
-    // skipped ticks: parity picks the same eye every time, nothing reaches the
-    // other eye but warps of it): never generates, the streak grows for the
-    // session latch; alternation again generates and clears the streak.
-    {
-        Replay r{failures};
-        bool generated = false;
-        for (uint32_t k = 0; k < 10; ++k) {
-            const uint32_t f = 700 + 2 * k;
-            generated |= r.step(afw_fresh(f, 0), "afw same eye fresh").action == Action::GENERATE;
-            r.step(afw_po(f), "afw same eye po");
-        }
-        expect(!generated && r.s.same_eye_streak() == 9, "afw same eye: never generates, streak counts the repeats");
-        const auto st = r.s.consume_stats();
-        expect(st.same_eye == 9 && st.dispatches == 20, "afw same eye: stats");
-        auto d = r.step(afw_fresh(720, 1), "afw same eye 720 (other eye)");
-        expect(d.action == Action::GENERATE && r.s.same_eye_streak() == 0,
-               "afw same eye: an alternating fresh frame generates and clears the streak");
-    }
-
-    // One repeated eye mid-chain (a stalled frame number): that fresh frame
-    // restarts both eyes, the next alternating one generates.
-    {
-        Replay r{failures};
-        r.step(afw_fresh(800, 0), "afw repeat 800");
-        r.step(afw_po(800), "afw repeat po0");
-        auto d = r.step(afw_fresh(801, 1), "afw repeat 801");
-        expect(d.action == Action::GENERATE, "afw repeat: generating");
-        r.step(afw_po(801), "afw repeat po1");
-        d = r.step(afw_fresh(802, 1), "afw repeat 802 (same eye)");
-        expect(d.action == Action::RESET && d.reset == 0b11 && d.chain_break && d.show_generated == 0 &&
-                   r.s.same_eye_streak() == 1,
-               "afw repeat: the same eye twice restarts and shows real");
-        r.step(afw_po(802), "afw repeat po2");
-        d = r.step(afw_fresh(803, 0), "afw repeat 803");
-        expect(d.action == Action::GENERATE && r.s.same_eye_streak() == 0, "afw repeat: alternation generates again");
-    }
-
-    // AFW re-enters its warmup window (resolution change / method switch: the
-    // engine runs synchronized AFR, frame generation is disarmed), then
-    // engages again: one break at the disarm, real full-rate pairs while
-    // disarmed and while the health measures (cadence off), a restart when the
-    // skip runs again, then generation.
-    {
-        Replay r{failures};
-        fg::NativeHealth h{};
-        for (uint32_t i = 0; i < fg::NativeHealth::kNeedStart; ++i) {
-            h.on_fresh(true, false, false);
-        }
-        expect(h.ready(), "afw warmup: ready before");
-        r.step(afw_fresh(900, 0), "afw warmup 900");
-        r.step(afw_po(900), "afw warmup po0");
-        auto d = r.step(afw_fresh(901, 1), "afw warmup 901");
-        expect(d.action == Action::GENERATE, "afw warmup: generating");
-        // Warmup window: disarmed (the compositor's plain path also resets the health).
-        bool any_dispatch = false;
-        bool breaks_after_first = false;
-        for (uint32_t k = 0; k < 6; ++k) {
-            auto off = afw_fresh(902 + k, (int)((902 + k) & 1u));
-            off.armed = false;
-            off.cadence_on = false;
-            d = r.step(off, "afw warmup disarmed");
-            any_dispatch |= d.dispatch != 0;
-            if (k == 0) {
-                expect(d.action == Action::RESET && d.chain_break, "afw warmup: the disarm breaks once");
-            } else {
-                breaks_after_first |= d.chain_break;
-            }
-        }
-        h.reset();
-        expect(!any_dispatch && !breaks_after_first, "afw warmup: nothing dispatched or broken while disarmed");
-        // Engaged again, the skip not running yet: the health measures at full rate.
-        uint32_t f = 908;
-        while (!h.ready()) {
-            auto in = afw_fresh(f, (int)(f & 1u));
-            in.cadence_on = false;
-            d = r.step(in, "afw warmup measuring");
-            expect(d.action == Action::SHOW_REAL && d.dispatch == 0, "afw warmup: full rate while measuring");
-            h.on_fresh(true, false, false);
-            ++f;
-        }
-        expect(f == 908 + fg::NativeHealth::kNeedStart, "afw warmup: the health needs its streak again");
-        d = r.step(afw_fresh(f, (int)(f & 1u)), "afw warmup cadence on");
-        expect(d.action == Action::RESET && d.reset == 0b11, "afw warmup: the skip runs again, restart");
-        r.step(afw_po(f), "afw warmup po");
-        ++f;
-        d = r.step(afw_fresh(f, (int)(f & 1u)), "afw warmup generates");
-        expect(d.action == Action::GENERATE, "afw warmup: generates after re-engaging");
-    }
-
-    // Disarm while a skip is pending: the warp misses on a fresh frame while the
-    // skip runs. The present thread drops the health at once (back to full-rate
-    // plain AFW), so the skip already armed for the next tick is dropped by the
-    // game thread instead of executed; the scheduler breaks the chain on the
-    // miss and shows real pairs until the warp engages and the health is ready
-    // again (a doubled streak).
-    {
-        Replay r{failures};
-        fg::NativeSkipGate gate{};
-        fg::NativeHealth h{};
-        for (uint32_t i = 0; i < fg::NativeHealth::kNeedStart; ++i) {
-            h.on_fresh(true, false, false);
-        }
-        expect(gate.after_draw(h.ready(), fg::SkipKind::TICK) == fg::SkipKind::TICK, "afw gate: a draw arms the skip");
-        auto d = r.step(afw_fresh(1000, 0), "afw gate 1000");
-        h.on_fresh(true, false, true);
-        expect(gate.consume(fg::SkipKind::TICK, h.ready()), "afw gate: the tick after the draw is skipped");
-        r.step(afw_po(1000), "afw gate po0");
-        gate.after_draw(h.ready(), fg::SkipKind::TICK);
-        d = r.step(afw_fresh(1001, 1), "afw gate 1001");
-        expect(d.action == Action::GENERATE, "afw gate: generating");
-        h.on_fresh(true, true, true);
-        expect(gate.consume(fg::SkipKind::TICK, h.ready()), "afw gate: skipped");
-        r.step(afw_po(1001), "afw gate po1");
-        expect(gate.after_draw(h.ready(), fg::SkipKind::TICK) == fg::SkipKind::TICK, "afw gate: next skip pending");
-
-        // The next fresh frame's warp misses.
-        d = r.step(afw_miss(1002, 0), "afw gate 1002 (warp missed)");
-        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0, "afw gate: the miss breaks the chain");
-        h.on_hard_miss();
-        expect(!h.ready() && h.need() == fg::NativeHealth::kNeedStart * 2 && !h.last_drop_idle(),
-               "afw gate: a warp miss stops the skip at once and doubles the streak");
-        expect(!gate.consume(fg::SkipKind::TICK, h.ready()) && gate.cancelled() == 1 && gate.skipped() == 2,
-               "afw gate: the pending skip is dropped, the tick runs");
-        expect(gate.after_draw(h.ready(), fg::SkipKind::TICK) == fg::SkipKind::NONE, "afw gate: nothing arms meanwhile");
-
-        // Plain AFW until the warp engages again (disarmed), then measuring.
-        auto off = afw_fresh(1003, 1);
-        off.armed = false;
-        off.cadence_on = false;
-        d = r.step(off, "afw gate disarmed 1003");
-        expect(d.action == Action::SHOW_REAL && !d.chain_break && d.dispatch == 0,
-               "afw gate: disarmed after the miss, nothing left to break");
-        uint32_t f = 1004;
-        for (uint32_t i = 0; i < fg::NativeHealth::kNeedStart * 2; ++i, ++f) {
-            auto in = afw_fresh(f, (int)(f & 1u));
-            in.cadence_on = false;
-            r.step(in, "afw gate measuring");
-            h.on_fresh(true, false, false);
-        }
-        expect(h.ready(), "afw gate: ready after the doubled streak");
-        d = r.step(afw_fresh(f, (int)(f & 1u)), "afw gate cadence on");
-        expect(d.action == Action::RESET && d.reset == 0b11, "afw gate: restart");
-        r.step(afw_po(f), "afw gate po2");
-        ++f;
-        d = r.step(afw_fresh(f, (int)(f & 1u)), "afw gate generates");
-        expect(d.action == Action::GENERATE, "afw gate: generates again");
-        const auto st = r.s.consume_stats();
-        expect(st.warp_breaks == 1, "afw gate: one warp break");
-
-        // on_hard_miss while not ready only restarts the streak.
-        fg::NativeHealth h2{};
-        h2.on_fresh(true, false, false);
-        h2.on_hard_miss();
-        for (uint32_t i = 0; i < fg::NativeHealth::kNeedStart - 1; ++i) {
-            h2.on_fresh(true, false, false);
-        }
-        expect(!h2.ready() && h2.need() == fg::NativeHealth::kNeedStart && h2.transitions() == 0,
-               "afw health: a miss before ready restarts the streak only");
-        h2.on_fresh(true, false, false);
-        expect(h2.ready(), "afw health: ready after a full streak");
-    }
-
-    // The method stays AFW but a fresh frame without its rendered eye's record
-    // (or with the warp ingested but no record) is no evidence either.
-    {
-        Replay r{failures};
-        r.step(afw_fresh(1100, 0), "afw norec 1100");
-        r.step(afw_po(1100), "afw norec po0");
-        r.step(afw_fresh(1101, 1), "afw norec 1101");
-        r.step(afw_po(1101), "afw norec po1");
-        auto in = afw_fresh(1102, 0);
-        in.record_valid = false;
-        auto d = r.step(in, "afw norec 1102");
-        expect(d.action == Action::RESET && d.chain_break && d.dispatch == 0, "afw norec: no record breaks");
-        const auto st = r.s.consume_stats();
-        expect(st.warp_breaks == 0, "afw norec: not a warp break");
-    }
-}
-
 void test_resets(int& failures) {
     const auto expect = [&](bool condition, const char* message) {
         if (!condition) { ++failures; std::cerr << "FAILED: " << message << '\n'; }
@@ -1401,8 +1129,8 @@ void test_monotonic_and_factor(int& failures) {
         off.armed = false;
         r.step(off, "long disarm");
         for (int k = 0; k < 3; ++k) {
-            r.step(native_fresh(f, Method::AFW), "long afw");
-            r.step(native_po(f++, Method::AFW), "long afw po");
+            r.step(native_fresh(f), "long native again");
+            r.step(native_po(f++), "long native again po");
         }
         for (int k = 0; k < 3; ++k) {
             r.step(synced_held(f++, 7), "long synced again h");
@@ -1410,7 +1138,7 @@ void test_monotonic_and_factor(int& failures) {
         }
 
         // synced 4 pairs (8 eye dispatches) + afr 6 + 4 (5 each eye) +
-        // native 4 fresh (8) + afw 3 fresh (6) + synced 3 pairs (6).
+        // native 4 fresh (8) + native again 3 fresh (6) + synced 3 pairs (6).
         expect(r.dispatched[0] == 4 + 5 + 4 + 3 + 3 && r.dispatched[1] == 4 + 5 + 4 + 3 + 3,
                "long: per-eye dispatch counts");
         expect(r.last_id[0] == r.dispatched[0] && r.last_id[1] == r.dispatched[1],
@@ -1577,7 +1305,6 @@ int test_flat3d_framegen_scheduler() {
     test_afr(failures);
     test_native(failures);
     test_native_cadence(failures);
-    test_afw_cadence(failures);
     test_resets(failures);
     test_monotonic_and_factor(failures);
     test_nsf_left_depth(failures);

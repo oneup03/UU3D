@@ -185,9 +185,9 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
-// Reprojected eye depth (AFW warped eye, Native Stereo Fix left eye): see DepthReprojector.
+// Reprojected eye depth (Native Stereo Fix left eye): see DepthReprojector.
 //   cs_clear: Splat = 0 (no sample).
-//   cs_splat: one thread per SOURCE texel of the rendered eye; h as in the resolve
+//   cs_splat: one thread per SOURCE texel of the source eye; h as in the resolve
 //     pass, previous-camera clip = Reproj * h with Reproj = P_dst * inverse(V_dst) *
 //     V_src (both cameras of this frame); depth in the destination view = d / w'
 //     (sky stays 0). Covers the destination pixel centres within +-0.55 px of the
@@ -263,7 +263,7 @@ void cs_fill(uint3 id : SV_DispatchThreadID) {
 
 struct ReprojectConstants {
     float reproj[16];  // column-major (HLSL cbuffer default packing)
-    float src_proj[4]; // P00, P11, P20, P21 of the rendered eye
+    float src_proj[4]; // P00, P11, P20, P21 of the source eye
     uint32_t w;
     uint32_t h;
     float inv_near;
@@ -1838,8 +1838,7 @@ bool DepthReprojector::init(ID3D12Device* device) {
     m_ready = true;
     m_status = "ready";
     log_message(LogLevel::INFO, "[Flat3D][framegen] depth reprojection pass ready (one eye's depth reprojected into the "
-                                "other eye's view - AFW warped eye, Native Stereo Fix left eye - holes from the farther "
-                                "neighbour)");
+                                "other eye's view - Native Stereo Fix left eye - holes from the farther neighbour)");
     return true;
 }
 
@@ -1922,11 +1921,11 @@ bool DepthReprojector::reproject(ID3D12GraphicsCommandList* cmd, uint32_t frame,
 
     CameraRecord src{}, dst{};
     if (!camera_ring().find(frame, src_eye, src)) {
-        fail("no camera record of the source eye (AFW: rendered, NSF: right) for the frame");
+        fail("no camera record of the source eye (NSF: right) for the frame");
         return false;
     }
     if (!camera_ring().find(frame, dst_eye, dst)) {
-        fail("no camera record of the target eye (AFW: warped, NSF: left) for the frame");
+        fail("no camera record of the target eye (NSF: left) for the frame");
         return false;
     }
     if (!(src.near_m > 0.0f) || src.projection.m[0] == 0.0f || src.projection.m[5] == 0.0f) {

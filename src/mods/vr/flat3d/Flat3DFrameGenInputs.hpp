@@ -500,22 +500,18 @@ private:
     uint64_t m_resolves{0};
 };
 
-// --- Reprojected eye depth (AFW warped eye, Native Stereo Fix left eye) -----------------
-// Under Alternate Frame Warping the engine renders one eye per engine frame and the
-// PDAFW plugin warps it into the other eye; the warped eye has no depth of its own.
+// --- Reprojected eye depth (Native Stereo Fix left eye) ---------------------------------
 // Under the Native Stereo Fix both eyes render, but every depth source holds the
 // right eye's depth at Present (the capture pass takes the same pooled depth after
 // the primary pass); without a copy of the first pass the left eye has none.
 // This pass builds one: the source eye's normalised depth (the resolver's
 // depth_texture() of that eye: R32_FLOAT, reversed-Z, eye size) is reprojected into
-// the other eye's view of the SAME frame, both cameras from camera_ring() (AFW: the
-// rendered eye's record and the stereo hook's record of the other eye's view, which
-// it pushes only under AFW frame generation; NSF: both views' own records). Forward
-// splat, nearest surface wins
+// the other eye's view of the SAME frame, both cameras from camera_ring() (both
+// views' own records). Forward splat, nearest surface wins
 // (each source texel covers the destination pixel centres within +-0.55 px of its
 // reprojected centre on its row, so sub-pixel disparity steps leave no cracks); then
 // the disocclusion holes take the FARTHER of the nearest valid samples to the left
-// and right on the same row (the background a warp reveals; kHoleSearch px at most,
+// and right on the same row (the background the other view reveals; kHoleSearch px at most,
 // none found = sky). Output: R32_FLOAT reversed-Z at the eye size, resting in
 // NON_PIXEL_SHADER_RESOURCE: a DepthSource for resolve_eye() of the target eye,
 // whose camera-only motion vectors then come from it.
