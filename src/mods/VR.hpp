@@ -645,10 +645,6 @@ public:
         FG_NO_PRESENT_ON_SKIP, // Native: skipped ticks / draws do not present in this game (session latch)
         FG_NSF_DEPTH_SOURCE,  // unused since the Native Stereo Fix arms with any depth source (kept for the enum's order)
         FG_NSF_LEFT_DEPTH,    // Native Stereo Fix: not even the right eye's depth (the source's depth at Present) is usable
-        // AFW cadence (retired, see is_flat3d_framegen_afw_cadence; never reported):
-        FG_AFW_WARMUP,        // AFW is in its warmup / method-switch / resolution-change window
-        FG_AFW_WARP,          // the last AFW warp attempt did not engage (plugin or its depth missing)
-        FG_AFW_SAME_EYE,      // with the skip running the game rendered the same eye every frame (session latch)
     };
     // Native Stereo Fix: can the eyes' depth be obtained, as the D3D12 side last
     // measured it (m_fg_nsf_left_depth, any depth source)? Every source holds the
@@ -679,11 +675,10 @@ public:
     // Per-eye frame generation armed: Flat3D_FrameGen on, Flat3D, D3D12, backend
     // loaded and healthy, Synced Sequential (strict: not the AFW warmup /
     // resolution-change windows), plain Alternating/AFR (not extreme
-    // compatibility), Native Stereo, or AFW only with the experimental
-    // option and only once AFW is engaged (past its windows, warp ENGAGED), the
-    // game's own frame generation not active, no 3D screenshot in progress.
-    // Armed is not "generating": the compositor still shows real pairs until it
-    // has proven frames (evidence rule).
+    // compatibility) or Native Stereo, the game's own frame generation not
+    // active, no 3D screenshot in progress. Never under Alternate Frame Warping
+    // (FG_METHOD_AFW). Armed is not "generating": the compositor still shows
+    // real pairs until it has proven frames (evidence rule).
     bool is_flat3d_framegen_armed() const { return flat3d_framegen_block() == FG_ARMED; }
     // The option alone (Flat3D + D3D12): the D3D12 side loads the provider for it.
     bool is_flat3d_framegen_requested() const {
@@ -711,49 +706,10 @@ public:
     bool flat3d_framegen_wants_native_eye_records() const {
         return is_flat3d_framegen_requested() && is_flat3d_framegen_native_cadence();
     }
-    // The AFW cadence: RETIRED (2026-11-29). It was an experimental option
-    // (Flat3D_FrameGenAfwExperimental): Alternate Frame Warping with the Native
-    // present-only cadence on top - each engine frame renders one eye and the
-    // PDAFW plugin warps the other, FSR interpolates both eyes. Each eye was
-    // rendered once per four shown pairs and alternated rendered and warped
-    // images; in game (Hogwarts Legacy) the result was not usable, so the option
-    // is gone and frame generation never arms under AFW (FG_METHOD_AFW). Always
-    // false: the AFW cadence code behind it is dormant.
-    bool is_flat3d_framegen_afw_cadence() const { return false; }
-    // AFW frame generation requested: the view-offset hook pushes one eye record
-    // per draw (and the camera ring a record of the warped eye's view), consumed
-    // in build_flat3d_frame_params; on_frame_flat3d feeds the warp scene-fresh
-    // frames only.
-    bool flat3d_framegen_wants_afw_eye_records() const {
-        return is_flat3d_framegen_requested() && is_flat3d_framegen_afw_cadence();
-    }
-    // A cadence with the present-only skip (Native or AFW) is requested: the game
-    // thread runs the skip gate, the present side the skipped-frame monitor.
-    bool flat3d_framegen_wants_skip_cadence() const {
-        return is_flat3d_framegen_requested() && (is_flat3d_framegen_native_cadence() || is_flat3d_framegen_afw_cadence());
-    }
-    // The Native / AFW skip runs now: armed, healthy (the D3D12 side has every
-    // input for both eyes) and not latched off. Game thread (the skip gate) and
-    // present thread (scheduler cadence_on, pacing). VR_Flat3D.cpp.
+    // The Native skip runs now: armed, healthy (the D3D12 side has every input
+    // for both eyes) and not latched off. Game thread (the skip gate) and present
+    // thread (scheduler cadence_on, pacing). VR_Flat3D.cpp.
     bool flat3d_framegen_native_skip_wanted() const;
-    // AFW frame generation: AFW past its warmup / method-switch / resolution-change
-    // windows (is_using_afw() without the API check, const and readable from the
-    // game thread). VR_Flat3D.cpp.
-    bool flat3d_framegen_afw_windows_clear() const;
-    // AFW frame generation: whether the last warp attempt engaged (published by
-    // the D3D12 side every scene-fresh present while the option is requested).
-    void set_flat3d_framegen_afw_warp_engaged(bool engaged) {
-        m_fg_afw_warp_engaged.store(engaged, std::memory_order_release);
-    }
-    // AFW frame generation: the session latch for a skip kind (bit per
-    // framegen::SkipKind) under which the game rendered the same eye every frame.
-    void latch_flat3d_framegen_afw_same_eye(uint8_t skip_kind_bit) {
-        m_fg_afw_same_eye.fetch_or(skip_kind_bit, std::memory_order_acq_rel);
-    }
-    // The skip kind bit of the current Synced Sequential Method (1 = tick, 2 = draw).
-    uint8_t flat3d_framegen_skip_kind_bit() const {
-        return get_synced_sequential_method() == SyncedSequentialMethod::SKIP_DRAW ? 2u : 1u;
-    }
     // Why FG_GAME_FRAMEGEN blocks (set by the neutraliser on the game thread).
     enum class GameFrameGenCause : uint8_t {
         NONE = 0,
@@ -1827,10 +1783,6 @@ private:
     // complete new pair. Native Stereo (incl. the Native Stereo Fix layout),
     // Synced Sequential and Alternating/AFR; never AFW (is_flat3d_framegen_armed()).
     const ModToggle::Ptr m_flat3d_framegen{ ModToggle::create(generate_name("Flat3D_FrameGen"), false) };
-    // AFW frame generation: the last warp attempt engaged (D3D12 side), and the
-    // same-eye session latch (bit per skip kind, see latch_flat3d_framegen_afw_same_eye).
-    std::atomic<bool> m_fg_afw_warp_engaged{false};
-    std::atomic<uint8_t> m_fg_afw_same_eye{0};
     // Debug (advanced): 0 = normal, 1 = show generated frames only (each held
     // over the real present after it), 2 = show real frames only (the real pair
     // every present: frame generation keeps running, nothing generated is shown).
