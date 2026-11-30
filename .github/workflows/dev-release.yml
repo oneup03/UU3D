@@ -119,14 +119,14 @@ jobs:
           fetch-depth: 0
 
       - name: Configure CMake
-        run: cmake -S ${{github.workspace}} -B ${{github.workspace}}/build -G "Visual Studio 18 2026" -A x64 -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DUEVR_BUILD_COMPATIBILITY_TESTS=ON
+        run: cmake -S ${{github.workspace}} -B ${{github.workspace}}/build -G "Visual Studio 18 2026" -A x64 -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DUEVR_BUILD_COMPATIBILITY_TESTS=ON -DUESDK_BUILD_DISCOVERY_TESTS=ON
 
       # The offline test suite comes from joeyhodge/ue57performance, which only
       # the modern branch merges. The legacy branch (praydog/master) has none of
       # these targets, so building them there fails with MSB1009.
       - name: Build offline tests
         if: matrix.variant == 'modern'
-        run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}} --target compatibility-policy-tests steam-frame-input-tests stock-frame-migration-tests gamepad-recovery-tests kananlib-decode-window-tests diagnostic-safety-tests hifi-hook-memory-tests gears-eday-aim-tests nascar-hook-compatibility-tests input-hook-installation-tests lua-fname-binding-tests lua-context-dispatch-tests lua-controller-input-tests stalker2-native-policy-tests stalker2-native-d3d12-tests galactic-racer-letterboxing-tests
+        run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}} --target discovery-validation-tests compatibility-policy-tests steam-frame-input-tests stock-frame-migration-tests gamepad-recovery-tests kananlib-decode-window-tests diagnostic-safety-tests hifi-hook-memory-tests gears-eday-aim-tests nascar-hook-compatibility-tests input-hook-installation-tests lua-fname-binding-tests lua-context-dispatch-tests lua-controller-input-tests stalker2-native-policy-tests stalker2-native-d3d12-tests ue59-native-d3d11-tests dispatch-movie-tests native-openxr-array-tests galactic-racer-letterboxing-tests
 
       - name: Run offline tests
         if: matrix.variant == 'modern'
