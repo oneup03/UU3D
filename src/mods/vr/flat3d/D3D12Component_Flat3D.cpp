@@ -795,16 +795,11 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     // Upscale it's sampled from the top-left perceived region (see below).
     {
         const auto m = (flat3d::Flat3DOutputMode)params.mode;
-        const bool sbs_like = m == flat3d::Flat3DOutputMode::SBS ||
-                              m == flat3d::Flat3DOutputMode::LEIA_SR ||
-                              m == flat3d::Flat3DOutputMode::DUAL_DISPLAY ||
-                              m == flat3d::Flat3DOutputMode::DUAL_DISPLAY_FLIP;
-        const bool tab_like = m == flat3d::Flat3DOutputMode::TAB ||
-                              m == flat3d::Flat3DOutputMode::FRAMEPACKED_720P60 ||
-                              m == flat3d::Flat3DOutputMode::FRAMEPACKED_1080P24 ||
-                              m == flat3d::Flat3DOutputMode::FRAMEPACKED_1080P60;
-        const float eye_slice_w = sbs_like ? (float)bb_desc.Width * 0.5f : (float)bb_desc.Width;
-        const float eye_slice_h = tab_like ? (float)bb_desc.Height * 0.5f : (float)bb_desc.Height;
+        // The slice of the output one eye is shown in (half the width, or half
+        // the height less the frame packing gap).
+        float eye_slice_w = 0.0f;
+        float eye_slice_h = 0.0f;
+        flat3d::output_eye_slice(m, (float)bb_desc.Width, (float)bb_desc.Height, eye_slice_w, eye_slice_h);
 
         const float scene_aspect = eye_h > 0 ? (float)eye_w / (float)eye_h : 0.0f;
 
@@ -837,11 +832,15 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
             const float cy = eye_slice_h / (float)ui_h;
             params.ui_crop_x = cx < 1.0f ? cx : 1.0f;
             params.ui_crop_y = cy < 1.0f ? cy : 1.0f;
+            params.ui_org_x = flat3d::ui_region_origin(true, params.ui_crop_x);
+            params.ui_org_y = flat3d::ui_region_origin(true, params.ui_crop_y);
         } else {
-            // Non-full-SbS: ui_aspect ~= eye aspect, so this is a no-op central
-            // crop (full-SbS goes through the top-left branch above).
+            // Not packed-native: ui_aspect ~= eye aspect, so this is a no-op
+            // central crop (packed-native goes through the top-left branch above).
             vrmod::flat3d::compute_ui_aspect_crop(
                 0, ui_aspect, scene_aspect, params.ui_crop_x, params.ui_crop_y);
+            params.ui_org_x = flat3d::ui_region_origin(false, params.ui_crop_x);
+            params.ui_org_y = flat3d::ui_region_origin(false, params.ui_crop_y);
         }
     }
 
