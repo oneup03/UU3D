@@ -1148,6 +1148,7 @@ void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, ID3D12R
     // snapshot the current UI as next frame's reference (BEFORE the
     // post-composite UI clear below).
     bool classification_ok = false;
+    ++m_hud_classify_serial;
 
     if (params.hud_depth_mode == 1 && m_have_depth_srv && ui_tex != nullptr && m_classify_pso != nullptr) {
         if (m_hud_mask[0] == nullptr) {
@@ -1464,13 +1465,19 @@ void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, ID3D12R
 
             const auto gpu_start = m_srv_heap->GetGPUDescriptorHandleForHeapStart();
 
+            // The depth buffer alternates eyes in AFR / Synced Sequential: only
+            // the anchor eye's presents resolve, the other eye's carry the last
+            // final tile depth (td0) through the floods (HudDepthEyeAnchor).
+            const bool resolve = m_huddepth_anchor.resolve_now(m_depth_sampled_dir, m_hud_classify_serial);
+
             // Resolve (k=0) then kHudDepthDiffusePasses min-z floods, ping-pong.
-            for (uint32_t k = 0; k <= kHudDepthDiffusePasses; ++k) {
+            // A carry present skips k=0: its first flood reads td0 as it stands.
+            for (uint32_t k = resolve ? 0u : 1u; k <= kHudDepthDiffusePasses; ++k) {
                 const int write_idx = (k % 2 == 0) ? 0 : 1;
                 const int read_src = (k == 0) ? 0 : (int)((k - 1) % 2); // previous write
                 const size_t base_slot = (read_src == 0) ? 7 : 10;      // block A / block B
 
-                dc.pass_idx = (int32_t)k;
+                dc.pass_idx = (!resolve && k == 1) ? -1 : (int32_t)k;
                 cmd->SetGraphicsRoot32BitConstants(0, 11, &dc, 0); // through hud_inv_conv_uu (dword 10)
 
                 barrier(cmd, m_huddepth_tex[write_idx].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
@@ -4414,6 +4421,7 @@ void Flat3DCompositorD3D12::reset() {
     m_huddepth_tex[1].Reset();
     m_huddepth_rtv_heap.Reset();
     m_huddepth_srv_made = false;
+    m_huddepth_anchor.reset();
 
     destroy_leiasr();
 

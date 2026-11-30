@@ -4,6 +4,7 @@
 #include <iostream>
 #include <string>
 #include "mods/vr/d3d12/DepthShape.hpp"
+#include "mods/vr/flat3d/Flat3DShaders.hpp"
 
 namespace {
 namespace ds = d3d12::depth_shape;
@@ -284,6 +285,62 @@ void test_picker(Checker& c) {
         c.expect(ok, "a single depth target is always captured");
     }
 }
+
+// The HUD tile depth's eye anchor (Flat3DShaders.hpp): which presents resolve
+// from the depth buffer and which carry the last resolve.
+void test_hud_anchor(Checker& c) {
+    using vrmod::flat3d::HudDepthEyeAnchor;
+    const float L = 1.0f, R = -1.0f;
+
+    { // A buffer that is always one eye (Native Stereo Fix): every present resolves.
+        HudDepthEyeAnchor a{};
+        bool ok = true;
+        for (uint32_t s = 1; s <= 20; ++s) {
+            ok = ok && a.resolve_now(R, s);
+        }
+        c.expect(ok, "a single-eye depth buffer resolves every present");
+    }
+    { // Alternating eyes: the first eye resolves, the other always carries.
+        HudDepthEyeAnchor a{};
+        bool ok = true;
+        for (uint32_t s = 1; s <= 40; ++s) {
+            const bool left = (s % 2) == 1;
+            ok = ok && a.resolve_now(left ? L : R, s) == left;
+        }
+        c.expect(ok, "alternating eyes resolve on the anchor eye only");
+    }
+    { // The cadence stops alternating on the other eye: it takes over.
+        HudDepthEyeAnchor a{};
+        uint32_t s = 1;
+        c.expect(a.resolve_now(L, s++), "first present resolves");
+        c.expect(!a.resolve_now(R, s++), "other eye carries (1)");
+        c.expect(!a.resolve_now(R, s++), "other eye carries (2)");
+        c.expect(a.resolve_now(R, s++), "a third present on the other eye makes it the anchor");
+        c.expect(a.resolve_now(R, s++), "and it keeps resolving");
+        c.expect(!a.resolve_now(L, s++), "the old anchor eye now carries");
+    }
+    { // A repeated eye inside an alternating run does not move the anchor.
+        HudDepthEyeAnchor a{};
+        uint32_t s = 1;
+        a.resolve_now(L, s++);
+        a.resolve_now(R, s++);
+        c.expect(!a.resolve_now(R, s++), "one repeated off-eye present still carries");
+        c.expect(a.resolve_now(L, s++), "the anchor eye resolves again");
+        c.expect(!a.resolve_now(R, s++), "and the other eye still carries");
+    }
+    { // A gap (the pre-pass did not run on the previous present): nothing to carry.
+        HudDepthEyeAnchor a{};
+        a.resolve_now(L, 1);
+        c.expect(a.resolve_now(R, 3), "a skipped present forces a resolve");
+        c.expect(!a.resolve_now(L, 4), "and the eye that resolved is the anchor now");
+    }
+    { // reset(): released targets hold nothing to carry.
+        HudDepthEyeAnchor a{};
+        a.resolve_now(L, 1);
+        a.reset();
+        c.expect(a.resolve_now(R, 2), "after a reset the next present resolves");
+    }
+}
 } // namespace
 
 int test_flat3d_depth_shape() {
@@ -292,5 +349,6 @@ int test_flat3d_depth_shape() {
     test_classify(c);
     test_policy(c);
     test_picker(c);
+    test_hud_anchor(c);
     return failures;
 }
