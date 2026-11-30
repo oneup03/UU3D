@@ -238,6 +238,22 @@ vr::EVRCompositorError D3D11Component::on_frame_flat3d(VR* vr) {
             params.ui_org_x = flat3d::ui_region_origin(false, params.ui_crop_x);
             params.ui_org_y = flat3d::ui_region_origin(false, params.ui_crop_y);
         }
+
+        // The UU3D menu is drawn at the perceived one-eye size into the top-left
+        // of ITS texture, which is always the whole output's size - so its crop
+        // comes from that texture, not from the game's UI target.
+        params.menu_crop_x = 1.0f;
+        params.menu_crop_y = 1.0f;
+        if (params.ui_topleft_crop) {
+            if (auto* menu_rt = g_framework->get_rendertarget_d3d11().Get(); menu_rt != nullptr) {
+                D3D11_TEXTURE2D_DESC md{};
+                menu_rt->GetDesc(&md);
+                if (md.Width > 0 && md.Height > 0) {
+                    params.menu_crop_x = (std::min)(eye_slice_w / (float)md.Width, 1.0f);
+                    params.menu_crop_y = (std::min)(eye_slice_h / (float)md.Height, 1.0f);
+                }
+            }
+        }
     }
 
     // SceneDepthZ: readback for the adaptive crosshair + auto-convergence,
