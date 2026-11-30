@@ -268,6 +268,13 @@ struct Flat3DFrameParams {
     // the whole-surface target, so the UI layers (and the menu) sample a
     // top-left-anchored crop (about 0) instead of the central one.
     bool ui_topleft_crop{false};
+    // The UU3D menu's OWN top-left crop under packed-native output. Its texture
+    // is always the size of the whole output, whatever the game's UI target is
+    // (that one can be one eye's size already, or missing), so the menu cannot
+    // borrow ui_crop_x/y: with those at 1 it was squeezed to half width and cut
+    // off at the middle of the eye (Dual Display, issue #11).
+    float menu_crop_x{1.0f};
+    float menu_crop_y{1.0f};
     float ui_invert_alpha{0.0f}; // UI_InvertAlpha (0=off..1=full); flips the game UI alpha in the overlay shader
     // Color-gated UI alpha: zero the UI's alpha where it has ~no color (max rgb
     // below this threshold). Rescues the "invert alpha 0.5" workaround (which

@@ -1400,8 +1400,10 @@ void Flat3DCompositorD3D11::draw_overlays(ID3D11DeviceContext* context, ID3D11Sh
             // sample that top-left region (anchor 0) rather than the centre.
             const bool topleft = params.ui_topleft_crop && (layer == 0 || layer == 1 || layer == 3);
             const bool crop_layer = (layer == 0 || layer == 1) || topleft;
-            const float crop_x = crop_layer ? params.ui_crop_x : 1.0f;
-            const float crop_y = crop_layer ? params.ui_crop_y : 1.0f;
+            // The menu (3) has its own factors: its texture is the whole
+            // output's size regardless of the game's UI target.
+            const float crop_x = !crop_layer ? 1.0f : (layer == 3 ? params.menu_crop_x : params.ui_crop_x);
+            const float crop_y = !crop_layer ? 1.0f : (layer == 3 ? params.menu_crop_y : params.ui_crop_y);
             // UI center within the target: central (0.5), or the centre of the
             // TOP-LEFT crop region (crop/2) under Native Render + Upscale. The
             // fit-squish `scale`, scene_scale and per-eye depth shift are applied
