@@ -37,10 +37,8 @@ void apply_eye_split(uint32_t& w, uint32_t& h) {
     using Mode = vrmod::flat3d::Flat3DOutputMode;
     const auto m = (Mode)VR::get()->flat3d_output_mode_value();
 
-    const bool sbs_like = m == Mode::SBS || m == Mode::LEIA_SR ||
-                          m == Mode::DUAL_DISPLAY || m == Mode::DUAL_DISPLAY_FLIP;
-    const bool tab_like = m == Mode::TAB || m == Mode::FRAMEPACKED_720P60 ||
-                          m == Mode::FRAMEPACKED_1080P24 || m == Mode::FRAMEPACKED_1080P60;
+    const bool sbs_like = vrmod::flat3d::is_sbs_family(m);
+    const bool tab_like = vrmod::flat3d::is_tab_family(m);
 
     // Plausible per-eye aspect band for a real display. Outside it, the "split"
     // result is nonsense => the frame is half-packed, leave it (display stretch
@@ -55,9 +53,13 @@ void apply_eye_split(uint32_t& w, uint32_t& h) {
             w = std::max<uint32_t>(128, (w / 2) & ~1u);
         }
     } else if (tab_like) {
-        const float split_aspect = (float)w / ((float)h * 0.5f);
+        // Half the height; a frame-packed surface also loses its blank gap
+        // (1920x2205 -> 1920x1080, not 1102), so the eye keeps the aspect of
+        // the slice it is shown in and of the client rect the engine is given.
+        const auto eye_h = (uint32_t)std::lround((float)h * vrmod::flat3d::tab_eye_fraction(m));
+        const float split_aspect = eye_h != 0 ? (float)w / (float)eye_h : 0.0f;
         if (split_aspect >= kMinAspect && split_aspect <= kMaxAspect) {
-            h = std::max<uint32_t>(128, (h / 2) & ~1u);
+            h = std::max<uint32_t>(128, eye_h & ~1u);
         }
     }
 }
