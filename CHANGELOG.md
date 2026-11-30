@@ -48,6 +48,31 @@ bases depending on which branch produced them.
   and the per-eye cursor (the *Stereo Cursor* option) is drawn across the whole
   image in both eyes even when the option is set to None, at GUI Depth.
 
+### Upstream (Modern only)
+The Modern backend merged Joey Hodge's `ue57performance` branch again (35
+upstream commits, 2026-11-07 to 2026-11-27). As before, these target the VR
+path. The renderer, UI-routing and startup parts that UU3D shares may help these
+titles under Flat3D too, but none have been verified in UU3D:
+- Engine-wide: Unreal Engine 5.9 support (stereo and render-hook discovery),
+  and stock UE 5.8.4 Shipping and Development builds (Native Fix and the
+  render-thread callbacks). The UE 5.9 Native Fix on D3D11 is VR only.
+- *Subnautica 2* (beta) - the viewport texture handoff, clipped UI, and a hang
+  when Native Fix was already on at injection.
+- *ParadoxDrive* - Native Fix rendering one view family twice, and its
+  render-thread command handoff.
+- *ABZU* - Native Fix rendering and eye colors.
+- *San Andreas* - Native Stereo Fix.
+- *Soul Touch* - Native Fix discovery that stalled.
+- *Seeds Fall* - engine hooks now wait until the game has published its
+  version data, for injection early in startup.
+- Quitting a game: UU3D no longer tears itself down while the game process is
+  exiting. That could leave the game as a hung process after its window closed
+  (seen upstream with the TEKKEN 8 Demo on an Intel GPU).
+- VR only, no effect on 3D displays: opt-in OpenXR wait-only pacing, safer
+  OpenXR image copies, world-locked movie layers for *Dispatch*, the *MIB
+  Chase* HUD, and a frame pacing capture with game health checks (off by
+  default).
+
 ## Nightly 00054
 
 ### Fixed

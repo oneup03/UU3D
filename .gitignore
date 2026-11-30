@@ -50,3 +50,4 @@ src/mods/vr/shaders/Compiled/*.pdb
 
 # Shipped AFW plugin (bundled by the release workflow; see dev-release.yml)
 !dependencies/PDAFWPlugin.dll
+__pycache__/
