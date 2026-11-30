@@ -54,6 +54,32 @@ bases depending on which branch produced them.
     and *Frame Gen FSR Debug View*.
 
 ### Fixed
+- **Frame Packed output: the game's menus and HUD were oversized and cut off
+  at the top and right (Scorn).** The game sized itself to the whole packed
+  frame (1920x2205, taller than it is wide) instead of to one eye. It is now
+  shown a window of one eye's size (1920x1080, or 1280x720 for Frame Packed
+  720p) while the output keeps the packed timing, the same way full
+  Side-by-Side already works, so the scene and the UI are laid out for a
+  normal 16:9 screen. Each eye is also rendered at exactly its 1080 (or 720)
+  rows now, without the blank gap counted in. A custom 3840x2205 desktop
+  resolution is no longer needed; it still works if you have one set up. A
+  full Top-and-Bottom surface (for example 1920x2160) gets the same handling.
+- **Full Side-by-Side (32:9 panel or Dual Display): a game that was already at
+  the full panel size when UU3D started kept rendering half an eye (Persona 3
+  Reload).** The game is shown a one-eye window, but it only reads its window
+  size when the window changes, and a window that was already full size never
+  did. UU3D now asks the game to read it again, checks a few seconds later
+  that the game's viewport has one eye's shape, and only re-applies the game's
+  resolution if it has not. The log says which happened ("engine viewport ...
+  matches", or what to set in the game if it could not be fixed).
+- **Full Side-by-Side: Depth-Adaptive HUD, full-screen menu detection and the
+  HUD exclusion zones were measured against the wrong part of the screen.**
+  With the game's UI drawn into one half of a double-wide surface, markers
+  took their depth from half a screen to the side, a full-screen menu counted
+  as half covered (so the 3D HUD and crosshair features did not switch off in
+  menus), and exclusion zones and the central marker safe zone sat off-centre.
+  All of them now work in the part of the surface the eye shows. Frame Packed
+  uses the same code.
 - **Depth Source = DSV Observer found no depth in games that upscale.** It
   only accepted a depth buffer at the display resolution, but with DLSS, TSR,
   FSR, XeSS or a screen percentage below 100 the game renders its depth

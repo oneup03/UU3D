@@ -1,5 +1,6 @@
 // The DSV Observer's depth shape rules, adoption policy and scene depth picker
 // (DepthShape.hpp).
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <string>
@@ -341,6 +342,84 @@ void test_hud_anchor(Checker& c) {
         c.expect(a.resolve_now(R, 2), "after a reset the next present resolves");
     }
 }
+
+// Output layout geometry (Flat3DShaders.hpp): which outputs are packed-native,
+// what the engine is shown of them, and where the eye sits in the UI target.
+void test_native_pack(Checker& c) {
+    using namespace vrmod::flat3d;
+    using M = Flat3DOutputMode;
+    const auto near_eq = [](float a, float b) { return (a > b ? a - b : b - a) < 1e-4f; };
+    // What the client-rect spoof hands the engine for a real rect of w x h.
+    const auto seen = [](const NativePack& p, long w, long h, long& sw, long& sh) {
+        sw = std::lround((float)w * p.w_frac);
+        sh = std::lround((float)h * p.h_frac);
+    };
+    long sw = 0, sh = 0;
+
+    { // Full SbS panel: half the width.
+        const auto p = native_pack_for(M::SBS, 3840, 1080);
+        seen(p, 3840, 1080, sw, sh);
+        c.expect(p.engaged && sw == 1920 && sh == 1080, "full SbS shows the engine 1920x1080");
+        c.expect(native_pack_for(M::DUAL_DISPLAY, 3840, 1080).engaged, "a two-monitor span is packed-native");
+    }
+    { // Half SbS / half TaB / frame-sequential modes on a 16:9 display: never.
+        c.expect(!native_pack_for(M::SBS, 3840, 2160).engaged, "half SbS is not packed-native");
+        c.expect(!native_pack_for(M::SBS, 3440, 1440).engaged, "21:9 SbS is not packed-native");
+        c.expect(!native_pack_for(M::TAB, 1920, 1080).engaged, "half TaB is not packed-native");
+        c.expect(!native_pack_for(M::ROW_INTERLACED, 3840, 1080).engaged, "interlaced never is");
+        c.expect(!native_pack_for(M::LEIA_SR, 3840, 1080).engaged, "LeiaSR never is");
+        c.expect(!native_pack_for(M::SBS, 0, 0).engaged, "no output size yet");
+    }
+    { // Frame Packed at its timing: one eye's rows, the gap excluded.
+        const auto p = native_pack_for(M::FRAMEPACKED_1080P60, 1920, 2205);
+        seen(p, 1920, 2205, sw, sh);
+        c.expect(p.engaged && sw == 1920 && sh == 1080, "frame packed 1080p shows the engine 1920x1080");
+        const auto p24 = native_pack_for(M::FRAMEPACKED_1080P24, 1920, 2205);
+        c.expect(p24.engaged && near_eq(p24.h_frac, p.h_frac), "1080p24 is the same slice");
+        const auto p720 = native_pack_for(M::FRAMEPACKED_720P60, 1280, 1470);
+        seen(p720, 1280, 1470, sw, sh);
+        c.expect(p720.engaged && sw == 1280 && sh == 720, "frame packed 720p shows the engine 1280x720");
+        // A DPI-virtualized client rect (150%) of the same window.
+        seen(p, 1280, 1470, sw, sh);
+        c.expect(sw == 1280 && sh == 720, "the slice is a fraction, so it holds on a virtualized rect");
+    }
+    { // The timing not applied (still 16:9), or reached through a GPU-scaled
+      // 16:9 desktop mode: the engine already has a 16:9 window.
+        c.expect(!native_pack_for(M::FRAMEPACKED_1080P60, 1920, 1080).engaged, "frame packed on a 16:9 mode");
+        c.expect(!native_pack_for(M::FRAMEPACKED_1080P60, 3840, 2205).engaged, "frame packed on a scaled 3840x2205");
+    }
+    { // A full top-and-bottom surface: half the height.
+        const auto p = native_pack_for(M::TAB, 1920, 2160);
+        seen(p, 1920, 2160, sw, sh);
+        c.expect(p.engaged && sw == 1920 && sh == 1080, "full TaB shows the engine 1920x1080");
+    }
+    { // The slice of the output an eye is shown in.
+        float w = 0.0f, h = 0.0f;
+        output_eye_slice(M::SBS, 3840.0f, 1080.0f, w, h);
+        c.expect(near_eq(w, 1920.0f) && near_eq(h, 1080.0f), "SbS slice");
+        output_eye_slice(M::FRAMEPACKED_1080P60, 1920.0f, 2205.0f, w, h);
+        c.expect(near_eq(w, 1920.0f) && near_eq(h, 1080.0f), "frame packed 1080p slice excludes the 45-row gap");
+        output_eye_slice(M::FRAMEPACKED_720P60, 1280.0f, 1470.0f, w, h);
+        c.expect(near_eq(h, 720.0f), "frame packed 720p slice excludes the 30-row gap");
+        output_eye_slice(M::TAB, 1920.0f, 1080.0f, w, h);
+        c.expect(near_eq(h, 540.0f), "TaB slice");
+        output_eye_slice(M::ANAGLYPH_RC_DUBOIS, 1920.0f, 1080.0f, w, h);
+        c.expect(near_eq(w, 1920.0f) && near_eq(h, 1080.0f), "full-frame modes use the whole output");
+        c.expect(near_eq(tab_eye_fraction(M::TAB), 0.5f), "TaB eye fraction");
+        c.expect(std::lround(2205.0f * tab_eye_fraction(M::FRAMEPACKED_1080P24)) == 1080, "frame packed eye rows");
+    }
+    { // Where the eye sits in the UI target: eye = (ui - org) / crop.
+        c.expect(near_eq(ui_region_origin(false, 1.0f), 0.0f), "no crop starts at the origin");
+        c.expect(near_eq(ui_region_origin(false, 0.5f), 0.25f), "the central crop is centred");
+        c.expect(near_eq(ui_region_origin(true, 0.5f), 0.0f), "the packed-native crop is anchored top-left");
+        // The screen centre in UI uv, and a round trip of an off-centre point.
+        const float crop = 1080.0f / 2205.0f;
+        const float org = ui_region_origin(true, crop);
+        c.expect(near_eq(org + 0.5f * crop, crop * 0.5f), "screen centre under the top-left crop");
+        const float ui = org + 0.8f * crop;
+        c.expect(near_eq((ui - org) / crop, 0.8f), "screen -> UI -> screen round trip");
+    }
+}
 } // namespace
 
 int test_flat3d_depth_shape() {
@@ -350,5 +429,6 @@ int test_flat3d_depth_shape() {
     test_policy(c);
     test_picker(c);
     test_hud_anchor(c);
+    test_native_pack(c);
     return failures;
 }
