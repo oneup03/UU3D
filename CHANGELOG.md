@@ -80,6 +80,13 @@ bases depending on which branch produced them.
   menus), and exclusion zones and the central marker safe zone sat off-centre.
   All of them now work in the part of the surface the eye shows. Frame Packed
   uses the same code.
+- **Full Side-by-Side and Frame Packed: the mouse could leave the game's view,
+  and the cursor showed in one eye only.** The game's clickable area is one
+  eye's part of the display (the left half of a full Side-by-Side panel, the
+  top image of a Frame Packed frame); a pointer moved outside it clicked
+  nothing. While the game is in front the mouse is now kept inside that area,
+  and the per-eye cursor (the *Stereo Cursor* option) is drawn across the whole
+  image in both eyes even when the option is set to None, at GUI Depth.
 - **Depth Source = DSV Observer found no depth in games that upscale.** It
   only accepted a depth buffer at the display resolution, but with DLSS, TSR,
   FSR, XeSS or a screen percentage below 100 the game renders its depth
