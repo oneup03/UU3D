@@ -124,6 +124,13 @@ bases depending on which branch produced them.
   nothing. While the game is in front the mouse is now kept inside that area,
   and the per-eye cursor (the *Stereo Cursor* option) is drawn across the whole
   image in both eyes even when the option is set to None, at GUI Depth.
+- **Dual Display and full Side-by-Side: the UU3D menu was squeezed to half
+  width and cut off at the middle of the screen.** The menu took its size from
+  the game's own UI layer. In games whose UI layer is already one eye's size
+  (or that have none), the menu was drawn at half width, and anything in its
+  right half was cut off unless the window was dragged to the left. The menu
+  is now sized from its own image, so it fills each eye at full size. Reported
+  by StefanR85 (#11) on a dual-projector setup.
 
 ### Upstream (Modern only)
 The Modern backend merged Joey Hodge's `ue57performance` branch again (35
