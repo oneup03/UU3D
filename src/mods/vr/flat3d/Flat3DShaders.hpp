@@ -541,7 +541,9 @@ constexpr uint32_t kHudMaskH = 36;
 // at ONE depth (no per-tile shear). Runs at the mask resolution; output R32F
 // stores inv-z (1/z_uu), 0 == no surface / non-world tile (safe "flat").
 struct HudDepthConstants {
-    int32_t pass_idx{0};           // 0 = resolve (radial search), >=1 = diffuse ('pass' is an HLSL keyword)
+    // 0 = resolve (radial search), >=1 = diffuse, -1 = the first diffuse pass of
+    // a CARRY present (see HudDepthEyeAnchor). 'pass' is an HLSL keyword.
+    int32_t pass_idx{0};
     float mask_thr{0.2f};          // world-tile threshold on the classification mask
     float inv_mask_size[2]{1.0f / 64.0f, 1.0f / 36.0f};
     float hud_depth_uscale{1.0f};  // 0.5 when scene depth is double-wide
@@ -567,6 +569,60 @@ static_assert(sizeof(HudDepthConstants) == 12 * sizeof(uint32_t), "hud depth con
 // Min-z diffusion iterations: floods the nearest depth across a contiguous
 // marker up to ~this many tiles of radius (8-neighbourhood per pass).
 constexpr uint32_t kHudDepthDiffusePasses = 6;
+
+// Which eye's depth buffer the tile-depth pre-pass resolves from (mode 1).
+//
+// In the one-eye-per-present methods (Alternating/AFR, Synchronized Sequential)
+// the scene-depth buffer belongs to the left eye on one present and the right
+// eye on the next. The lateral eye correction in resolve_invz is exact on a
+// flat surface, but a tile beside a depth EDGE resolves to the near surface in
+// one eye's buffer and to the far one in the other's (the edge sits half the
+// disparity difference to either side). Resolving every present therefore
+// flips a marker near an edge between two depths at the present rate - seen as
+// a doubled icon once frame generation re-draws the HUD on both eyes every
+// present.
+//
+// So the first eye seen is the ANCHOR: its presents resolve, the other eye's
+// presents CARRY the last resolved tile depth (the diffuse passes re-flood it
+// under the current mask, so a moving marker keeps its depth; a tile nothing
+// reaches is resolved fresh as a fallback). A buffer that is always the same
+// eye (Native Stereo, Native Stereo Fix, double-wide depth) resolves every
+// present exactly as before. D3D-free: tests/Flat3DDepthShapeTests.cpp.
+struct HudDepthEyeAnchor {
+    // Consecutive carries before the other eye becomes the anchor (a cadence
+    // that stopped alternating must not freeze the depth).
+    static constexpr uint32_t kMaxCarry = 2;
+
+    // One call per pre-pass. sampled_dir: the eye of this present's depth
+    // buffer (+1 left, -1 right). serial: advances by one on every present the
+    // HUD is classified on, whether or not the pre-pass runs, so a gap is
+    // visible. true = resolve from this buffer, false = carry.
+    bool resolve_now(float sampled_dir, uint32_t serial) {
+        const bool continuous = m_valid && serial - m_serial == 1;
+        m_serial = serial;
+
+        if (continuous && sampled_dir != m_dir && m_carried < kMaxCarry) {
+            ++m_carried;
+            return false;
+        }
+
+        m_valid = true;
+        m_dir = sampled_dir;
+        m_carried = 0;
+        return true;
+    }
+
+    void reset() {
+        m_valid = false;
+        m_carried = 0;
+    }
+
+private:
+    bool m_valid{false};
+    float m_dir{1.0f};
+    uint32_t m_serial{0};
+    uint32_t m_carried{0};
+};
 
 // Fullscreen-triangle VS + repack PS. Compiled at runtime with D3DCompile
 // (vs_5_0 / ps_5_0) — same approach as VRto3D's DX11 presenter.
@@ -1734,6 +1790,8 @@ float ps_main(VSOut input) : SV_Target {
     }
 
     // Diffuse: take the max inv-z (= nearest) over self + world neighbours.
+    // On a carry present (pass_idx -1, no resolve pass ran) prev_tiledep is the
+    // last present's final tile depth, resolved from the anchor eye's buffer.
     float best = prev_tiledep.SampleLevel(samp, input.uv, 0).r;
     [unroll]
     for (int y = -1; y <= 1; ++y) {
@@ -1747,6 +1805,13 @@ float ps_main(VSOut input) : SV_Target {
                 best = max(best, prev_tiledep.SampleLevel(samp, nuv, 0).r);
             }
         }
+    }
+
+    // Carry present: a world tile the carried depth does not reach (a marker
+    // that appeared, or jumped more than a tile, since the last resolve) takes
+    // this present's depth instead of going flat until the next resolve.
+    if (pass_idx < 0 && best <= 0.0) {
+        best = resolve_invz(input.uv);
     }
     return best;
 }

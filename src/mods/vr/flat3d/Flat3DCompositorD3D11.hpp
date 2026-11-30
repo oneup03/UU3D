@@ -210,6 +210,10 @@ private:
     ComPtr<ID3D11RenderTargetView> m_huddepth_rtv[2]{};
     ComPtr<ID3D11ShaderResourceView> m_huddepth_srv[2]{};
     int m_huddepth_idx{0};
+    // Which eye's depth buffer resolves the tile depth while the buffer
+    // alternates eyes (AFR, Synced Sequential); see HudDepthEyeAnchor.
+    HudDepthEyeAnchor m_huddepth_anchor{};
+    uint32_t m_hud_classify_serial{0}; // one per composite
 
     // Repack pipeline.
     ComPtr<ID3D11VertexShader> m_vs{};

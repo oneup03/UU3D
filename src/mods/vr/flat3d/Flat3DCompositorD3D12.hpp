@@ -467,6 +467,10 @@ private:
     ComPtr<ID3D12Resource> m_huddepth_tex[2]{};
     ComPtr<ID3D12DescriptorHeap> m_huddepth_rtv_heap{};
     bool m_huddepth_srv_made{false}; // whether the persistent td SRVs were created
+    // Which eye's depth buffer resolves the tile depth while the buffer
+    // alternates eyes (AFR, Synced Sequential); see HudDepthEyeAnchor.
+    HudDepthEyeAnchor m_huddepth_anchor{};
+    uint32_t m_hud_classify_serial{0}; // one per classify_hud call
 
     // Synced-sequential pair lock: mid-pair stash of the first eye so only
     // matched (same game-state) stereo pairs are ever displayed. Kept in

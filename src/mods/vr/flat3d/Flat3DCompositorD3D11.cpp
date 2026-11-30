@@ -820,6 +820,7 @@ bool Flat3DCompositorD3D11::composite(ID3D11DeviceContext* context,
 
     // --- HUD world/static classification (mode 1) ----------------------------
     bool classification_ok = false;
+    ++m_hud_classify_serial;
 
     if (params.hud_depth_mode == 1 && m_hud_depth_srv != nullptr && ui_srv != nullptr && m_classify_ps != nullptr) {
         ComPtr<ID3D11Device> device{};
@@ -1086,8 +1087,13 @@ bool Flat3DCompositorD3D11::composite(ID3D11DeviceContext* context,
             ID3D11RenderTargetView* null_rtv[] = {nullptr};
             ID3D11ShaderResourceView* null_srvs[3] = {};
 
+            // The depth buffer alternates eyes in AFR / Synced Sequential: only
+            // the anchor eye's presents resolve, the other eye's carry the last
+            // final tile depth through the floods (HudDepthEyeAnchor).
+            const bool resolve = m_huddepth_anchor.resolve_now(m_depth_sampled_dir, m_hud_classify_serial);
+
             // Iteration 0 (resolve): mask (t0) + scene depth (t1), no prev depth.
-            {
+            if (resolve) {
                 dc.pass_idx = 0;
                 context->UpdateSubresource(m_huddepth_cb.Get(), 0, nullptr, &dc, 0, 0);
 
@@ -1102,14 +1108,15 @@ bool Flat3DCompositorD3D11::composite(ID3D11DeviceContext* context,
                 context->PSSetShaderResources(0, 3, null_srvs);
             }
 
-            int last = 0;
+            // A carry present floods from the last present's final tile depth.
+            int last = resolve ? 0 : m_huddepth_idx;
 
             // Iterations 1..N (diffuse min-z flood): ping-pong prev depth as t2.
             for (uint32_t i = 1; i <= kHudDepthDiffusePasses; ++i) {
                 const int src_idx = last;
                 const int dst_idx = 1 - last;
 
-                dc.pass_idx = (int32_t)i;
+                dc.pass_idx = (!resolve && i == 1) ? -1 : (int32_t)i;
                 context->UpdateSubresource(m_huddepth_cb.Get(), 0, nullptr, &dc, 0, 0);
 
                 ID3D11ShaderResourceView* dsrvs[] = {m_hud_mask_srv[m_mask_idx].Get(), m_hud_depth_srv.Get(),
@@ -2465,6 +2472,7 @@ void Flat3DCompositorD3D11::reset() {
         m_huddepth_srv[i].Reset();
     }
     m_huddepth_idx = 0;
+    m_huddepth_anchor.reset();
 
     m_vs.Reset();
     m_ps.Reset();
