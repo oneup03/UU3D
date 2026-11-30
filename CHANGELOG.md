@@ -75,6 +75,17 @@ bases depending on which branch produced them.
   the time. The observer now keeps to the scene depth: the buffer the game's
   upscaler reads as its depth input when DLSS is on, otherwise the one the
   game writes and reads most often per frame.
+- **Depth-Adaptive HUD markers doubled under Alternating/AFR and Synchronized
+  Sequential with Frame Generation.** In those methods the depth buffer is the
+  left eye's on one frame and the right eye's on the next, and a marker beside
+  a depth edge (a wall, the player character) read near in one and far in the
+  other, so it flipped between two depths every frame. The marker's depth is
+  now taken from one eye's buffer only.
+- **Frame Generation under Native Stereo Fix with Depth Source = DSV Observer
+  kept dropping back to full rate.** A frame with one more depth pass than
+  usual (Hogwarts Legacy: about one second in every five) made the right
+  eye's depth untrusted, and each drop doubled the wait before the next try.
+  The observer now follows up to eight depth passes per frame there.
 
 ## Nightly 00054
 

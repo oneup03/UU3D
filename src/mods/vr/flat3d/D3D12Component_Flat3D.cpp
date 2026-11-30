@@ -1204,7 +1204,7 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
                 dsv_tw.first_generation != 0 && dsv_tw.first_generation != m_flat3d_fg_dsv_first_generation;
             const bool last_window =
                 verified ||
-                (dsv_tw.windows >= 1 && dsv_tw.windows <= d3d12::DepthStencilCaptureObserver::kOpeningCapturesPerFrame);
+                (dsv_tw.windows >= 1 && dsv_tw.windows <= m_flat3d_depth_observer.opening_captures_per_frame());
             if (fresh) {
                 m_flat3d_fg_dsv_fresh_generation = dsv_tw.generation;
                 m_flat3d_fg_dsv_first_generation = dsv_tw.first_generation;

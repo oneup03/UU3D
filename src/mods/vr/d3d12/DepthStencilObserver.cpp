@@ -36,7 +36,6 @@ constexpr auto CAPTURED_DEPTH_SHADER_READ =
 // UE commonly finishes depth in more than one write pass (prepass + base pass).
 // Each opening-window capture is a full depth copy, so bound the refreshes
 // between consumer re-arms; the last one before Present wins.
-constexpr uint32_t CAPTURE_OPENING_BUDGET_PER_FRAME = d3d12::DepthStencilCaptureObserver::kOpeningCapturesPerFrame;
 } // namespace
 
 namespace d3d12 {
@@ -182,7 +181,7 @@ void DepthStencilCaptureObserver::set_ue5_rdg_depth_capture_enabled(bool enabled
     }
 
     m_ue5_rdg_depth_capture_requested.store(true, std::memory_order_release);
-    m_capture_opening_budget.store(CAPTURE_OPENING_BUDGET_PER_FRAME, std::memory_order_release);
+    m_capture_opening_budget.store(opening_captures_per_frame(), std::memory_order_release);
     SPDLOG_INFO("[DepthObserver][DSV/RDG capture] enabled; pacing capture to one verified depth copy per re-arm");
 }
 
@@ -194,10 +193,30 @@ void DepthStencilCaptureObserver::request_ue5_rdg_depth_capture() {
             // rendered) count none and leave the reference alone.
             const auto windows = m_tw_windows.exchange(0, std::memory_order_acq_rel);
             if (windows != 0 && windows != m_tw_reference) {
-                SPDLOG_INFO("[DepthObserver][two-window] {} same-frame depth windows per frame (was {}){}", windows,
-                            m_tw_reference,
-                            (windows % 2) == 0 ? "; splitting them between the two scene passes"
-                                               : "; odd count - no split (the passes differ)");
+                // The first changes one by one, then at most a line a second:
+                // the count can flip every frame while the camera moves.
+                const auto now = std::chrono::steady_clock::now();
+                if (m_tw_change_logs < 12 || now - m_tw_change_logged_at >= std::chrono::seconds(1)) {
+                    std::string trace{};
+                    for (uint32_t i = 0; i < windows && i < kTwTraceWindows; ++i) {
+                        char entry[48]{};
+                        std::snprintf(entry, sizeof(entry), "%s0x%llX>0x%X", i == 0 ? "" : " ",
+                                      (unsigned long long)m_tw_trace_resource[i].load(std::memory_order_relaxed),
+                                      m_tw_trace_state[i].load(std::memory_order_relaxed));
+                        trace += entry;
+                    }
+                    SPDLOG_INFO("[DepthObserver][two-window] {} same-frame depth windows per frame (was {}){} | "
+                                "windows (resource>read state): {} | {} other changes since the last line",
+                                windows, m_tw_reference,
+                                (windows % 2) == 0 ? "; splitting them between the two scene passes"
+                                                   : "; odd count - no split (the passes differ)",
+                                trace, m_tw_changes_unlogged);
+                    ++m_tw_change_logs;
+                    m_tw_changes_unlogged = 0;
+                    m_tw_change_logged_at = now;
+                } else {
+                    ++m_tw_changes_unlogged;
+                }
                 m_tw_reference = windows;
             }
             const auto split = (m_tw_reference >= 2 && (m_tw_reference % 2) == 0) ? m_tw_reference / 2 : 0u;
@@ -209,7 +228,7 @@ void DepthStencilCaptureObserver::request_ue5_rdg_depth_capture() {
             m_picker.end_frame();
         }
         m_ue5_rdg_depth_capture_requested.store(true, std::memory_order_release);
-        m_capture_opening_budget.store(CAPTURE_OPENING_BUDGET_PER_FRAME, std::memory_order_release);
+        m_capture_opening_budget.store(opening_captures_per_frame(), std::memory_order_release);
     }
 }
 
@@ -239,6 +258,8 @@ void DepthStencilCaptureObserver::reset_two_window_locked() {
     m_tw_windows.store(0, std::memory_order_release);
     m_tw_split.store(0, std::memory_order_release);
     m_tw_reference = 0;
+    m_tw_change_logs = 0;
+    m_tw_changes_unlogged = 0;
 }
 
 DepthStencilCaptureObserver::TwoWindowFrame DepthStencilCaptureObserver::two_window_frame() const {
@@ -1021,6 +1042,10 @@ void DepthStencilCaptureObserver::on_resource_barriers(
                 // and the second pass's windows refresh the normal copy below.
                 if (m_two_window.load(std::memory_order_acquire)) {
                     const auto index = m_tw_windows.fetch_add(1, std::memory_order_acq_rel);
+                    if (index < kTwTraceWindows) {
+                        m_tw_trace_resource[index].store(resource_key, std::memory_order_relaxed);
+                        m_tw_trace_state[index].store(after, std::memory_order_relaxed);
+                    }
                     const auto split = m_tw_split.load(std::memory_order_acquire);
                     if (split != 0 && index + 1 < split) {
                         continue;

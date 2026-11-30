@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -51,6 +53,16 @@ public:
     // this many times between consumer re-arms (each is a full depth copy): with
     // more windows per frame the snapshot holds an earlier one, not the last.
     static constexpr uint32_t kOpeningCapturesPerFrame = 4;
+    // Two-window mode (Native Stereo Fix frame generation): the snapshot has to
+    // be the frame's LAST window (the right eye's) even in a frame whose
+    // windows cannot be split between the two scene passes, and such frames
+    // take a window or two more than usual (Hogwarts Legacy: 4, at times 5).
+    // The first pass's windows cost nothing once the split is known.
+    static constexpr uint32_t kOpeningCapturesPerFrameTwoWindow = 8;
+    uint32_t opening_captures_per_frame() const {
+        return m_two_window.load(std::memory_order_acquire) ? kOpeningCapturesPerFrameTwoWindow
+                                                            : kOpeningCapturesPerFrame;
+    }
 
     // Match a DSV/RDG candidate against the presentation source extent: exactly
     // it, or half its width; when no such depth exists (the game upscales: DLSS,
@@ -208,6 +220,16 @@ private:
     std::atomic<uint32_t> m_tw_windows{0};   // opening windows since the last re-arm
     std::atomic<uint32_t> m_tw_split{0};     // windows per pass for the frame being recorded
     uint32_t m_tw_reference{0};              // last non-zero frame count (consumer thread only)
+    // What the frame's first windows were (resource, read state they opened to),
+    // for the count-change line: which pass or target adds a window.
+    static constexpr uint32_t kTwTraceWindows = 8;
+    std::array<std::atomic<uintptr_t>, kTwTraceWindows> m_tw_trace_resource{};
+    std::array<std::atomic<uint32_t>, kTwTraceWindows> m_tw_trace_state{};
+    // Count-change log pacing (consumer thread only): a count that flips every
+    // frame must not write a line per frame.
+    uint32_t m_tw_change_logs{0};
+    uint32_t m_tw_changes_unlogged{0};
+    std::chrono::steady_clock::time_point m_tw_change_logged_at{};
     ComPtr m_first_depth{};
     uint64_t m_first_depth_width{};
     uint32_t m_first_depth_height{};
