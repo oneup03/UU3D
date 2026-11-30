@@ -512,7 +512,7 @@ bool Flat3DCompositorD3D12::create_pipelines(ID3D12Device* device) {
     D3D12_ROOT_PARAMETER params[3]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.ShaderRegister = 0;
-    params[0].Constants.Num32BitValues = 34; // max(RepackConstants=12, OverlayConstants=28, HudClassifyConstants=34)
+    params[0].Constants.Num32BitValues = 36; // max(RepackConstants=12, OverlayConstants=28, HudClassifyConstants=36)
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[1].DescriptorTable.NumDescriptorRanges = 1;
@@ -1281,18 +1281,22 @@ void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, ID3D12R
             cc.fill_radius = params.hud_fill_radius;
             cc.fill_gate = params.hud_fill_gate;
             cc.excl_count = params.hud_excl_count;
+            // Screen position -> UI uv: org + v * crop (the crop is central, or
+            // anchored at the target's origin under packed-native output).
             for (int e = 0; e < 4; ++e) {
-                cc.excl[e][0] = 0.5f + (params.hud_excl[e][0] - 0.5f) * cropx;
-                cc.excl[e][1] = 0.5f + (params.hud_excl[e][1] - 0.5f) * cropy;
+                cc.excl[e][0] = params.ui_org_x + params.hud_excl[e][0] * cropx;
+                cc.excl[e][1] = params.ui_org_y + params.hud_excl[e][1] * cropy;
                 cc.excl[e][2] = params.hud_excl[e][2] * cropx;
                 cc.excl[e][3] = params.hud_excl[e][3] * cropy;
             }
+            cc.safe_center[0] = params.ui_org_x + 0.5f * cropx;
+            cc.safe_center[1] = params.ui_org_y + 0.5f * cropy;
 
             cc.ui_invert_alpha = params.ui_invert_alpha;
             cc.ui_color_gate = params.ui_color_gate;
 
             static_assert(sizeof(HudClassifyConstants) == 36 * sizeof(uint32_t), "classify constant size");
-            cmd->SetGraphicsRoot32BitConstants(0, 34, &cc, 0); // 34 meaningful values (incl. ui_invert_alpha + ui_color_gate)
+            cmd->SetGraphicsRoot32BitConstants(0, 36, &cc, 0); // the whole block (through safe_center)
 
             auto cls_table = m_srv_heap->GetGPUDescriptorHandleForHeapStart();
             cls_table.ptr += (size_t)21 * m_srv_stride;
@@ -1441,6 +1445,8 @@ void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, ID3D12R
             dc.aspect_xy = (float)m_eye_h / (float)m_eye_w; // eye_h/eye_w
             dc.ui_crop_x = params.ui_crop_x;
             dc.ui_crop_y = params.ui_crop_y;
+            dc.ui_org_x = params.ui_org_x;
+            dc.ui_org_y = params.ui_org_y;
             // Lateral eye-offset correction for the PER-EYE depth buffer. This
             // pre-pass runs ONCE (not per eye), so the only direction in play is
             // the sampled buffer's - fold it straight into the coefficient.
@@ -1466,7 +1472,7 @@ void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, ID3D12R
                 const size_t base_slot = (read_src == 0) ? 7 : 10;      // block A / block B
 
                 dc.pass_idx = (!resolve && k == 1) ? -1 : (int32_t)k;
-                cmd->SetGraphicsRoot32BitConstants(0, 11, &dc, 0); // through hud_inv_conv_uu (dword 10)
+                cmd->SetGraphicsRoot32BitConstants(0, 14, &dc, 0); // through ui_org (dwords 12..13)
 
                 barrier(cmd, m_huddepth_tex[write_idx].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -1564,8 +1570,11 @@ void Flat3DCompositorD3D12::coverage(ID3D12GraphicsCommandList* cmd, uint32_t sl
         cmd->RSSetScissorRects(1, &cov_sc);
 
         cmd->SetPipelineState(m_coverage_pso.Get());
-        const float cov_consts[2]{params.ui_invert_alpha, params.ui_color_gate}; // undo inverted alpha + colour gate
-        cmd->SetGraphicsRoot32BitConstants(0, 2, cov_consts, 0);
+        // Undo inverted alpha + colour gate; measure the part of the UI target
+        // the eye shows (a full-screen menu fills only that part of it).
+        const float cov_consts[6]{params.ui_invert_alpha, params.ui_color_gate, params.ui_org_x,
+                                  params.ui_org_y,        params.ui_crop_x,     params.ui_crop_y};
+        cmd->SetGraphicsRoot32BitConstants(0, 6, cov_consts, 0);
         auto ui_table = m_srv_heap->GetGPUDescriptorHandleForHeapStart(); // t0 = UI (slot 2)
         ui_table.ptr += (size_t)2 * m_srv_stride;
         cmd->SetGraphicsRootDescriptorTable(1, ui_table);

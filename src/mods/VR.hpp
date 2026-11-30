@@ -873,10 +873,11 @@ public:
         return true;
     }
 
-    // True when we detected a real full-SbS double-wide panel (drives Native
-    // Render + Upscale automatically).
-    bool flat3d_is_full_sbs() const {
-        return m_flat3d_full_sbs.load(std::memory_order_acquire);
+    // True while the output is packed-native (a full-SbS panel or two-monitor
+    // span, a full top-and-bottom surface, an HDMI frame-packed timing): drives
+    // Native Render + Upscale automatically. See flat3d::NativePack.
+    bool flat3d_native_pack_engaged() const {
+        return m_flat3d_native_pack.load(std::memory_order_acquire);
     }
 
 
@@ -1756,10 +1757,12 @@ private:
     };
     const ModCombo::Ptr m_flat3d_render_scale_stage{ ModCombo::create(generate_name("Flat3D_RenderResolutionStage"), s_flat3d_render_scale_stage_names, 0) };
     // Auto-detected each frame in the native-output block: true when the output
-    // is a real full-SbS double-wide panel (SbS mode on a ~32:9 display). Drives
-    // Native Render + Upscale automatically (spoof the engine to render native
-    // per-eye + top-left UI crop); no user toggle. False on 16:9 / half-SbS.
-    std::atomic<bool> m_flat3d_full_sbs{ false };
+    // is packed-native - each eye shown 1:1 in its own slice of a surface with
+    // twice a normal aspect (SbS on a ~32:9 display, Frame Packed at its
+    // 1920x2205 timing; see flat3d::NativePack). Drives Native Render + Upscale
+    // automatically (the engine is shown a one-slice client rect + top-left UI
+    // crop); no user toggle. False on 16:9 / half-SbS / half-TaB.
+    std::atomic<bool> m_flat3d_native_pack{ false };
     const ModToggle::Ptr m_flat3d_eye_swap{ ModToggle::create(generate_name("Flat3D_EyeSwap"), false) };
     // Present-interval override. The 2x mode disables vsync AND caps the game
     // at twice the display refresh so AFR/Synced Sequential update each eye

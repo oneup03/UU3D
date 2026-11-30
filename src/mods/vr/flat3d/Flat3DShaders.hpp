@@ -92,6 +92,118 @@ inline void compute_ui_aspect_crop(int32_t mode, float ui_aspect, float ref_aspe
     }
 }
 
+// --- Output layout geometry ---------------------------------------------------
+// D3D-free: tests/Flat3DDepthShapeTests.cpp.
+
+// Modes that show the eyes side by side / one above the other.
+inline bool is_sbs_family(Flat3DOutputMode m) {
+    return m == Flat3DOutputMode::SBS || m == Flat3DOutputMode::LEIA_SR ||
+           m == Flat3DOutputMode::DUAL_DISPLAY || m == Flat3DOutputMode::DUAL_DISPLAY_FLIP;
+}
+inline bool is_tab_family(Flat3DOutputMode m) {
+    return m == Flat3DOutputMode::TAB || m == Flat3DOutputMode::FRAMEPACKED_720P60 ||
+           m == Flat3DOutputMode::FRAMEPACKED_1080P24 || m == Flat3DOutputMode::FRAMEPACKED_1080P60;
+}
+
+// HDMI 1.4 frame packing: rows of blank active space between the two eyes, in
+// OUTPUT rows (the repack shader blanks exactly these), and the rows of the
+// whole packed frame. 0 for every other mode.
+inline uint32_t frame_pack_gap_rows(Flat3DOutputMode m) {
+    switch (m) {
+    case Flat3DOutputMode::FRAMEPACKED_720P60:
+        return 30;
+    case Flat3DOutputMode::FRAMEPACKED_1080P24:
+    case Flat3DOutputMode::FRAMEPACKED_1080P60:
+        return 45;
+    default:
+        return 0;
+    }
+}
+inline uint32_t frame_pack_total_rows(Flat3DOutputMode m) {
+    switch (m) {
+    case Flat3DOutputMode::FRAMEPACKED_720P60:
+        return 1470;
+    case Flat3DOutputMode::FRAMEPACKED_1080P24:
+    case Flat3DOutputMode::FRAMEPACKED_1080P60:
+        return 2205;
+    default:
+        return 0;
+    }
+}
+
+// One eye's share of a top-and-bottom surface's HEIGHT: half, less the frame
+// packing gap (1080 of 2205, 720 of 1470). For a height that is a scaled copy
+// of the surface (a render resolution), where the gap scales with it.
+inline float tab_eye_fraction(Flat3DOutputMode m) {
+    const auto total = frame_pack_total_rows(m);
+    return total != 0 ? (float)(total - frame_pack_gap_rows(m)) * 0.5f / (float)total : 0.5f;
+}
+
+// The slice of the OUTPUT one eye is shown in. The frame packing gap is a
+// fixed number of output rows, as in the repack shader.
+inline void output_eye_slice(Flat3DOutputMode m, float out_w, float out_h, float& slice_w, float& slice_h) {
+    slice_w = is_sbs_family(m) ? out_w * 0.5f : out_w;
+    slice_h = out_h;
+
+    if (is_tab_family(m)) {
+        const float gap = (std::min)((float)frame_pack_gap_rows(m), out_h); // (min): windows.h macro
+        slice_h = (out_h - gap) * 0.5f;
+    }
+}
+
+// "Packed native" output: the display shows each eye in its own slice 1:1,
+// with no stretch of its own - a full-SbS panel or a two-monitor span (32:9),
+// or a full top-and-bottom surface such as an HDMI frame-packed timing
+// (1920x2205). The whole surface then has twice a normal aspect on one axis,
+// and an engine sized to it renders, and lays its UI out, for that shape: the
+// scene squishes or collapses to half an eye (P3R) and the UI is scaled and
+// cut (Scorn under Frame Packed). So the engine is shown a client rect of ONE
+// slice (the client-rect spoof, VR_Flat3D.cpp) while the window and swapchain
+// stay whole. w_frac / h_frac: the slice as a fraction of the output.
+//
+// A normal-aspect output is never packed-native: a half-SbS / half-TaB display
+// stretches the halves back itself, and a frame-packed timing reached through a
+// GPU-scaled 16:9 desktop mode (3840x2205 scaled to 1920x2205) already hands
+// the engine a 16:9 window.
+struct NativePack {
+    bool engaged{false};
+    float w_frac{1.0f};
+    float h_frac{1.0f};
+};
+
+inline NativePack native_pack_for(Flat3DOutputMode m, uint32_t out_w, uint32_t out_h) {
+    NativePack pack{};
+
+    if (out_w == 0 || out_h == 0) {
+        return pack;
+    }
+
+    const float aspect = (float)out_w / (float)out_h;
+    const bool wide_mode = m == Flat3DOutputMode::SBS || m == Flat3DOutputMode::DUAL_DISPLAY ||
+                           m == Flat3DOutputMode::DUAL_DISPLAY_FLIP;
+
+    if (wide_mode && aspect >= 2.5f) {
+        pack.engaged = true;
+        pack.w_frac = 0.5f;
+    } else if (is_tab_family(m) && aspect <= 1.0f) {
+        float slice_w = 0.0f;
+        float slice_h = 0.0f;
+        output_eye_slice(m, (float)out_w, (float)out_h, slice_w, slice_h);
+        pack.engaged = true;
+        pack.h_frac = slice_h / (float)out_h;
+    }
+
+    return pack;
+}
+
+// Where the eye's top-left corner sits inside the UI target, in UI uv, for a
+// crop factor on that axis: eye_uv = (ui_uv - origin) / crop. The central crop
+// is centred; the packed-native crop is anchored at the target's origin (the
+// engine lays its UI out in the perceived client rect, which starts there).
+inline float ui_region_origin(bool topleft, float crop) {
+    return topleft ? 0.0f : 0.5f - 0.5f * crop;
+}
+
 // Output color space of the game's swapchain (for the HDR-aware passes).
 enum class Flat3DColorSpace : int32_t {
     SDR = 0,    // 8-bit UNORM sRGB-encoded — byte pass-through
@@ -161,9 +273,15 @@ struct Flat3DFrameParams {
     // Computed CPU-side from the UI-texture aspect vs the per-eye slice aspect.
     float ui_crop_x{1.0f};
     float ui_crop_y{1.0f};
-    // Native Render + Upscale: game/menu draw their UI at the perceived HALF
-    // width into the TOP-LEFT of the full-width target, so the UI layers (and
-    // the menu) sample a top-left-anchored crop (about 0) instead of central.
+    // UI uv of the eye's top-left corner under that crop (ui_region_origin):
+    // every pass that bridges UI space and eye space needs it, not just the
+    // overlay - eye_uv = (ui_uv - org) / crop.
+    float ui_org_x{0.0f};
+    float ui_org_y{0.0f};
+    // Native Render + Upscale (packed-native output, see NativePack): game and
+    // menu draw their UI at the perceived ONE-SLICE size into the TOP-LEFT of
+    // the whole-surface target, so the UI layers (and the menu) sample a
+    // top-left-anchored crop (about 0) instead of the central one.
     bool ui_topleft_crop{false};
     float ui_invert_alpha{0.0f}; // UI_InvertAlpha (0=off..1=full); flips the game UI alpha in the overlay shader
     // Color-gated UI alpha: zero the UI's alpha where it has ~no color (max rgb
@@ -510,7 +628,8 @@ struct HudClassifyConstants {
     float   ui_color_gate{0.0f};   // zero UI alpha where max rgb < gate — restores a
                                    // real silhouette when a partial invert (0.5)
                                    // flattens the alpha channel. 0 = off.
-    float   _pad[2]{};             // keep 16-byte aligned for the D3D11 constant buffer
+    float   safe_center[2]{0.5f, 0.5f}; // #2: the SCREEN centre in UI uv (the safe
+                                        // zone's origin; not 0.5 under a top-left crop)
 };
 static_assert(sizeof(HudClassifyConstants) == 36 * sizeof(uint32_t), "hud classify constant size");
 
@@ -562,9 +681,15 @@ struct HudDepthConstants {
     // former padding slots, so the struct stays 12 dwords / 48 bytes.
     float hud_aim_k_uv{0.0f};
     float hud_aim_bias_uv{0.0f};
-    float hud_inv_conv_uu{0.0f};   // fills the last padding slot: 12 dwords / 48 bytes
+    float hud_inv_conv_uu{0.0f};
+    // UI uv of the eye's top-left corner (ui_region_origin): the un-crop is
+    // eye = (ui - org) / crop, which is the central inverse only when the crop
+    // is central. Under the packed-native top-left crop org is 0.
+    float ui_org_x{0.0f};
+    float ui_org_y{0.0f};
+    float _pad[2]{};               // 16 dwords / 64 bytes (D3D11 constant buffer)
 };
-static_assert(sizeof(HudDepthConstants) == 12 * sizeof(uint32_t), "hud depth constant size");
+static_assert(sizeof(HudDepthConstants) == 16 * sizeof(uint32_t), "hud depth constant size");
 
 // Min-z diffusion iterations: floods the nearest depth across a contiguous
 // marker up to ~this many tiles of radius (8-neighbourhood per pass).
@@ -1475,6 +1600,7 @@ cbuffer ClassifyParams : register(b0) {
     float4 excl[4];        // cx, cy, half_w, half_h in UV
     float  ui_invert_alpha; // UI_InvertAlpha: undo inverted game-UI alpha in sil()
     float  ui_color_gate;   // zero UI alpha where max rgb < gate (0 = off)
+    float2 safe_center;     // the SCREEN centre in UI uv (0.5 unless the crop is top-left)
 };
 
 Texture2D cur_ui   : register(t0);
@@ -1642,7 +1768,8 @@ float4 ps_main(VSOut input) : SV_Target {
     // #2 Central marker safe-zone: permanent panels live at the edges/corners,
     // world markers live centrally. Only suppress occupancy OUTSIDE the safe box
     // so a marker that lingers long enough to saturate occupancy is never grabbed.
-    bool in_safe = (abs(input.uv.x - 0.5) < occ_safe_hw) && (abs(input.uv.y - 0.5) < occ_safe_hh);
+    bool in_safe = (abs(input.uv.x - safe_center.x) < occ_safe_hw) &&
+                   (abs(input.uv.y - safe_center.y) < occ_safe_hh);
     bool permanent = !in_safe && (halo > occ_gate);
 
     // World evidence: rot_world is direction-verified (the silhouette tracked the
@@ -1690,7 +1817,7 @@ cbuffer DepthParams : register(b0) {
     float  hud_depth_uscale;
     float  hud_nearz_uu;
     float  aspect_xy;
-    float  ui_crop_x;   // un-crop UI-tile uv -> scene/eye uv (central crop inverse)
+    float  ui_crop_x;   // un-crop UI-tile uv -> scene/eye uv: eye = (ui - ui_org) / crop
     float  ui_crop_y;
     // Lateral eye-offset correction for sampling the PER-EYE depth buffer (see
     // resolve_invz). k is in eye-U units per (1/z_uu - 1/conv_uu), with the
@@ -1699,6 +1826,7 @@ cbuffer DepthParams : register(b0) {
     float  hud_aim_k_uv;
     float  hud_aim_bias_uv;
     float  hud_inv_conv_uu;
+    float2 ui_org;      // UI uv of the eye's top-left corner (0 = top-left crop)
 };
 
 Texture2D hud_mask      : register(t0); // classification mask (world = high)
@@ -1725,8 +1853,10 @@ VSOut vs_main(uint id : SV_VertexID) {
 float resolve_invz(float2 uv) {
     float best = 0.0; // larger inv-z = nearer
 
-    // Inverse of the overlay's central UI crop: eye = 0.5 + (ui - 0.5)/crop.
-    float2 sc = saturate(0.5 + (uv - 0.5) / float2(ui_crop_x, ui_crop_y));
+    // Inverse of the overlay's UI crop: eye = (ui - org)/crop. For the central
+    // crop org = 0.5 - crop/2, i.e. 0.5 + (ui - 0.5)/crop; the packed-native
+    // crop is anchored at the UI target's origin instead (org = 0).
+    float2 sc = saturate((uv - ui_org) / float2(ui_crop_x, ui_crop_y));
 
     // Lateral eye offset. scene_depth is a PER-EYE buffer: only content at the
     // convergence depth sits where the fused image puts it, so an uncorrected
@@ -1884,6 +2014,8 @@ cbuffer CovParams : register(b0) {
     float ui_invert_alpha; // UI_InvertAlpha: undo inverted game-UI alpha before the count
     float ui_color_gate;   // zero UI alpha where max rgb < gate (0 = off) — else a
                            // partial invert (0.5) reads the empty screen as covered
+    float2 ui_org;         // the part of the UI target the eye shows (UI uv origin +
+    float2 ui_crop;        // extent): coverage is of the SCREEN, not of the target
 };
 Texture2D ui_tex  : register(t0);
 SamplerState samp : register(s0);
@@ -1911,6 +2043,7 @@ float ps_main(VSOut input) : SV_Target {
         [loop]
         for (int x = 0; x < NX; ++x) {
             float2 uv = (float2((float)x, (float)y) + 0.5) / float2((float)NX, (float)NY);
+            uv = saturate(ui_org + uv * ui_crop);
             float4 c = ui_tex.SampleLevel(samp, uv, 0);
             float a = lerp(c.a, 1.0 - c.a, ui_invert_alpha); // undo inverted game-UI alpha
             if (ui_color_gate > 0.0) { // colour gate, same as the overlay/classify passes
