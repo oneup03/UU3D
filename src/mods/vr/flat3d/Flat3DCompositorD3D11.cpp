@@ -589,7 +589,7 @@ bool Flat3DCompositorD3D11::create_pipeline(ID3D11Device* device) {
             device->CreatePixelShader(vps_blob->GetBufferPointer(), vps_blob->GetBufferSize(), nullptr, &m_coverage_ps);
 
             D3D11_BUFFER_DESC covcb_desc{};
-            covcb_desc.ByteWidth = 16; // one float, 16-byte aligned
+            covcb_desc.ByteWidth = 32; // six floats (CovParams), 16-byte aligned
             covcb_desc.Usage = D3D11_USAGE_DEFAULT;
             covcb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             device->CreateBuffer(&covcb_desc, nullptr, &m_coverage_cb);
@@ -937,12 +937,16 @@ bool Flat3DCompositorD3D11::composite(ID3D11DeviceContext* context,
                 cc.fill_radius = params.hud_fill_radius;
                 cc.fill_gate = params.hud_fill_gate;
                 cc.excl_count = params.hud_excl_count;
+                // Screen position -> UI uv: org + v * crop (the crop is central,
+                // or anchored at the target's origin under packed-native output).
                 for (int e = 0; e < 4; ++e) {
-                    cc.excl[e][0] = 0.5f + (params.hud_excl[e][0] - 0.5f) * cropx;
-                    cc.excl[e][1] = 0.5f + (params.hud_excl[e][1] - 0.5f) * cropy;
+                    cc.excl[e][0] = params.ui_org_x + params.hud_excl[e][0] * cropx;
+                    cc.excl[e][1] = params.ui_org_y + params.hud_excl[e][1] * cropy;
                     cc.excl[e][2] = params.hud_excl[e][2] * cropx;
                     cc.excl[e][3] = params.hud_excl[e][3] * cropy;
                 }
+                cc.safe_center[0] = params.ui_org_x + 0.5f * cropx;
+                cc.safe_center[1] = params.ui_org_y + 0.5f * cropy;
                 cc.ui_invert_alpha = params.ui_invert_alpha;
                 cc.ui_color_gate = params.ui_color_gate;
                 context->UpdateSubresource(m_classify_cb.Get(), 0, nullptr, &cc, 0, 0);
@@ -1048,6 +1052,8 @@ bool Flat3DCompositorD3D11::composite(ID3D11DeviceContext* context,
             dc.aspect_xy = m_eye_w > 0 ? (float)m_eye_h / (float)m_eye_w : 0.5625f;
             dc.ui_crop_x = params.ui_crop_x;
             dc.ui_crop_y = params.ui_crop_y;
+            dc.ui_org_x = params.ui_org_x;
+            dc.ui_org_y = params.ui_org_y;
             // Lateral eye-offset correction for the PER-EYE depth buffer. This
             // pre-pass runs ONCE (not per eye), so the only direction in play is
             // the sampled buffer's - fold it straight into the coefficient.
@@ -1172,7 +1178,11 @@ bool Flat3DCompositorD3D11::composite(ID3D11DeviceContext* context,
         context->PSSetSamplers(0, 1, cov_samp);
 
         if (m_coverage_cb != nullptr) {
-            const float cov_cb[4]{params.ui_invert_alpha, params.ui_color_gate, 0.0f, 0.0f};
+            // Measure the part of the UI target the eye shows (a full-screen
+            // menu fills only that part of it under a crop).
+            const float cov_cb[8]{params.ui_invert_alpha, params.ui_color_gate, params.ui_org_x,
+                                  params.ui_org_y,        params.ui_crop_x,     params.ui_crop_y,
+                                  0.0f,                   0.0f};
             context->UpdateSubresource(m_coverage_cb.Get(), 0, nullptr, cov_cb, 0, 0);
             ID3D11Buffer* cov_cbs[] = {m_coverage_cb.Get()};
             context->PSSetConstantBuffers(0, 1, cov_cbs);

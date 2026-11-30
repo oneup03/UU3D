@@ -177,26 +177,35 @@ void flat3d_flush_engine_dpi_cache(HWND wnd, int x, int y, LONG w, LONG h) {
     });
 }
 
-// --- Client-rect spoof (Half-SbS + Stretch / "Native Render + Upscale") -----
-// The engine sizes its scene render from the game WINDOW's client rect. To keep
-// a game rendering at its native per-eye width (where it fills the eye) while the
-// real window/swapchain covers the full-SbS panel, we report a HALVED client
-// width to the engine (GetClientRect/GetWindowRect) while the actual window stays
-// full. The compositor then composes the full-width eyes into the full panel —
-// full-SbS sharpness. Our OWN code reads the real rect through the hook original.
+// --- Client-rect spoof ("Native Render + Upscale") --------------------------
+// The engine sizes its scene render, and lays its UI out, from the game
+// WINDOW's client rect. On a packed-native output (flat3d::NativePack: a
+// full-SbS panel, an HDMI frame-packed timing) that rect has twice a normal
+// aspect on one axis. To keep the game rendering one normal eye while the real
+// window/swapchain covers the whole surface, we report ONE EYE'S SLICE of the
+// client rect to the engine (GetClientRect/GetWindowRect): half the width for
+// full SbS, 1080 of the 2205 rows for Frame Packed 1080p. The compositor then
+// composes the eyes into the whole surface at full sharpness. Our OWN code
+// reads the real rect through the hook original.
 //
-// The halve is RELATIVE on purpose: the rect it lands on may be DPI-VIRTUALIZED,
-// so writing an absolute physical width here would hand the engine a client
-// LARGER than the window really is.
+// The slice is a FRACTION on purpose: the rect it lands on may be
+// DPI-VIRTUALIZED, so writing an absolute physical size here would hand the
+// engine a client LARGER than the window really is.
 std::atomic<bool> g_flat3d_clientspoof_active{false};
 std::atomic<HWND> g_flat3d_clientspoof_hwnd{nullptr};
+std::atomic<float> g_flat3d_clientspoof_w_frac{1.0f};
+std::atomic<float> g_flat3d_clientspoof_h_frac{1.0f};
 SafetyHookInline g_clientrect_hook{};
 SafetyHookInline g_windowrect_hook{};
 
-// Halve the width of a rect in place (keep the left/top origin).
-static void flat3d_halve_rect_width(LPRECT r) {
+// Shrink a rect in place to the slice the engine is shown (keep the left/top
+// origin). A fraction of exactly 1 leaves that axis untouched.
+static void flat3d_slice_rect(LPRECT r) {
     if (r != nullptr) {
-        r->right = r->left + (r->right - r->left) / 2;
+        const float wf = g_flat3d_clientspoof_w_frac.load(std::memory_order_relaxed);
+        const float hf = g_flat3d_clientspoof_h_frac.load(std::memory_order_relaxed);
+        r->right = r->left + std::lround((float)(r->right - r->left) * wf);
+        r->bottom = r->top + std::lround((float)(r->bottom - r->top) * hf);
     }
 }
 
@@ -208,7 +217,7 @@ static bool flat3d_should_spoof(HWND wnd) {
 BOOL WINAPI flat3d_spoofed_get_client_rect(HWND wnd, LPRECT rect) {
     const BOOL ok = g_clientrect_hook.unsafe_call<BOOL>(wnd, rect);
     if (ok && flat3d_should_spoof(wnd)) {
-        flat3d_halve_rect_width(rect);
+        flat3d_slice_rect(rect);
     }
     return ok;
 }
@@ -216,7 +225,7 @@ BOOL WINAPI flat3d_spoofed_get_client_rect(HWND wnd, LPRECT rect) {
 BOOL WINAPI flat3d_spoofed_get_window_rect(HWND wnd, LPRECT rect) {
     const BOOL ok = g_windowrect_hook.unsafe_call<BOOL>(wnd, rect);
     if (ok && flat3d_should_spoof(wnd)) {
-        flat3d_halve_rect_width(rect);
+        flat3d_slice_rect(rect);
     }
     return ok;
 }
@@ -253,6 +262,196 @@ bool flat3d_install_clientrect_spoof() {
     spdlog::info("[Flat3D] Client-rect spoof hooks: GetClientRect={} GetWindowRect={}",
                  (bool)g_clientrect_hook, (bool)g_windowrect_hook);
     return installed;
+}
+
+// --- Packed-native engine re-read -------------------------------------------
+// The spoof only changes what the engine reads the NEXT time it asks. UE caches
+// its window size from GetClientRect when a WM_SIZE arrives
+// (FWindowsWindow::AdjustCachedSize), so a spoof that engages on a window that
+// already has the output's size changes nothing until a resize that never
+// comes: the engine keeps the whole-surface viewport it booted with (P3R
+// started at 3840x1080: half an eye). A WM_SIZE carrying the size the window
+// already has is a no-op to Windows and a re-read to the engine, and it touches
+// no setting. Same on release, so the engine goes back to the real rect.
+void flat3d_post_size_reread(HWND wnd) {
+    RECT rc{};
+    if (wnd != nullptr && flat3d_real_client_rect(wnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+        PostMessageW(wnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(rc.right - rc.left, rc.bottom - rc.top));
+    }
+}
+
+// Game thread. The engine's own game-viewport size - what it lays its UI out
+// in and derives its view from (APlayerController::GetViewportSize). False
+// while there is no local player controller (boot, loading).
+bool flat3d_engine_viewport_size(int32_t& w, int32_t& h) {
+    const auto engine = sdk::UEngine::get();
+    if (engine == nullptr) {
+        return false;
+    }
+
+    sdk::UObject* controller = nullptr;
+    if (const auto local_player = reinterpret_cast<sdk::UObject*>(engine->get_localplayer(0)); local_player != nullptr) {
+        if (const auto data = local_player->get_property_data(L"PlayerController");
+            data != nullptr && !IsBadReadPtr(data, sizeof(void*))) {
+            controller = *(sdk::UObject**)data;
+        }
+    }
+
+    const auto controller_class = controller != nullptr ? controller->get_class() : nullptr;
+    const auto fn = controller_class != nullptr ? controller_class->find_function(L"GetViewportSize") : nullptr;
+    if (fn == nullptr) {
+        return false;
+    }
+
+    struct {
+        int32_t size_x{0};
+        int32_t size_y{0};
+    } params{};
+    controller->process_event(fn, &params);
+
+    if (params.size_x < 64 || params.size_y < 64 || params.size_x > 32768 || params.size_y > 32768) {
+        return false;
+    }
+
+    w = params.size_x;
+    h = params.size_y;
+    return true;
+}
+
+// Did the engine take the slice? Checked from its own viewport size a few
+// seconds after the spoof engages, and again after the lever below:
+//   check 1 fails -> r.SetRes <slice>w. The lever for a game the re-read cannot
+//                    reach (exclusive fullscreen ignores WM_SIZE). Some titles
+//                    undo it (P3R), which is why the re-read goes first and
+//                    this only runs on evidence.
+//   check 2 fails -> say so once, with what to set in the game.
+// No answer (no player controller yet): keep waiting; a game that booted
+// larger than the slice gets the r.SetRes after a few tries without one.
+// Present thread, except the two atomics the game-thread check reports through.
+struct Flat3DPackReread {
+    bool active{false};
+    HWND wnd{nullptr};
+    uint32_t seen_w{0}; // the slice the engine should be laying out for
+    uint32_t seen_h{0};
+    bool booted_larger{false};
+    int checks{0};
+    int unanswered{0};
+    std::chrono::steady_clock::time_point due{};
+    std::atomic<bool> busy{false};
+    std::atomic<int> result{0}; // 0 none, 1 match, 2 mismatch, 3 no answer
+};
+Flat3DPackReread g_pack_reread{};
+
+void flat3d_pack_reread_arm(HWND wnd, uint32_t seen_w, uint32_t seen_h, bool booted_larger, bool window_at_output) {
+    // Only when the window already has the output's size. One that is still to
+    // be resized gets a real WM_SIZE from that resize; a re-read now would hand
+    // the engine a slice of the OLD window and cost it an extra resize.
+    if (window_at_output) {
+        flat3d_post_size_reread(wnd);
+    }
+
+    auto& s = g_pack_reread;
+    s.active = true;
+    s.wnd = wnd;
+    s.seen_w = seen_w;
+    s.seen_h = seen_h;
+    s.booted_larger = booted_larger;
+    s.checks = 0;
+    s.unanswered = 0;
+    s.due = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+}
+
+void flat3d_pack_reread_poll() {
+    auto& s = g_pack_reread;
+
+    if (!s.active || s.busy.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+
+    switch (s.result.exchange(0, std::memory_order_acq_rel)) {
+    case 1:
+        s.active = false;
+        return;
+    case 2:
+        ++s.checks;
+        s.due = now + std::chrono::seconds(3);
+        break;
+    case 3:
+        ++s.unanswered;
+        s.due = now + std::chrono::seconds(3);
+        break;
+    default:
+        break;
+    }
+
+    if (s.checks >= 2 || s.unanswered >= 10) {
+        s.active = false;
+        return;
+    }
+
+    if (now < s.due || !g_framework->is_game_data_intialized()) {
+        return;
+    }
+
+    s.busy.store(true, std::memory_order_release);
+
+    GameThreadWorker::get().enqueue([seen_w = s.seen_w, seen_h = s.seen_h, checks = s.checks,
+                                     unanswered = s.unanswered, booted_larger = s.booted_larger]() {
+        const auto set_res = [seen_w, seen_h]() {
+            if (auto* engine = sdk::UEngine::get(); engine != nullptr) {
+                const std::wstring cmd =
+                    L"r.SetRes " + std::to_wstring(seen_w) + L"x" + std::to_wstring(seen_h) + L"w";
+                engine->exec(cmd.c_str());
+            }
+        };
+
+        int32_t view_w = 0;
+        int32_t view_h = 0;
+        int result = 3;
+
+        if (!flat3d_engine_viewport_size(view_w, view_h)) {
+            if (booted_larger && unanswered == 2) {
+                spdlog::info("[Flat3D] Native Render + Upscale: no engine viewport size to check and the game "
+                             "booted larger than one eye - applying {}x{} windowed", seen_w, seen_h);
+                set_res();
+            }
+        } else {
+            // Aspect, not size: the engine's viewport may be DPI-virtualized or
+            // below native, but its SHAPE has to be one eye's.
+            const float want = (float)seen_w / (float)seen_h;
+            const float have = (float)view_w / (float)view_h;
+
+            if (std::abs(have - want) <= 0.03f * want) {
+                spdlog::info("[Flat3D] Native Render + Upscale: engine viewport {}x{} matches the {}x{} eye",
+                             view_w, view_h, seen_w, seen_h);
+                result = 1;
+            } else if (checks == 0) {
+                spdlog::info("[Flat3D] Native Render + Upscale: engine viewport is still {}x{}, not the {}x{} "
+                             "eye - applying {}x{} windowed", view_w, view_h, seen_w, seen_h, seen_w, seen_h);
+                set_res();
+                result = 2;
+            } else {
+                spdlog::warn("[Flat3D] Native Render + Upscale: the engine keeps a {}x{} viewport instead of the "
+                             "{}x{} eye; scene and UI will be squished or cut. Set the game to Windowed at "
+                             "{}x{} in its own video settings.", view_w, view_h, seen_w, seen_h, seen_w, seen_h);
+                result = 2;
+            }
+        }
+
+        g_pack_reread.result.store(result, std::memory_order_release);
+        g_pack_reread.busy.store(false, std::memory_order_release);
+    });
+}
+
+// Stop showing the engine a slice and let it read the real rect again.
+void flat3d_clientspoof_release() {
+    if (g_flat3d_clientspoof_active.exchange(false, std::memory_order_acq_rel)) {
+        g_pack_reread.active = false;
+        flat3d_post_size_reread(g_flat3d_clientspoof_hwnd.load(std::memory_order_acquire));
+        spdlog::info("[Flat3D] Native Render + Upscale: client-rect spoof released");
+    }
 }
 
 // --- Window hold (Native Output) --------------------------------------------
@@ -2407,6 +2606,9 @@ void VR::update_flat3d_params() {
     // desktop control surface, and windowed keeps DWM composition happy for the
     // cross-process shared surface. It releases the native-output hold too.
     if (mode == vrmod::flat3d::Flat3DOutputMode::KATANGA) {
+        // A packed-native output left behind (SbS on a 32:9 panel, then Katanga).
+        m_flat3d_native_pack.store(false, std::memory_order_release);
+        flat3d_clientspoof_release();
         update_flat3d_ensure_windowed();
     } else
 
@@ -2459,27 +2661,26 @@ void VR::update_flat3d_params() {
             target_y = di->origin_y;
         }
 
-        // Auto-detect FULL-SbS: a double-wide (~32:9) side-by-side surface where
-        // each eye is a native 16:9 half with NO display un-squish. Two arrange-
-        // ments qualify: a genuine full-SbS panel, and Dual Display (a two-monitor
-        // side-by-side span — geometrically the same double-wide SbS). Only there
-        // do we run Native Render + Upscale — spoof the engine to render each eye
-        // at its native (half-span) width and upscale into the full-width output,
-        // so nothing squishes and games that collapse to half-an-eye at 32:9 (P3R)
-        // render full. On a normal or half-SbS panel (16:9) the game already
-        // renders 16:9, so this stays off.
-        const bool sbs_family = mode == vrmod::flat3d::Flat3DOutputMode::SBS ||
-                                mode == vrmod::flat3d::Flat3DOutputMode::DUAL_DISPLAY ||
-                                mode == vrmod::flat3d::Flat3DOutputMode::DUAL_DISPLAY_FLIP;
-        const bool full_sbs = sbs_family &&
-                              swap_h != 0 && ((float)swap_w / (float)swap_h) >= 2.5f;
-        m_flat3d_full_sbs.store(full_sbs, std::memory_order_release);
-        const bool half_stretch = full_sbs;
+        // Auto-detect a PACKED-NATIVE output: a surface with twice a normal
+        // aspect on one axis, where each eye is a native 16:9 slice with NO
+        // display un-squish. A genuine full-SbS panel, Dual Display (a
+        // two-monitor side-by-side span - geometrically the same double-wide
+        // SbS), and the tall ones: an HDMI frame-packed timing (1920x2205) or a
+        // full top-and-bottom surface. Only there do we run Native Render +
+        // Upscale - show the engine ONE slice as its client rect, so it renders
+        // one normal eye and lays its UI out for it, and compose into the whole
+        // output. Nothing squishes, games that collapse to half an eye at 32:9
+        // (P3R) render full, and a 1920x2205 window no longer scales and cuts
+        // the UI (Scorn under Frame Packed). On a normal, half-SbS or half-TaB
+        // output (16:9) the game already renders 16:9, so this stays off.
+        const auto pack = vrmod::flat3d::native_pack_for(mode, swap_w, swap_h);
+        m_flat3d_native_pack.store(pack.engaged, std::memory_order_release);
+        const bool packed_native = pack.engaged;
 
-        // The swapchain/window stay at FULL native even in half_stretch — the
-        // panel must be fully driven for real full-SbS output. What half_stretch
-        // changes is that the ENGINE reads a HALVED client rect (spoof, below),
-        // so it renders each eye at native width while the output is full.
+        // The swapchain/window stay at FULL native even when packed_native - the
+        // display must be fully driven for real packed output. What packed_native
+        // changes is that the ENGINE reads a one-slice client rect (spoof,
+        // below), so it renders each eye at native size while the output is full.
         if (auto& h12 = g_framework->get_d3d12_hook(); h12 != nullptr) {
             h12->set_forced_resize(swap_w, swap_h);
         }
@@ -2487,44 +2688,50 @@ void VR::update_flat3d_params() {
             h11->set_forced_resize(swap_w, swap_h);
         }
 
-        // Engage the client-rect spoof: report half the panel width to the
-        // engine so it keeps rendering at its native per-eye resolution.
-        if (half_stretch) {
+        // Engage the client-rect spoof: report one eye's slice of the output to
+        // the engine so it keeps rendering at its native per-eye resolution.
+        if (packed_native) {
             if (const auto wnd = g_framework->get_window(); wnd != nullptr) {
-                if (!g_flat3d_clientspoof_active.load(std::memory_order_acquire)) {
+                const bool reshaped =
+                    !g_flat3d_clientspoof_active.load(std::memory_order_acquire) ||
+                    g_flat3d_clientspoof_hwnd.load(std::memory_order_acquire) != wnd ||
+                    g_flat3d_clientspoof_w_frac.load(std::memory_order_relaxed) != pack.w_frac ||
+                    g_flat3d_clientspoof_h_frac.load(std::memory_order_relaxed) != pack.h_frac;
+
+                if (reshaped) {
                     flat3d_install_clientrect_spoof();
+                    g_flat3d_clientspoof_w_frac.store(pack.w_frac, std::memory_order_relaxed);
+                    g_flat3d_clientspoof_h_frac.store(pack.h_frac, std::memory_order_relaxed);
                     g_flat3d_clientspoof_hwnd.store(wnd, std::memory_order_release);
                     g_flat3d_clientspoof_active.store(true, std::memory_order_release);
-                    spdlog::info("[Flat3D] Native Render + Upscale: client-rect spoof engaged "
-                                 "(engine sees half width, output stays full)");
 
-                    // Startup fix — ONLY for a game that BOOTED at the full 32:9
-                    // (its scene targets baked at full width; the spoof can't
-                    // retroactively shrink them). Re-apply the resolution at HALF
-                    // (windowed) once so the engine re-bakes at native per-eye
-                    // width. If the game is ALREADY at ~half (booted windowed —
-                    // the path that works), we do NOTHING: some titles (P3R)
-                    // fight r.SetRes, so touching them when they're already
-                    // correct breaks them.
-                    const uint32_t rebake_w = swap_w / 2u;
+                    const auto seen_w = (uint32_t)std::lround((float)swap_w * pack.w_frac);
+                    const auto seen_h = (uint32_t)std::lround((float)swap_h * pack.h_frac);
                     const auto rt = g_framework->get_rt_size();
-                    const bool booted_full = (uint32_t)rt.x > rebake_w; // wider than half-native
-                    if (booted_full) {
-                        const uint32_t rebake_h = swap_h;
-                        GameThreadWorker::get().enqueue([rebake_w, rebake_h]() {
-                            if (auto* engine = sdk::UEngine::get(); engine != nullptr) {
-                                const std::wstring cmd = L"r.SetRes " + std::to_wstring(rebake_w) +
-                                                         L"x" + std::to_wstring(rebake_h) + L"w";
-                                engine->exec(cmd.c_str());
-                            }
-                        });
-                        spdlog::info("[Flat3D] Native Render + Upscale: booted at {}x{} — re-baking "
-                                     "engine at {}x{} windowed", (uint32_t)rt.x, (uint32_t)rt.y, rebake_w, swap_h);
-                    }
+
+                    spdlog::info("[Flat3D] Native Render + Upscale: client-rect spoof engaged - the engine sees "
+                                 "a {}x{} eye of the {}x{} output (backbuffer {}x{})",
+                                 seen_w, seen_h, swap_w, swap_h, (uint32_t)rt.x, (uint32_t)rt.y);
+
+                    // The engine has to READ the slice, and a window that
+                    // already has the output's size sends no resize to make it:
+                    // post one, then check the engine's own viewport and only
+                    // re-apply its resolution if that shows it did not take
+                    // (flat3d_pack_reread_poll). A game that is already at one
+                    // eye's size is never touched - some titles (P3R) fight
+                    // r.SetRes, so it runs on evidence, not on suspicion.
+                    RECT real{};
+                    const bool window_at_output = win_w != 0 && flat3d_real_client_rect(wnd, &real) &&
+                                                  (uint32_t)(real.right - real.left) == win_w &&
+                                                  (uint32_t)(real.bottom - real.top) == win_h;
+                    flat3d_pack_reread_arm(wnd, seen_w, seen_h, (uint32_t)rt.x > seen_w || (uint32_t)rt.y > seen_h,
+                                           window_at_output);
                 }
             }
-        } else if (g_flat3d_clientspoof_active.load(std::memory_order_acquire)) {
-            g_flat3d_clientspoof_active.store(false, std::memory_order_release);
+
+            flat3d_pack_reread_poll();
+        } else {
+            flat3d_clientspoof_release();
         }
 
         // Engage the DPI lie before any resolution nudging: with every
@@ -2606,7 +2813,7 @@ void VR::update_flat3d_params() {
                 last_engine_size_change = std::chrono::steady_clock::now();
             }
 
-            if (!half_stretch && cur_w != 0 && (cur_w != swap_w || cur_h != swap_h)) {
+            if (!packed_native && cur_w != 0 && (cur_w != swap_w || cur_h != swap_h)) {
                 const auto now = std::chrono::steady_clock::now();
                 const bool engine_settled = now - last_engine_size_change > std::chrono::seconds(3);
 
@@ -2775,7 +2982,7 @@ void VR::update_flat3d_params() {
 
                 const auto near_eq = [](uint32_t a, uint32_t b) { return (a > b ? a - b : b - a) <= 2; };
 
-                if (!half_stretch && scale > 1.01f && compensate_attempts < 2 &&
+                if (!packed_native && scale > 1.01f && compensate_attempts < 2 &&
                     bb_w == swap_w && bb_h == swap_h && believed_w != 0 &&
                     near_eq(believed_w, (uint32_t)std::lround(swap_w * scale)) &&
                     near_eq(believed_h, (uint32_t)std::lround(swap_h * scale)))
@@ -2846,8 +3053,8 @@ void VR::update_flat3d_params() {
                                    m_flat3d_window_hold->value());
             g_settings_guard.enabled.store(m_flat3d_keep_saved_video_settings->value(), std::memory_order_relaxed);
 
-            // Use the REAL client rect (bypass the half-width spoof) so our own
-            // window management still sees the true full-panel size.
+            // Use the REAL client rect (bypass the one-slice spoof) so our own
+            // window management still sees the true whole-output size.
             if (wnd != nullptr && flat3d_real_client_rect(wnd, &client)) {
                 const auto client_w = (uint32_t)(client.right - client.left);
                 const auto client_h = (uint32_t)(client.bottom - client.top);
@@ -3162,9 +3369,9 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
     // rendered half + the warped discrete texture) instead of reusing the stale eye.
     p.warp_frame = is_using_afw();
     p.afr_frame = is_using_afr() && !p.warp_frame;
-    // Native Render + Upscale (auto full-SbS): UI is drawn at the perceived
-    // half-width, top-left, so the compositor samples that region.
-    p.ui_topleft_crop = m_flat3d_full_sbs.load(std::memory_order_acquire);
+    // Native Render + Upscale (packed-native output): UI is drawn at the
+    // perceived one-eye size, top-left, so the compositor samples that region.
+    p.ui_topleft_crop = m_flat3d_native_pack.load(std::memory_order_acquire);
     // afr_left_eye stays meaningful under warp_frame: which eye the engine rendered.
     p.afr_left_eye = (is_using_afr() || p.warp_frame) && (m_render_frame_count % 2 == m_left_eye_interval);
     // Synced Sequential renders matched same-game-state eye pairs; the pair
@@ -3761,14 +3968,15 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
         RECT client{};
         const auto wnd = g_framework->get_window();
 
-        // Divide by the SPOOFED (perceived) client width so the cursor maps over
+        // Divide by the SPOOFED (perceived) client size so the cursor maps over
         // the same logical space the game lays its UI / hit-testing in. Under
-        // Native Render + Upscale the engine perceives a half-width client, so
-        // its clickable UI lives in the physical left half; mapping pt.x over
-        // that perceived width makes the drawn cursor span the full eye and line
-        // up with where clicks register (a real 3840 divisor only reached the
-        // left half of the eye). Plain GetClientRect == real width when the spoof
-        // is off (16:9), so this is a no-op there.
+        // Native Render + Upscale the engine perceives a one-eye client, so its
+        // clickable UI lives in the physical left half (full SbS) or the top
+        // eye's rows (frame packed); mapping the pointer over that perceived
+        // size makes the drawn cursor span the full eye and line up with where
+        // clicks register (a real 3840 divisor only reached the left half of
+        // the eye). Plain GetClientRect == real size when the spoof is off
+        // (16:9), so this is a no-op there.
         if (wnd != nullptr && GetCursorPos(&pt) && ScreenToClient(wnd, &pt) &&
             GetClientRect(wnd, &client) && client.right > 0 && client.bottom > 0) {
             const float cu = (float)pt.x / (float)client.right;
@@ -4527,7 +4735,9 @@ void VR::on_draw_sidebar_flat3d() {
                                   "window; the local window shows a left-eye preview.");
         } else if (mode >= Flat3DOutputMode::FRAMEPACKED_720P60 && mode <= Flat3DOutputMode::FRAMEPACKED_1080P60) {
             text_disabled_wrapped("Frame-packed HDMI 1.4 - auto-applies a custom display timing via "
-                                  "NVIDIA/AMD (or a CRU-preconfigured mode); reverts on mode change/exit.");
+                                  "NVIDIA/AMD (or a CRU-preconfigured mode); reverts on mode change/exit. "
+                                  "The game keeps a normal 16:9 window size of its own while the output "
+                                  "carries both eyes; no custom desktop resolution is needed.");
         } else if (mode == Flat3DOutputMode::DUAL_DISPLAY || mode == Flat3DOutputMode::DUAL_DISPLAY_FLIP) {
             text_disabled_wrapped("Dual Display - set the game to span both monitors side by side.");
         }
