@@ -87,6 +87,19 @@ bases depending on which branch produced them.
   eye's depth untrusted, and each drop doubled the wait before the next try.
   The observer now follows up to eight depth passes per frame there.
 
+## Nightly 00056
+
+### Fixed
+- **Frame Packed, full Side-by-Side and Dual Display: the UU3D menu opened
+  half off the right or bottom edge, with its close button out of reach.**
+  The menu was centered once, right after injection, on the middle of the
+  whole output (often still the desktop resolution at that moment) instead
+  of on the one-eye area it is drawn into, and it was never placed again
+  after the display switched to the packed mode. It is now centered in the
+  area that is actually shown, and it is fitted and centered again whenever
+  that area changes and the menu no longer fits inside it. A menu that still
+  fits stays where you put it.
+
 ## Nightly 00055
 
 ### Fixed

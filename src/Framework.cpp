@@ -1547,15 +1547,51 @@ void Framework::draw_ui() {
     // window with the configured font size so a larger font does not simply eat
     // the page area, but never let it grow past most of the output so it stays
     // fully on screen at 1080p.
+    // ImGui lays the menu out in io.DisplaySize (the window's client rect), not
+    // in the render target. The two differ under a Flat3D packed-native output
+    // (full SbS, Dual Display, Frame Packed), where the engine and ImGui see one
+    // eye's slice of the output. Place the menu in the smaller of the two, so it
+    // is never centered on a point outside what is shown.
+    auto view_size = rt_size;
+    if (io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f) {
+        view_size.x = std::min(view_size.x, io.DisplaySize.x);
+        view_size.y = std::min(view_size.y, io.DisplaySize.y);
+    }
+
     const auto ui_scale = std::max(1.0f, (float)m_font_size / 16.0f);
-    const auto window_w = std::min(700.0f * ui_scale, std::max(700.0f, rt_size.x * 0.8f));
-    const auto window_h = std::min(700.0f * ui_scale, std::max(700.0f, rt_size.y * 0.8f));
+    const auto window_w = std::min(view_size.x, std::min(700.0f * ui_scale, std::max(700.0f, view_size.x * 0.8f)));
+    const auto window_h = std::min(view_size.y, std::min(700.0f * ui_scale, std::max(700.0f, view_size.y * 0.8f)));
 
-    const auto centered_x = (rt_size.x / 2) - (window_w / 2);
-    const auto centered_y = (rt_size.y / 2) - (window_h / 2);
+    const auto centered_x = (view_size.x / 2) - (window_w / 2);
+    const auto centered_y = (view_size.y / 2) - (window_h / 2);
 
-    // Always re-center the UI upon open if VR is active
-    if (is_vr_active && !m_last_draw_ui) {
+    // The first placement happens right after injection, usually before the
+    // output mode has switched the display and before the eye-slice spoof has
+    // engaged, and ImGuiCond_Once never revisits it. When the shown area changes
+    // and the menu no longer fits inside it, fit and center it again. A menu
+    // that still fits stays where the user put it.
+    bool refit_menu = false;
+    if (m_last_menu_view_size.x != view_size.x || m_last_menu_view_size.y != view_size.y) {
+        const bool had_view = m_last_menu_view_size.x > 0.0f && m_last_menu_view_size.y > 0.0f;
+        m_last_menu_view_size = ImVec2{view_size.x, view_size.y};
+
+        if (had_view && m_last_window_size.x > 0.0f && m_last_window_size.y > 0.0f) {
+            const bool inside = m_last_window_pos.x >= 0.0f && m_last_window_pos.y >= 0.0f &&
+                                m_last_window_pos.x + m_last_window_size.x <= view_size.x &&
+                                m_last_window_pos.y + m_last_window_size.y <= view_size.y;
+            refit_menu = !inside;
+        }
+    }
+
+    if (refit_menu) {
+        const auto fit_w = std::min(m_last_window_size.x, view_size.x);
+        const auto fit_h = std::min(m_last_window_size.y, view_size.y);
+        spdlog::info("[Framework] Menu no longer fits the shown area ({}x{}), centering it again ({}x{} at {},{} before)",
+            (int)view_size.x, (int)view_size.y, (int)m_last_window_size.x, (int)m_last_window_size.y,
+            (int)m_last_window_pos.x, (int)m_last_window_pos.y);
+        ImGui::SetNextWindowPos(ImVec2((view_size.x - fit_w) * 0.5f, (view_size.y - fit_h) * 0.5f), ImGuiCond_Always);
+    } else if (is_vr_active && !m_last_draw_ui) {
+        // Always re-center the UI upon open if VR is active
         ImGui::SetNextWindowPos(ImVec2(centered_x, centered_y), ImGuiCond_Always);
     } else {
         ImGui::SetNextWindowPos(ImVec2(centered_x, centered_y), ImGuiCond_Once);
@@ -1567,7 +1603,16 @@ void Framework::draw_ui() {
     
     static const auto UEVR_NAME = std::format("UU3D [{}+{}-{:.8}]", UEVR_TAG, UEVR_COMMITS_PAST_TAG, UEVR_COMMIT_HASH);
 
-    ImGui::SetNextWindowSize(ImVec2(window_w, window_h), ImGuiCond_::ImGuiCond_Once);
+    // Shrink only a menu that is larger than the shown area. A collapsed menu
+    // reports its title bar as its size, which must not become its full size.
+    const bool shrink_menu = refit_menu && !m_last_window_collapsed &&
+                             (m_last_window_size.x > view_size.x || m_last_window_size.y > view_size.y);
+
+    if (shrink_menu) {
+        ImGui::SetNextWindowSize(ImVec2(std::min(m_last_window_size.x, view_size.x), std::min(m_last_window_size.y, view_size.y)), ImGuiCond_Always);
+    } else {
+        ImGui::SetNextWindowSize(ImVec2(window_w, window_h), ImGuiCond_::ImGuiCond_Once);
+    }
     ImGui::Begin(UEVR_NAME.c_str(), &m_draw_ui);
 
     ImGui::BeginGroup();
@@ -1801,6 +1846,7 @@ void Framework::draw_ui() {
 
     m_last_window_pos = ImGui::GetWindowPos();
     m_last_window_size = ImGui::GetWindowSize();
+    m_last_window_collapsed = ImGui::IsWindowCollapsed();
 
     ImGui::End();
 
