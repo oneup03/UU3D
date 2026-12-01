@@ -342,6 +342,8 @@ private:
     
     ImVec2 m_last_window_pos{};
     ImVec2 m_last_window_size{};
+    bool m_last_window_collapsed{false};
+    ImVec2 m_last_menu_view_size{}; // area the menu was last placed in (min of render target and io.DisplaySize)
     Vector2f m_last_rt_size{1920, 1080};
 
     ImGuiThemes m_current_theme;
