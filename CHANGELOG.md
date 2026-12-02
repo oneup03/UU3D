@@ -10,7 +10,7 @@ root, Modern under `modern\`), so entries apply to both unless a heading says
 otherwise. Earlier nightlies were a single build, alternating between the two
 bases depending on which branch produced them.
 
-## Unreleased
+## Nightly 00056
 
 ### Added
 - **Frame Generation for 3D (DX12 games).** On the 3D Display page, under
@@ -54,6 +54,15 @@ bases depending on which branch produced them.
     and *Frame Gen FSR Debug View*.
 
 ### Fixed
+- **Frame Packed, full Side-by-Side and Dual Display: the UU3D menu opened
+  half off the right or bottom edge, with its close button out of reach.**
+  The menu was centered once, right after injection, on the middle of the
+  whole output (often still the desktop resolution at that moment) instead
+  of on the one-eye area it is drawn into, and it was never placed again
+  after the display switched to the packed mode. It is now centered in the
+  area that is actually shown, and it is fitted and centered again whenever
+  that area changes and the menu no longer fits inside it. A menu that still
+  fits stays where you put it.
 - **Depth Source = DSV Observer found no depth in games that upscale.** It
   only accepted a depth buffer at the display resolution, but with DLSS, TSR,
   FSR, XeSS or a screen percentage below 100 the game renders its depth
@@ -75,30 +84,6 @@ bases depending on which branch produced them.
   the time. The observer now keeps to the scene depth: the buffer the game's
   upscaler reads as its depth input when DLSS is on, otherwise the one the
   game writes and reads most often per frame.
-- **Depth-Adaptive HUD markers doubled under Alternating/AFR and Synchronized
-  Sequential with Frame Generation.** In those methods the depth buffer is the
-  left eye's on one frame and the right eye's on the next, and a marker beside
-  a depth edge (a wall, the player character) read near in one and far in the
-  other, so it flipped between two depths every frame. The marker's depth is
-  now taken from one eye's buffer only.
-- **Frame Generation under Native Stereo Fix with Depth Source = DSV Observer
-  kept dropping back to full rate.** A frame with one more depth pass than
-  usual (Hogwarts Legacy: about one second in every five) made the right
-  eye's depth untrusted, and each drop doubled the wait before the next try.
-  The observer now follows up to eight depth passes per frame there.
-
-## Nightly 00056
-
-### Fixed
-- **Frame Packed, full Side-by-Side and Dual Display: the UU3D menu opened
-  half off the right or bottom edge, with its close button out of reach.**
-  The menu was centered once, right after injection, on the middle of the
-  whole output (often still the desktop resolution at that moment) instead
-  of on the one-eye area it is drawn into, and it was never placed again
-  after the display switched to the packed mode. It is now centered in the
-  area that is actually shown, and it is fitted and centered again whenever
-  that area changes and the menu no longer fits inside it. A menu that still
-  fits stays where you put it.
 
 ## Nightly 00055
 
