@@ -31,6 +31,23 @@
 namespace vrmod::flat3d {
 
 namespace {
+// WIC JPEG encoder option for 3D screenshots ("ImageQuality", 0..1). A failed
+// write only costs the quality setting (WIC's default is 0.9 as well).
+void __cdecl set_screenshot_jpeg_quality(IPropertyBag2* props) {
+    if (props == nullptr) {
+        return;
+    }
+    PROPBAG2 option{};
+    option.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
+    VARIANT value;
+    VariantInit(&value);
+    value.vt = VT_R4;
+    value.fltVal = kScreenshotJpegQuality;
+    if (const HRESULT hr = props->Write(1, &option, &value); FAILED(hr)) {
+        spdlog::warn("[Flat3D][D3D11] Screenshot: could not set the JPEG quality (hr=0x{:x})", (uint32_t)hr);
+    }
+}
+
 // Compact scoped backup of every piece of pipeline state the compositor
 // touches (same spirit as D3D11Component.cpp's DX11StateBackup, which is
 // file-local there).
@@ -2091,7 +2108,7 @@ bool Flat3DCompositorD3D11::build_sbs(ID3D11DeviceContext* context, const Flat3D
 
     // Render the pair with the repack shader in SBS mode instead of copying:
     // honors eye swap and applies the SDR color correction (the LeiaSR weaver
-    // and the screenshot PNG both consume SDR sRGB). This is also the one
+    // and the 3D screenshot both consume SDR sRGB). This is also the one
     // repack that feeds the LeiaSR weaver, so it is where the anti-crosstalk
     // headroom belongs.
     RepackConstants constants{};
@@ -2263,13 +2280,16 @@ bool Flat3DCompositorD3D11::save_screenshot(ID3D11DeviceContext* context, const 
 
         // 24bpp BGR (no alpha): the eye textures carry the game's backbuffer
         // alpha, which is meaningless and often ~0 (FF7 Rebirth's UI-alpha path
-        // leaves it fully transparent) — an RGBA PNG then reads as all-black in
-        // alpha-respecting viewers. forceSRGB=true tags the PNG sRGB WITHOUT
-        // touching pixels; the 8-bit UNORM target otherwise gets a gAMA=1.0
-        // (linear) stamp that makes color-managed viewers wash the shot out.
+        // leaves it fully transparent), and JPEG has no alpha channel anyway.
+        // JPEG at kScreenshotJpegQuality instead of PNG: a 3840x1080 PNG is
+        // 4-5 MB (about 0.65 MB as JPEG), too large to attach or post where 3D screenshots get
+        // shared, with no visible gain for cross/parallel viewing (same choice
+        // as VRto3D). forceSRGB=true tags the file sRGB (EXIF ColorSpace)
+        // WITHOUT touching pixels, so color-managed viewers don't treat the
+        // 8-bit UNORM target as linear and wash the shot out.
         const HRESULT hr = DirectX::SaveWICTextureToFile(
-            context, m_screenshot_tex.Get(), GUID_ContainerFormatPng, path.c_str(),
-            &GUID_WICPixelFormat24bppBGR, nullptr, /*forceSRGB=*/true);
+            context, m_screenshot_tex.Get(), GUID_ContainerFormatJpeg, path.c_str(),
+            &GUID_WICPixelFormat24bppBGR, &set_screenshot_jpeg_quality, /*forceSRGB=*/true);
         if (FAILED(hr)) {
             spdlog::error("[Flat3D][D3D11] Screenshot encode failed (hr=0x{:x})", (uint32_t)hr);
             return false;
