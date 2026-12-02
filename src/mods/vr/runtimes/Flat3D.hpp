@@ -201,7 +201,7 @@ struct Flat3D final : public VRRuntime {
     std::vector<std::array<float, 3>> anchors_published;
 
     // Set by the screenshot hotkey; the D3D component saves the SbS pair to a
-    // PNG on the next composited frame and clears it.
+    // JPG on the next composited frame and clears it.
     std::atomic<bool>  screenshot_requested{false};
 
     // Camera-identity pair detector (Synced Sequential): the forced second
