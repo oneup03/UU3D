@@ -95,6 +95,9 @@ inline void compute_ui_aspect_crop(int32_t mode, float ui_aspect, float ref_aspe
 // --- Output layout geometry ---------------------------------------------------
 // D3D-free: tests/Flat3DDepthShapeTests.cpp.
 
+// 3D screenshots are saved as JPEG at this quality (WIC "ImageQuality", 0..1).
+inline constexpr float kScreenshotJpegQuality = 0.9f;
+
 // Modes that show the eyes side by side / one above the other.
 inline bool is_sbs_family(Flat3DOutputMode m) {
     return m == Flat3DOutputMode::SBS || m == Flat3DOutputMode::LEIA_SR ||

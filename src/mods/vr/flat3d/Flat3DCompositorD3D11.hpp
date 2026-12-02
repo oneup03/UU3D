@@ -90,7 +90,7 @@ public:
     // Saves a 3D screenshot of the last composited frame: renders the two
     // composited eye textures into an SbS image via the repack shader (so the
     // configured SDR color correction is applied and HDR eye formats are
-    // normalized), then encodes PNGs — a parallel-view (left|right) and a
+    // normalized), then encodes JPGs — a parallel-view (left|right) and a
     // cross-view (right|left, for cross-eyed free-viewing). Either path may be
     // empty to skip that variant. Call after composite() on the immediate
     // context. Returns true only if every requested variant was written.
@@ -274,7 +274,7 @@ private:
 
     // Screenshot SbS target: an 8-bit RTV mirroring the backbuffer's sRGB-ness
     // (see screenshot_8bit_format), rendered with the display repack config so
-    // the saved pair matches on-screen color but stays 8-bit for a clean PNG —
+    // the saved pair matches on-screen color but stays 8-bit for the saved JPG —
     // separate from the LeiaSR eye-format m_sbs_tex.
     ComPtr<ID3D11Texture2D> m_screenshot_tex{};
     ComPtr<ID3D11RenderTargetView> m_screenshot_rtv{};
