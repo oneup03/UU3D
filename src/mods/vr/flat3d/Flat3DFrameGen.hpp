@@ -14,8 +14,10 @@
 // dependencies/vendor/ffx-api on its include path.
 //
 // Loading: amd_fidelityfx_framegeneration_dx12.dll is loaded by FULL PATH from
-// the directory passed to load() (the backend DLL's directory) and its five
-// exports are resolved with GetProcAddress. The FFX loader DLL is never used: it
+// the directory passed to load() (the backend DLL's directory), or from its
+// parent when that directory is the package's "modern" folder and holds no copy
+// (the package ships one provider, at its root), and its five exports are
+// resolved with GetProcAddress. The FFX loader DLL is never used: it
 // resolves the provider by bare name, so a game's older copy would win (SDK 2.0.0
 // rejects PrepareV2 and generation silently does nothing). The analytical 3.1.x
 // provider is pinned with ffxOverrideVersion (id queried at runtime: the same DLL
@@ -138,8 +140,9 @@ public:
     Backend(const Backend&) = delete;
     Backend& operator=(const Backend&) = delete;
 
-    // Loads <dll_dir>\amd_fidelityfx_framegeneration_dx12.dll by full path and
-    // resolves its exports. The first call decides; later calls return the same
+    // Loads amd_fidelityfx_framegeneration_dx12.dll by full path from dll_dir
+    // (or from the package root above a "modern" dll_dir, see provider_dir_for)
+    // and resolves its exports. The first call decides; later calls return the same
     // result. The module is never unloaded (FreeLibrary of a D3D12 provider with
     // possible in-flight work is not safe).
     bool load(const wchar_t* dll_dir);

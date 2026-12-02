@@ -1297,10 +1297,46 @@ void test_nsf_left_depth(int& failures) {
         expect(b.pair_slot(50) >= 0 && b.pair_slot(51) >= 0, "pairs: both interleaved frames pair");
     }
 }
+
+// One FSR provider DLL serves both backends: it ships at the package root, and
+// the modern backend (in <root>\modern) has to find it one level up.
+void test_provider_dir(int& failures) {
+    auto expect = [&](bool ok, const char* what) {
+        if (!ok) {
+            ++failures;
+            std::cerr << "FAILED: " << what << '\n';
+        }
+    };
+    const wchar_t* dll = L"provider.dll";
+    auto with = [](std::wstring present) {
+        return [present](const std::wstring& path) { return path == present; };
+    };
+    auto none = [](const std::wstring&) { return false; };
+
+    expect(fg::provider_dir_for(L"C:\\UU3D", dll, with(L"C:\\UU3D\\provider.dll")) == L"C:\\UU3D", "provider: legacy, beside the backend");
+    expect(fg::provider_dir_for(L"C:\\UU3D\\modern", dll, with(L"C:\\UU3D\\provider.dll")) == L"C:\\UU3D",
+           "provider: modern takes the package root's copy");
+    expect(fg::provider_dir_for(L"C:\\UU3D\\modern", dll, with(L"C:\\UU3D\\modern\\provider.dll")) == L"C:\\UU3D\\modern",
+           "provider: modern keeps its own copy when it has one");
+    expect(fg::provider_dir_for(L"C:\\UU3D\\Modern\\", dll, with(L"C:\\UU3D\\provider.dll")) == L"C:\\UU3D",
+           "provider: folder name is case-insensitive, trailing separator ignored");
+    expect(fg::provider_dir_for(L"C:/UU3D/modern", dll, with(L"C:/UU3D\\provider.dll")) == L"C:/UU3D", "provider: forward slashes");
+    // Missing everywhere: the modern backend still reports the root, where it ships.
+    expect(fg::provider_dir_for(L"C:\\UU3D\\modern", dll, none) == L"C:\\UU3D", "provider: modern, missing -> names the root");
+    // A backend in any other folder never looks above itself (a game's own,
+    // older provider may sit there).
+    expect(fg::provider_dir_for(L"C:\\Game\\Win64\\UU3D", dll, with(L"C:\\Game\\Win64\\provider.dll")) == L"C:\\Game\\Win64\\UU3D",
+           "provider: no parent lookup outside a modern folder");
+    expect(fg::provider_dir_for(L"C:\\UU3D\\modernish", dll, with(L"C:\\UU3D\\provider.dll")) == L"C:\\UU3D\\modernish",
+           "provider: only an exact 'modern' folder");
+    expect(fg::provider_dir_for(L"modern", dll, none) == L"modern", "provider: no parent component");
+    expect(fg::provider_dir_for(L"", dll, none).empty(), "provider: empty directory stays empty");
+}
 } // namespace
 
 int test_flat3d_framegen_scheduler() {
     int failures{};
+    test_provider_dir(failures);
     test_synced(failures);
     test_afr(failures);
     test_native(failures);

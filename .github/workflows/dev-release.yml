@@ -330,10 +330,12 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 $dll).Hash
           Write-Host "amd_fidelityfx_framegeneration_dx12.dll SHA256: $hash"
           if ($hash -ne $env:FFX_DLL_SHA256) { throw "FidelityFX frame generation DLL hash mismatch (expected $env:FFX_DLL_SHA256)" }
+          # One copy, at the package root. The modern backend (modern\) finds it
+          # one level up (framegen::provider_dir_for), so the ~30 MB DLL is not
+          # shipped twice.
           Copy-Item -Force $dll ${{github.workspace}}/UU3D/
-          Copy-Item -Force $dll ${{github.workspace}}/UU3D/modern/
           Copy-Item -Force ${{github.workspace}}/notes/dependencies/vendor/ffx-api/license.md ${{github.workspace}}/UU3D/LICENSE-AMD-FidelityFX.md
-          Write-Host "Bundled amd_fidelityfx_framegeneration_dx12.dll into both backends"
+          Write-Host "Bundled amd_fidelityfx_framegeneration_dx12.dll at the package root (shared by both backends)"
         shell: powershell
 
       - name: Show final layout

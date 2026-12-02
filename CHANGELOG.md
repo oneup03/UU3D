@@ -52,6 +52,9 @@ bases depending on which branch produced them.
     The first time it turns on, the driver may pause for under a second.
   - Advanced options: *Frame Gen Debug Show* (generated or real frames only)
     and *Frame Gen FSR Debug View*.
+  - The FSR runtime, `amd_fidelityfx_framegeneration_dx12.dll` (about 30 MB),
+    ships once, in the main UU3D folder, and serves both backends. Keep it
+    there: the Modern backend looks for it one folder above `modern\`.
 
 ### Fixed
 - **Frame Packed, full Side-by-Side and Dual Display: the UU3D menu opened
