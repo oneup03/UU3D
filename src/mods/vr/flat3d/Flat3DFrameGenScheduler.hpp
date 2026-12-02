@@ -77,8 +77,50 @@
 // EvaluatePairBook).
 
 #include <cstdint>
+#include <string>
 
 namespace vrmod::flat3d::framegen {
+
+// Where the FSR provider DLL is looked for, given the directory of the backend
+// DLL that wants it. The package ships ONE copy of the ~30 MB provider, at the
+// package root beside the legacy backend; the modern backend lives one level
+// down in <root>/modern. So: the backend's own directory when the provider is
+// there (a local build, an older package with a copy in both places), otherwise
+// the parent directory, but only for a backend whose own directory is named
+// "modern". Any other backend keeps its own directory, so a stray provider
+// further up the tree (a game ships its own, older, copy next to its exe) is
+// never picked up. `exists(path)` answers for a full file path; the result has
+// no trailing separator.
+template <class Exists>
+inline std::wstring provider_dir_for(std::wstring backend_dir, const wchar_t* dll_name, Exists&& exists) {
+    while (!backend_dir.empty() && (backend_dir.back() == L'\\' || backend_dir.back() == L'/')) {
+        backend_dir.pop_back();
+    }
+    if (backend_dir.empty() || exists(backend_dir + L'\\' + dll_name)) {
+        return backend_dir;
+    }
+
+    const auto slash = backend_dir.find_last_of(L"\\/");
+    if (slash == std::wstring::npos || slash == 0) {
+        return backend_dir;
+    }
+
+    static constexpr wchar_t kModern[] = L"modern";
+    const auto leaf = backend_dir.substr(slash + 1);
+    if (leaf.size() != (sizeof(kModern) / sizeof(wchar_t)) - 1) {
+        return backend_dir;
+    }
+    for (size_t i = 0; i < leaf.size(); ++i) {
+        const wchar_t c = (leaf[i] >= L'A' && leaf[i] <= L'Z') ? (wchar_t)(leaf[i] - L'A' + L'a') : leaf[i];
+        if (c != kModern[i]) {
+            return backend_dir;
+        }
+    }
+
+    // Modern backend without its own copy: the package root. Returned whether
+    // or not the provider is there, so a "not found" names where it ships.
+    return backend_dir.substr(0, slash);
+}
 
 enum class Method : uint8_t { NATIVE, SYNCED, AFR };
 

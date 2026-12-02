@@ -23,6 +23,7 @@
 #include "framegeneration/include/ffx_framegeneration.h"
 
 #include "Flat3DFrameGen.hpp"
+#include "Flat3DFrameGenScheduler.hpp" // provider_dir_for
 
 #pragma comment(lib, "version") // GetFileVersionInfoW (provider DLL version line)
 
@@ -520,10 +521,12 @@ bool Backend::load(const wchar_t* dll_dir) {
         return false;
     }
 
-    d.dll_path = dll_dir;
-    if (d.dll_path.back() != L'\\' && d.dll_path.back() != L'/') {
-        d.dll_path += L'\\';
-    }
+    // One provider serves both backends: beside this backend, or (the modern
+    // backend, in <root>/modern) at the package root. See provider_dir_for.
+    d.dll_path = provider_dir_for(dll_dir, kProviderDll, [](const std::wstring& path) {
+        return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    });
+    d.dll_path += L'\\';
     d.dll_path += kProviderDll;
 
     if (GetFileAttributesW(d.dll_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
