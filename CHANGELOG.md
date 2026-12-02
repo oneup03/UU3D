@@ -12,6 +12,15 @@ bases depending on which branch produced them.
 
 ## Nightly 00056
 
+### Changed
+- **3D screenshots are saved as JPG instead of PNG.** Ctrl+F12 (or *Take 3D
+  Screenshot*) now writes `sbs_<timestamp>.jpg` and
+  `sbs_<timestamp>_crossview.jpg` at 90% quality. A 3840x1080 PNG (two 1080p
+  eyes) came to 4-5 MB, too large to attach or post in most places 3D
+  screenshots get shared; the same shot as a JPG is about 0.65 MB, with no
+  visible loss for parallel or cross viewing. Existing PNGs in
+  `flat3d_screenshots` are left alone.
+
 ### Fixed
 - **Frame Packed, full Side-by-Side and Dual Display: the UU3D menu opened
   half off the right or bottom edge, with its close button out of reach.**

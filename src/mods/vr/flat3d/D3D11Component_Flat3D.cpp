@@ -362,7 +362,7 @@ vr::EVRCompositorError D3D11Component::on_frame_flat3d(VR* vr) {
 
     // 3D screenshot: once both eyes have been refreshed with the UEVR menu
     // hidden (AFR-correct), save the composited pair — game HUD, crosshair,
-    // cursor and convergence, but no UEVR menu — as a parallel-view PNG plus a
+    // cursor and convergence, but no UEVR menu — as a parallel-view JPG plus a
     // cross-view companion.
     if (m_flat3d_compositor.screenshot_capture_complete()) {
         namespace fs = std::filesystem;
@@ -375,8 +375,8 @@ vr::EVRCompositorError D3D11Component::on_frame_flat3d(VR* vr) {
         wchar_t stamp[32];
         swprintf_s(stamp, L"%04u%02u%02u_%02u%02u%02u_%03u",
                    st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-        const auto parallel_path = (dir / (std::wstring(L"sbs_") + stamp + L".png")).wstring();
-        const auto crossview_path = (dir / (std::wstring(L"sbs_") + stamp + L"_crossview.png")).wstring();
+        const auto parallel_path = (dir / (std::wstring(L"sbs_") + stamp + L".jpg")).wstring();
+        const auto crossview_path = (dir / (std::wstring(L"sbs_") + stamp + L"_crossview.jpg")).wstring();
 
         if (m_flat3d_compositor.save_screenshot(context.Get(), params, parallel_path, crossview_path)) {
             spdlog::info("[Flat3D] Saved 3D screenshot: {}", utility::narrow(parallel_path));

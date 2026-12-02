@@ -92,7 +92,7 @@ public:
     // Saves a 3D screenshot of the last composited frame: renders the two
     // composited eye textures into an SbS image via the repack shader (so the
     // configured SDR color correction is applied and HDR eye formats are
-    // normalized), then encodes PNGs — a parallel-view (left|right) and a
+    // normalized), then encodes JPGs — a parallel-view (left|right) and a
     // cross-view (right|left, for cross-eyed free-viewing). Either path may be
     // empty to skip that variant. Must be called after composite() on the same
     // command queue. Returns true only if every requested variant was written.
