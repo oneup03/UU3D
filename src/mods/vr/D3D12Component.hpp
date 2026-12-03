@@ -568,8 +568,8 @@ public:
     }
     // The game's upscaler takes this resource as its depth input (NGX hook, any
     // thread): the DSV Observer's scene depth among same-shaped depth targets.
-    void note_flat3d_scene_depth(ID3D12Resource* depth) {
-        m_flat3d_depth_observer.note_scene_depth_hint(depth);
+    void note_flat3d_scene_depth(ID3D12Resource* depth, ID3D12GraphicsCommandList* command_list) {
+        m_flat3d_depth_observer.note_scene_depth_hint(depth, command_list);
     }
 
     // Per-eye frame generation (Flat3D, D3D12): backend state for the arming
