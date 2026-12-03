@@ -81,6 +81,35 @@
 
 namespace vrmod::flat3d::framegen {
 
+// Whether a camera step between two frames of one eye is a CUT (the
+// interpolator's history is then restarted) rather than motion.
+//
+// A fixed distance cannot tell: 2 m between an eye's frames is a teleport in a
+// walking game and every single frame at speed (Sword of the Sea surfs at tens
+// of metres per second, and under Alternating an eye's frames are two engine
+// frames apart) - a fixed limit restarted the history on every dispatch there,
+// so nothing was generated while moving fast. A cut is a step far OUT OF LINE
+// with the camera's recent speed: beyond the floor AND more than kCutSpeedFactor
+// times what that speed covers in this step's time. With no usable speed yet
+// (first step, or the frame times are missing) only the floor applies, as before.
+//   dist_m / dt_ms: this step. prev_speed_mps: the speed of the step before
+//   (< 0: unknown). floor_m: ResolveThresholds::max_translation_m.
+constexpr double kCutSpeedFactor = 3.0;
+constexpr double kCutAlwaysFactor = 25.0; // floor_m times this is a cut at any speed
+
+inline bool translation_is_cut(double dist_m, double dt_ms, double prev_speed_mps, double floor_m) {
+    if (!(dist_m > floor_m)) {
+        return false;
+    }
+    if (dist_m > floor_m * kCutAlwaysFactor) {
+        return true;
+    }
+    if (!(prev_speed_mps >= 0.0) || !(dt_ms > 0.0)) {
+        return true;
+    }
+    return dist_m > kCutSpeedFactor * prev_speed_mps * (dt_ms / 1000.0);
+}
+
 // Where the FSR provider DLL is looked for, given the directory of the backend
 // DLL that wants it. The package ships ONE copy of the ~30 MB provider, at the
 // package root beside the legacy backend; the modern backend lives one level

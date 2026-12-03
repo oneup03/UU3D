@@ -366,7 +366,9 @@ struct DepthSource {
 };
 
 struct ResolveThresholds {
-    float max_translation_m{2.0f};  // camera moved further than this between the eye's frames -> reset hint
+    // Camera moved further than this between the eye's frames AND out of line
+    // with its recent speed (framegen::translation_is_cut) -> reset hint.
+    float max_translation_m{2.0f};
     float max_rotation_deg{45.0f};  // or rotated more than this
     float max_fov_ratio{1.25f};     // or the vertical FoV jumped by more than this factor
 };
@@ -461,6 +463,7 @@ private:
         uint32_t w{0}, h{0};
         bool have_prev{false};
         CameraRecord prev{};
+        double prev_speed_mps{-1.0}; // camera speed over the step before (< 0: unknown), for the cut test
         // The last resolve of this eye (borrow_object_motion): its frame, the
         // camera it used, whether it had a previous camera, the previous-camera
         // reprojection it gave the shader and the tier it wrote.
