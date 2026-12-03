@@ -348,6 +348,13 @@ vr::EVRCompositorError D3D11Component::on_frame_flat3d(VR* vr) {
         vr->set_flat3d_hdr_eye_format_failed(true);
     }
 
+    // The LeiaSR HDR weave failed (the compositor logged why and weaves SDR
+    // from now on): the decision makes LeiaSR SDR again for this session.
+    if (m_flat3d_compositor.take_leia_hdr_failure() && !vr->flat3d_leia_hdr_failed()) {
+        spdlog::warn("[Flat3D][hdr] the LeiaSR HDR weave failed - LeiaSR stays SDR for this session");
+        vr->set_flat3d_leia_hdr_failed();
+    }
+
     if (composited && menu_tex != nullptr) {
         g_framework->set_flat3d_menu_composited(true);
     }

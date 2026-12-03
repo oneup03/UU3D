@@ -106,6 +106,16 @@ public:
     // anti-crosstalk settings - the UI shows the weaver controls only then.
     bool leiasr_crosstalk_controls() const;
 
+    // The LeiaSR HDR weave (Flat3D_LeiaSRHDR) failed - its textures or
+    // shaders could not be created, or the weaver threw on it - and this
+    // compositor weaves SDR from now on. True once; the caller tells the
+    // decision (VR::set_flat3d_leia_hdr_failed).
+    bool take_leia_hdr_failure() {
+        const bool pending = m_leia_hdr_failure_pending;
+        m_leia_hdr_failure_pending = false;
+        return pending;
+    }
+
     // Composited per-eye textures (index 0 = left), valid after composite().
     // Used by the Katanga handoff to build the shared SbS frame.
     ID3D11Texture2D* eye_texture(int i) const { return (i >= 0 && i < 2) ? m_eye_tex[i].Get() : nullptr; }
@@ -168,8 +178,27 @@ private:
     void draw_overlays(ID3D11DeviceContext* context, ID3D11ShaderResourceView* ui_srv,
                        ID3D11ShaderResourceView* menu_srv, const Flat3DFrameParams& params,
                        uint32_t eye_refresh_mask);
+    // hdr: the experimental HDR weave - input m_leia_hdr_in (build_sbs_hdr),
+    // woven into m_leia_hdr_out, then restore_leia_hdr into the backbuffer.
+    // Otherwise the SDR weave: input m_sbs_tex (build_sbs), woven straight
+    // into the backbuffer. A failure of the HDR weave fails it for the session
+    // (fail_leia_hdr); the caller then weaves SDR.
     bool weave_leiasr(ID3D11DeviceContext* context, ID3D11RenderTargetView* backbuffer_rtv,
-                      uint32_t out_w, uint32_t out_h, const Flat3DFrameParams& params);
+                      uint32_t out_w, uint32_t out_h, const Flat3DFrameParams& params, bool hdr);
+
+    // --- LeiaSR HDR weave (Flat3D_LeiaSRHDR, experimental) ------------------
+    // Wanted: the option, HDR eyes, an HDR backbuffer, and no earlier failure.
+    bool leia_hdr_wanted(const Flat3DFrameParams& params) const;
+    // Creates (once) the restore shader and (per output size) the FP16 input
+    // and intermediate. Any failure: fail_leia_hdr, false.
+    bool ensure_leia_hdr(ID3D11DeviceContext* context, uint32_t out_w, uint32_t out_h);
+    // The pair into m_leia_hdr_in (2W x H): linear light / the weave level,
+    // capped at 1.0 (kRepackWeaveLinear), with the repack shader.
+    void build_sbs_hdr(ID3D11DeviceContext* context, const Flat3DFrameParams& params);
+    // m_leia_hdr_out times the weave level, encoded 1:1 into the backbuffer.
+    void restore_leia_hdr(ID3D11DeviceContext* context, ID3D11RenderTargetView* backbuffer_rtv, uint32_t out_w,
+                          uint32_t out_h, const Flat3DFrameParams& params);
+    void fail_leia_hdr(const char* why);
     // Take/release the display's switchable lens. Driven per-frame off whether
     // a weave actually happened, so leaving LeiaSR — by mode switch or by
     // weaver failure — hands the lens back instead of leaving the panel lensed
@@ -347,6 +376,26 @@ private:
     ComPtr<ID3D11RenderTargetView> m_sbs_rtv{}; // repack-shader SbS build (eye swap + color correction)
     uint32_t m_sbs_w{0}; // display-res SbS (per-eye) dimensions
     uint32_t m_sbs_h{0};
+
+    // LeiaSR HDR weave (Flat3D_LeiaSRHDR, experimental). Nothing here exists
+    // until it is first wanted (leia_hdr_wanted); released with the weaver in
+    // destroy_leiasr. Both textures R16G16B16A16_FLOAT: m_leia_hdr_in the
+    // weaver input (2W x H), m_leia_hdr_out the weave's target (the
+    // backbuffer's size), read 1:1 by the restore pass.
+    ComPtr<ID3D11Texture2D> m_leia_hdr_in{};
+    ComPtr<ID3D11ShaderResourceView> m_leia_hdr_in_srv{};
+    ComPtr<ID3D11RenderTargetView> m_leia_hdr_in_rtv{};
+    ComPtr<ID3D11Texture2D> m_leia_hdr_out{};
+    ComPtr<ID3D11ShaderResourceView> m_leia_hdr_out_srv{};
+    ComPtr<ID3D11RenderTargetView> m_leia_hdr_out_rtv{};
+    ComPtr<ID3D11VertexShader> m_leia_hdr_vs{}; // g_flat3d_leia_hdr_restore_hlsl
+    ComPtr<ID3D11PixelShader> m_leia_hdr_ps{};
+    ComPtr<ID3D11Buffer> m_leia_hdr_cb{};       // LeiaHdrRestoreConstants
+    uint32_t m_leia_hdr_w{0};
+    uint32_t m_leia_hdr_h{0};
+    // Sticky for the session (not cleared by reset()): the SDR weave from now on.
+    bool m_leia_hdr_failed{false};
+    bool m_leia_hdr_failure_pending{false}; // take_leia_hdr_failure
 #ifdef UEVR_FLAT3D_HAS_LEIASR
     // SR-lib owns the SRContext and the IDX11Weaver1 behind this handle,
     // including the create/deleteSRContext pairing and destroying the weaver
@@ -359,6 +408,11 @@ private:
     leiasr::CrosstalkTracker m_sr_crosstalk{};
     // Whether the last composite actually wove (tracked in set_leiasr_lens).
     bool m_sr_woven{false};
+    // The weave THIS interface is set up for: false = SDR (sRGB conversion on
+    // read and write, m_sbs_srv in - how it is created), true = HDR (no
+    // conversion, m_leia_hdr_in_srv in). A switch re-applies the conversions
+    // and rebinds (m_sr_input_bound).
+    bool m_sr_hdr{false};
 #endif
 };
 

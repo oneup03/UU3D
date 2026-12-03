@@ -1708,8 +1708,20 @@ void Flat3DCompositorD3D12::output_pair(ID3D12GraphicsCommandList* cmd, ID3D12Re
     // --- 3a. LeiaSR: build SbS from the eyes and weave into the backbuffer ---
     bool leia_done = false;
     if (params.mode == (int32_t)Flat3DOutputMode::LEIA_SR) {
-        build_sbs(cmd, params, out_w, out_h);
-        leia_done = weave_leiasr(cmd, backbuffer, out_w, out_h, hwnd, params);
+        // The experimental HDR weave (Flat3D_LeiaSRHDR) only with HDR eyes and
+        // an HDR backbuffer. A failure there fails it for the session and this
+        // present weaves SDR instead; the weaver merely being unavailable (no
+        // SR runtime) is not a failure and falls through to the SbS repack.
+        bool hdr_tried = false;
+        if (leia_hdr_wanted(params) && ensure_leia_hdr(out_w, out_h)) {
+            hdr_tried = true;
+            build_sbs_hdr(cmd, params);
+            leia_done = weave_leiasr(cmd, backbuffer, out_w, out_h, hwnd, params, true);
+        }
+        if (!leia_done && (!hdr_tried || m_leia_hdr_failed)) {
+            build_sbs(cmd, params, out_w, out_h);
+            leia_done = weave_leiasr(cmd, backbuffer, out_w, out_h, hwnd, params, false);
+        }
     }
 
     // The lens preference tracks whether we actually wove, not the requested
@@ -4096,9 +4108,9 @@ bool Flat3DCompositorD3D12::leiasr_crosstalk_controls() const {
 
 bool Flat3DCompositorD3D12::weave_leiasr(ID3D12GraphicsCommandList* cmd, ID3D12Resource* backbuffer,
                                          uint32_t out_w, uint32_t out_h, HWND hwnd,
-                                         const Flat3DFrameParams& params) {
+                                         const Flat3DFrameParams& params, bool hdr) {
 #ifdef UEVR_FLAT3D_HAS_LEIASR_DX12
-    if (m_sbs_tex == nullptr) {
+    if (hdr ? (m_leia_hdr_in == nullptr || m_leia_hdr_out == nullptr) : m_sbs_tex == nullptr) {
         return false;
     }
 
@@ -4131,6 +4143,7 @@ bool Flat3DCompositorD3D12::weave_leiasr(ID3D12GraphicsCommandList* cmd, ID3D12R
         // Input is sRGB 8-bit from the engine; the weaver converts on read and
         // re-encodes on write.
         m_sr->SetShaderSRGBConversion(true, true);
+        m_sr_hdr = false;
 
         // A new weaver starts from the panel's own crosstalk settings.
         m_sr_crosstalk.reset();
@@ -4142,18 +4155,63 @@ bool Flat3DCompositorD3D12::weave_leiasr(ID3D12GraphicsCommandList* cmd, ID3D12R
         return false;
     }
 
+    // The interface persists across presents: a change between the SDR and
+    // the HDR weave re-applies the conversions here and the input / output
+    // format below. HDR: the input already holds linear light and the target
+    // is FP16, so no conversion either way. SDR: as the weaver was created.
+    if (hdr != m_sr_hdr) {
+        try {
+            m_sr->SetShaderSRGBConversion(!hdr, !hdr);
+        } catch (...) {
+            if (hdr) {
+                // Left as SDR-switched-back-pending: the SDR weave re-applies
+                // its own conversions in the same present.
+                m_sr_hdr = true;
+                m_sr_input_bound = false;
+                fail_leia_hdr("the weaver threw on its HDR settings");
+                return false;
+            }
+            spdlog::warn("[Flat3D][D3D12] LeiaSR: the weaver threw switching back to the SDR weave - disabling weaver");
+            set_leiasr_lens(false);
+            m_sr->Delete();
+            m_sr = nullptr;
+            m_sr_input_bound = false;
+            m_sr_crosstalk.reset();
+            m_sr_hdr = false;
+            return false;
+        }
+        m_sr_hdr = hdr;
+        m_sr_input_bound = false;
+        spdlog::info("[Flat3D][D3D12] LeiaSR: {} weave{}", hdr ? "HDR" : "SDR",
+                     hdr ? " (linear light scaled into 0..1, FP16)" : "");
+    }
+
     if (!m_sr_input_bound) {
-        // The FULL combined-SbS texture (2W x H): the weaver samples exactly
-        // width x height texels and expects L in the left half, R in the right.
-        // SR-lib reads the dimensions and format straight off the resource, so
-        // it cannot be told a size the texture doesn't have.
-        m_sr->SetInputTexture(m_sbs_tex.Get());
-        m_sr->SetOutputFormat(view_format_for(m_backbuffer_format));
+        if (hdr) {
+            // The FP16 pair (2W x H, linear light / the weave level) in, the
+            // FP16 intermediate's format out.
+            try {
+                m_sr->SetInputTexture(m_leia_hdr_in.Get());
+                m_sr->SetOutputFormat(DXGI_FORMAT_R16G16B16A16_FLOAT);
+            } catch (...) {
+                fail_leia_hdr("the weaver threw on its FP16 input / output");
+                return false; // m_sr_hdr stays true: the SDR weave rebinds everything
+            }
+        } else {
+            // The FULL combined-SbS texture (2W x H): the weaver samples exactly
+            // width x height texels and expects L in the left half, R in the right.
+            // SR-lib reads the dimensions and format straight off the resource, so
+            // it cannot be told a size the texture doesn't have.
+            m_sr->SetInputTexture(m_sbs_tex.Get());
+            m_sr->SetOutputFormat(view_format_for(m_backbuffer_format));
+        }
         m_sr_input_bound = true;
     }
 
     // The weaver's own anti-crosstalk. Only calls through when a value changed
-    // (or the weaver is new), so this is a compare on steady frames.
+    // (or the weaver is new), so this is a compare on steady frames. Under the
+    // HDR weave it runs on the scaled linear values (0..1 = black..display
+    // peak), not on the sRGB-decoded SDR it was tuned on: judge it on the panel.
     m_sr_crosstalk.apply(params.leia_act_mode, params.leia_act_strength, params.leia_act_contrast,
                          "[Flat3D][D3D12]", [this](int mode, float strength, float contrast) {
                              return m_sr->SetCrosstalk((SimulatedReality::SRCrosstalkMode)mode, strength, contrast);
@@ -4163,16 +4221,28 @@ bool Flat3DCompositorD3D12::weave_leiasr(ID3D12GraphicsCommandList* cmd, ID3D12R
     // effective viewport is the command list's rasterizer state — the eye/SbS
     // passes above left it at eye size, so reset it to swap-chain dims here
     // (the weaver's own setViewport alone is not sufficient).
-    D3D12_RENDER_TARGET_VIEW_DESC rtv_desc{};
-    rtv_desc.Format = view_format_for(m_backbuffer_format);
-    rtv_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    // HDR: the target is the backbuffer-sized FP16 intermediate (same
+    // viewport and scissor, so the weave stays 1:1 on physical pixels);
+    // restore_leia_hdr then writes the backbuffer.
+    ID3D12Resource* const target = hdr ? m_leia_hdr_out.Get() : backbuffer;
+    const auto target_rest = hdr ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PRESENT;
+    D3D12_CPU_DESCRIPTOR_HANDLE target_rtv{};
 
-    auto bb_rtv = m_rtv_heap->GetCPUDescriptorHandleForHeapStart();
-    bb_rtv.ptr += (size_t)2 * m_rtv_stride;
-    m_device->CreateRenderTargetView(backbuffer, &rtv_desc, bb_rtv);
+    if (hdr) {
+        target_rtv = m_leia_hdr_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+        target_rtv.ptr += (size_t)1 * m_rtv_stride;
+    } else {
+        D3D12_RENDER_TARGET_VIEW_DESC rtv_desc{};
+        rtv_desc.Format = view_format_for(m_backbuffer_format);
+        rtv_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
 
-    barrier(cmd, backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    cmd->OMSetRenderTargets(1, &bb_rtv, FALSE, nullptr);
+        target_rtv = m_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+        target_rtv.ptr += (size_t)2 * m_rtv_stride;
+        m_device->CreateRenderTargetView(backbuffer, &rtv_desc, target_rtv);
+    }
+
+    barrier(cmd, target, target_rest, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    cmd->OMSetRenderTargets(1, &target_rtv, FALSE, nullptr);
 
     D3D12_VIEWPORT viewport{};
     viewport.Width = (float)out_w;
@@ -4188,6 +4258,20 @@ bool Flat3DCompositorD3D12::weave_leiasr(ID3D12GraphicsCommandList* cmd, ID3D12R
         // D3D12 rasterizes against the command list's own viewport state.
         m_sr->Weave(cmd, viewport, scissor);
     } catch (...) {
+        barrier(cmd, target, D3D12_RESOURCE_STATE_RENDER_TARGET, target_rest);
+
+        if (hdr) {
+            // The SDR weave follows in this present: give it back the
+            // compositor's heaps and root signature the weaver may have changed.
+            ID3D12DescriptorHeap* heaps[] = {m_srv_heap.Get()};
+            cmd->SetDescriptorHeaps(1, heaps);
+            cmd->SetGraphicsRootSignature(m_root_sig.Get());
+            cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            m_sr_input_bound = false;
+            fail_leia_hdr("the HDR weave threw");
+            return false;
+        }
+
         // SR service crash / display unplug mid-session — disable and fall
         // back to SbS instead of taking the game down.
         spdlog::warn("[Flat3D][D3D12] LeiaSR: weave threw — disabling weaver");
@@ -4197,16 +4281,260 @@ bool Flat3DCompositorD3D12::weave_leiasr(ID3D12GraphicsCommandList* cmd, ID3D12R
         m_sr = nullptr;
         m_sr_input_bound = false;
         m_sr_crosstalk.reset();
-        barrier(cmd, backbuffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+        m_sr_hdr = false;
         return false;
     }
 
-    barrier(cmd, backbuffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+    barrier(cmd, target, D3D12_RESOURCE_STATE_RENDER_TARGET, target_rest);
+
+    if (hdr) {
+        restore_leia_hdr(cmd, backbuffer, out_w, out_h, params);
+    }
     return true;
 #else
-    (void)cmd; (void)backbuffer; (void)out_w; (void)out_h; (void)hwnd; (void)params;
+    (void)cmd; (void)backbuffer; (void)out_w; (void)out_h; (void)hwnd; (void)params; (void)hdr;
     return false;
 #endif
+}
+
+bool Flat3DCompositorD3D12::leia_hdr_wanted(const Flat3DFrameParams& params) const {
+    return params.leia_hdr && !m_leia_hdr_failed && m_eye_encoding != hdr::Encoding::SDR &&
+           m_output_encoding != hdr::Encoding::SDR;
+}
+
+void Flat3DCompositorD3D12::fail_leia_hdr(const char* why) {
+    if (m_leia_hdr_failed) {
+        return;
+    }
+    m_leia_hdr_failed = true;
+    m_leia_hdr_failure_pending = true;
+    spdlog::warn("[Flat3D][D3D12] LeiaSR HDR weave: {} - weaving SDR for the rest of the session", why);
+}
+
+bool Flat3DCompositorD3D12::ensure_leia_hdr(uint32_t out_w, uint32_t out_h) {
+    if (m_leia_hdr_failed || m_device == nullptr || m_root_sig == nullptr || out_w == 0 || out_h == 0) {
+        return false;
+    }
+
+    constexpr DXGI_FORMAT kFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+    // --- pipelines (once per setup): the repack shader into FP16, the restore
+    // pass into the backbuffer's format. Compiled here, not in create_pipelines,
+    // so nothing of this exists (or can fail setup) while the option is off.
+    if (m_leia_hdr_build_pso == nullptr || m_leia_hdr_restore_pso == nullptr) {
+        const auto compile = [](const char* src, const char* entry, const char* target,
+                                Microsoft::WRL::ComPtr<ID3DBlob>& out) {
+            Microsoft::WRL::ComPtr<ID3DBlob> err{};
+            if (FAILED(D3DCompile(src, strlen(src), "flat3d12_leia_hdr", nullptr, nullptr, entry, target, 0, 0, &out,
+                                  &err))) {
+                spdlog::error("[Flat3D][D3D12] LeiaSR HDR shader compile failed ({}): {}", entry,
+                              err != nullptr ? (const char*)err->GetBufferPointer() : "?");
+                return false;
+            }
+            return true;
+        };
+
+        const auto make_pso = [&](ID3DBlob* vs, ID3DBlob* ps, DXGI_FORMAT rtv_format,
+                                  ComPtr<ID3D12PipelineState>& out) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+            pso.pRootSignature = m_root_sig.Get();
+            pso.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+            pso.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+            pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            pso.SampleMask = UINT_MAX;
+            pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            pso.RasterizerState.DepthClipEnable = TRUE;
+            pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            pso.NumRenderTargets = 1;
+            pso.RTVFormats[0] = view_format_for(rtv_format);
+            pso.SampleDesc.Count = 1;
+            return SUCCEEDED(m_device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&out)));
+        };
+
+        Microsoft::WRL::ComPtr<ID3DBlob> repack_vs{}, repack_ps{}, restore_vs{}, restore_ps{};
+        if (!compile(g_flat3d_repack_hlsl, "vs_main", "vs_5_0", repack_vs) ||
+            !compile(g_flat3d_repack_hlsl, "ps_main", "ps_5_0", repack_ps) ||
+            !compile(g_flat3d_leia_hdr_restore_hlsl, "vs_main", "vs_5_0", restore_vs) ||
+            !compile(g_flat3d_leia_hdr_restore_hlsl, "ps_main", "ps_5_0", restore_ps)) {
+            fail_leia_hdr("a shader did not compile");
+            return false;
+        }
+        if (!make_pso(repack_vs.Get(), repack_ps.Get(), kFormat, m_leia_hdr_build_pso) ||
+            !make_pso(restore_vs.Get(), restore_ps.Get(), m_backbuffer_format, m_leia_hdr_restore_pso)) {
+            m_leia_hdr_build_pso.Reset();
+            m_leia_hdr_restore_pso.Reset();
+            fail_leia_hdr("a pipeline could not be created");
+            return false;
+        }
+    }
+
+    // --- the two FP16 textures (per output size) -----------------------------
+    if (m_leia_hdr_in != nullptr && m_leia_hdr_out != nullptr && m_leia_hdr_w == out_w && m_leia_hdr_h == out_h) {
+        return true;
+    }
+
+    // A resize: the old pair may still be read by presents in flight.
+    if (m_leia_hdr_in != nullptr || m_leia_hdr_out != nullptr) {
+        wait_ring_idle();
+    }
+    m_leia_hdr_in.Reset();
+    m_leia_hdr_out.Reset();
+    m_leia_hdr_w = 0;
+    m_leia_hdr_h = 0;
+
+    if (m_leia_hdr_rtv_heap == nullptr) {
+        D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+        heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        heap_desc.NumDescriptors = 2;
+        if (FAILED(m_device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&m_leia_hdr_rtv_heap)))) {
+            fail_leia_hdr("its RTV heap could not be created");
+            return false;
+        }
+    }
+
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = (uint64_t)out_w * 2;
+    desc.Height = out_h;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = kFormat;
+    desc.SampleDesc.Count = 1;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+    if (FAILED(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                 IID_PPV_ARGS(&m_leia_hdr_in)))) {
+        m_leia_hdr_in.Reset();
+        fail_leia_hdr("its FP16 input could not be created");
+        return false;
+    }
+
+    desc.Width = out_w;
+    if (FAILED(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                 IID_PPV_ARGS(&m_leia_hdr_out)))) {
+        m_leia_hdr_in.Reset();
+        m_leia_hdr_out.Reset();
+        fail_leia_hdr("its FP16 intermediate could not be created");
+        return false;
+    }
+
+    D3D12_RENDER_TARGET_VIEW_DESC rtv_desc{};
+    rtv_desc.Format = kFormat;
+    rtv_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    auto rtv = m_leia_hdr_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    m_device->CreateRenderTargetView(m_leia_hdr_in.Get(), &rtv_desc, rtv);
+    rtv.ptr += m_rtv_stride;
+    m_device->CreateRenderTargetView(m_leia_hdr_out.Get(), &rtv_desc, rtv);
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+    srv_desc.Format = kFormat;
+    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv_desc.Texture2D.MipLevels = 1;
+    auto srv = m_srv_heap->GetCPUDescriptorHandleForHeapStart();
+    srv.ptr += (size_t)kLeiaHdrSrvSlot * m_srv_stride;
+    m_device->CreateShaderResourceView(m_leia_hdr_out.Get(), &srv_desc, srv);
+
+    m_leia_hdr_w = out_w;
+    m_leia_hdr_h = out_h;
+#ifdef UEVR_FLAT3D_HAS_LEIASR_DX12
+    m_sr_input_bound = false; // the weaver must rebind a recreated input
+#endif
+
+    spdlog::info("[Flat3D][D3D12] LeiaSR HDR weave: FP16 input {}x{}, intermediate {}x{}, output {}", out_w * 2, out_h,
+                 out_w, out_h, hdr::name(m_output_encoding));
+    return true;
+}
+
+void Flat3DCompositorD3D12::build_sbs_hdr(ID3D12GraphicsCommandList* cmd, const Flat3DFrameParams& params) {
+    // The same SbS repack as build_sbs (display resolution, eye swap, the
+    // symmetric-projection shift), into linear light / the weave level instead
+    // of SDR. Ghost reduction is SDR-only (the shader gates it on colorspace 0).
+    barrier(cmd, m_leia_hdr_in.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+    cmd->SetPipelineState(m_leia_hdr_build_pso.Get());
+    auto rtv = m_leia_hdr_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+
+    D3D12_VIEWPORT viewport{};
+    viewport.Width = (float)(m_leia_hdr_w * 2);
+    viewport.Height = (float)m_leia_hdr_h;
+    viewport.MaxDepth = 1.0f;
+    cmd->RSSetViewports(1, &viewport);
+
+    D3D12_RECT scissor{0, 0, (LONG)(m_leia_hdr_w * 2), (LONG)m_leia_hdr_h};
+    cmd->RSSetScissorRects(1, &scissor);
+
+    RepackConstants constants{};
+    constants.out_size[0] = (int32_t)(m_leia_hdr_w * 2);
+    constants.out_size[1] = (int32_t)m_leia_hdr_h;
+    constants.mode = (int32_t)Flat3DOutputMode::SBS;
+    constants.eye_swap = params.eye_swap ? 1 : 0;
+    constants.colorspace = kRepackWeaveLinear;
+    constants.paper_white = params.paper_white_nits;
+    constants.eye_colorspace = (int32_t)m_eye_colorspace;
+    constants.scene_shift_uv = params.scene_shift_px / (float)m_eye_w;
+    constants.scene_scale = params.scene_scale;
+    constants.weave_peak_nits = params.leia_hdr_peak_nits;
+
+    cmd->SetGraphicsRoot32BitConstants(0, 12, &constants, 0);
+    cmd->SetGraphicsRootDescriptorTable(1, m_srv_heap->GetGPUDescriptorHandleForHeapStart()); // t0/t1 = eyes
+
+    cmd->DrawInstanced(3, 1, 0, 0);
+
+    barrier(cmd, m_leia_hdr_in.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+}
+
+void Flat3DCompositorD3D12::restore_leia_hdr(ID3D12GraphicsCommandList* cmd, ID3D12Resource* backbuffer,
+                                             uint32_t out_w, uint32_t out_h, const Flat3DFrameParams& params) {
+    // The weaver set its own heaps, root signature and pipeline.
+    ID3D12DescriptorHeap* heaps[] = {m_srv_heap.Get()};
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetGraphicsRootSignature(m_root_sig.Get());
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    D3D12_RENDER_TARGET_VIEW_DESC rtv_desc{};
+    rtv_desc.Format = view_format_for(m_backbuffer_format);
+    rtv_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+
+    auto bb_rtv = m_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    bb_rtv.ptr += (size_t)2 * m_rtv_stride;
+    m_device->CreateRenderTargetView(backbuffer, &rtv_desc, bb_rtv);
+
+    barrier(cmd, backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+    cmd->SetPipelineState(m_leia_hdr_restore_pso.Get());
+    cmd->OMSetRenderTargets(1, &bb_rtv, FALSE, nullptr);
+
+    // 1:1: the intermediate is the backbuffer's size and the shader Loads the
+    // pixel under it.
+    D3D12_VIEWPORT viewport{};
+    viewport.Width = (float)out_w;
+    viewport.Height = (float)out_h;
+    viewport.MaxDepth = 1.0f;
+    cmd->RSSetViewports(1, &viewport);
+    D3D12_RECT scissor{0, 0, (LONG)out_w, (LONG)out_h};
+    cmd->RSSetScissorRects(1, &scissor);
+
+    // The level the input was divided by (the same params as build_sbs_hdr).
+    LeiaHdrRestoreConstants constants{};
+    constants.peak_nits = params.leia_hdr_peak_nits;
+    constants.colorspace = (int32_t)m_colorspace;
+    cmd->SetGraphicsRoot32BitConstants(0, 4, &constants, 0);
+
+    auto table = m_srv_heap->GetGPUDescriptorHandleForHeapStart();
+    table.ptr += (size_t)kLeiaHdrSrvSlot * m_srv_stride; // t0 = the woven intermediate
+    cmd->SetGraphicsRootDescriptorTable(1, table);
+
+    cmd->DrawInstanced(3, 1, 0, 0);
+
+    barrier(cmd, backbuffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 }
 
 void Flat3DCompositorD3D12::set_leiasr_lens(bool enabled) {
@@ -4251,9 +4579,21 @@ void Flat3DCompositorD3D12::destroy_leiasr() {
     m_sr_input_bound = false;
     m_sr_crosstalk.reset();
     m_sr_woven = false;
+    m_sr_hdr = false;
 #endif
     m_sbs_tex.Reset();
     m_sbs_rtv_heap.Reset();
+
+    // The HDR weave's textures and pipelines (the pipelines follow the root
+    // signature and backbuffer format of a setup). m_leia_hdr_failed stays:
+    // a failure holds for the session.
+    m_leia_hdr_in.Reset();
+    m_leia_hdr_out.Reset();
+    m_leia_hdr_rtv_heap.Reset();
+    m_leia_hdr_build_pso.Reset();
+    m_leia_hdr_restore_pso.Reset();
+    m_leia_hdr_w = 0;
+    m_leia_hdr_h = 0;
 }
 
 void Flat3DCompositorD3D12::reset() {

@@ -3314,6 +3314,8 @@ void VR::update_flat3d_params() {
         in.extreme_compat = m_extreme_compat_mode->value();
         in.capture_must_stay_8bit = flat3d_hdr_capture_must_stay_8bit();
         in.eye_format_failed = flat3d_hdr_eye_format_failed();
+        in.leia_hdr = m_flat3d_leia_hdr->value();
+        in.leia_hdr_failed = flat3d_leia_hdr_failed();
         in.display_hdr_known = display.valid;
         in.display_hdr_on = display_hdr_on;
         in.force_refused = s_force.refused();
@@ -4630,6 +4632,13 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
     p.leia_act_mode = std::clamp(m_flat3d_leia_act_mode->value(), 0, 3) - 1;
     p.leia_act_strength = std::clamp(m_flat3d_leia_act_strength->value(), 0.0f, 3.0f);
     p.leia_act_contrast = std::clamp(m_flat3d_leia_act_contrast->value(), 0.5f, 1.0f);
+    // LeiaSR HDR weave (experimental): the compositors use it only with HDR eyes
+    // and an HDR backbuffer, which the decision gives LeiaSR only with it on.
+    p.leia_hdr = m_flat3d_leia_hdr->value();
+    if (p.leia_hdr) {
+        const auto display = vrmod::flat3d::Flat3DDisplayHdr::get().info();
+        p.leia_hdr_peak_nits = vrmod::flat3d::hdr::leia_weave_peak_nits(display.valid, display.max_nits);
+    }
 
     return p;
 }
@@ -5455,6 +5464,12 @@ void VR::on_draw_sidebar_flat3d() {
         if (mode == Flat3DOutputMode::LEIA_SR) {
             text_disabled_wrapped("LeiaSR needs a build with the SR SDK and a running SRService "
                                   "(D3D11 or D3D12). Falls back to Side-by-Side otherwise.");
+            m_flat3d_leia_hdr->draw("LeiaSR HDR (experimental)");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Lets the game's HDR through the LeiaSR weave (HDR Output: not Force SDR).\n"
+                                  "The picture is woven scaled into SDR range, then scaled back up.\n"
+                                  "Off: LeiaSR is SDR.");
+            }
         } else if (mode == Flat3DOutputMode::KATANGA) {
             text_disabled_wrapped("Katanga - shares a side-by-side stereo texture with Katanga.exe / "
                                   "VRScreenCap (launch either, any order). Forces the game into a normal "
@@ -5599,7 +5614,7 @@ void VR::on_draw_sidebar_flat3d() {
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Force SDR: switches the game's HDR output off.\n"
                               "Follow the Game: the game's own HDR reaches the 3D output\n"
-                              "(not with Anaglyph, Katanga or LeiaSR).\n"
+                              "(not with Anaglyph or Katanga; LeiaSR: its HDR option).\n"
                               "Force HDR On: switches the game's HDR on too (DX12 or UE5, Windows HDR on).");
         }
         // Mirror the combo into the old toggle (also after the context menu's
