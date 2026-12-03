@@ -152,7 +152,7 @@ constexpr EngineHdr unpack_engine_hdr(uint64_t v) {
 
 enum class OutputKind : uint8_t {
     PassThroughLayout, // SbS, TaB, interlaced, checkerboard, dual display, frame packed: the eyes reach the screen as they are
-    LeiaSR,            // the weaver is SDR-only until its HDR phase
+    LeiaSR,            // SDR, unless the experimental HDR weave is on (Inputs::leia_hdr)
     Anaglyph,          // color matrices defined on SDR values
     External,          // Katanga and any plugin-owned output: an 8-bit consumer outside our swapchain
 };
@@ -222,6 +222,11 @@ struct Inputs {
     bool extreme_compat{false};         // the eyes are the real backbuffer (no stereo target of ours)
     bool capture_must_stay_8bit{false}; // a title whose stereo capture target is BGRA8-only
     bool eye_format_failed{false};      // the HDR stereo target could not be created (set by the allocation hooks)
+    // LeiaSR only (the other outputs never read these): the experimental HDR
+    // weave (Flat3D_LeiaSRHDR) makes LeiaSR decide like a pass-through layout;
+    // leia_hdr_failed = the compositor could not set it up (sticky for the session).
+    bool leia_hdr{false};
+    bool leia_hdr_failed{false};
     // Force HDR On only (the other policies never read these):
     bool display_hdr_known{false}; // the game window's display was read (Flat3DDisplayHdr)
     bool display_hdr_on{false};    // Windows HDR is on for that display
@@ -247,6 +252,9 @@ enum class Reason : uint8_t {
     ForceOnWindowsHdrOff,    // Windows HDR is off for the game window's display
     ForceOnDisplayUnknown,   // the display has not been read yet
     ForceOnApiUnsupported,   // D3D11 before UE5 (its HDR needs exclusive fullscreen; a later route)
+    // LeiaSR with the experimental HDR weave (Inputs::leia_hdr):
+    LeiaSRWeave,             // HDR: the engine's encoding through the weave (scaled down, woven, scaled back up)
+    LeiaHdrFailed,           // the compositor could not set the HDR weave up: SDR for the session
     Count,
 };
 
@@ -317,7 +325,17 @@ constexpr Decision decide(const Inputs& in) {
 
     switch (in.output) {
     case OutputKind::Anaglyph: return sdr(Reason::OutputAnaglyph, true);
-    case OutputKind::LeiaSR: return sdr(Reason::OutputLeiaSR, true);
+    case OutputKind::LeiaSR:
+        // The experimental HDR weave (Flat3D_LeiaSRHDR): from here on LeiaSR
+        // decides like a pass-through layout - the compositors bring the picture
+        // into 0..1 for the weaver and back up after it. Off, or failed: SDR.
+        if (!in.leia_hdr) {
+            return sdr(Reason::OutputLeiaSR, true);
+        }
+        if (in.leia_hdr_failed) {
+            return sdr(Reason::LeiaHdrFailed, true);
+        }
+        break;
     case OutputKind::External: return sdr(Reason::OutputExternal, true);
     default: break;
     }
@@ -355,7 +373,7 @@ constexpr Decision decide(const Inputs& in) {
     Decision d{};
     d.target = encoding;
     d.force_engine_sdr = false;
-    d.reason = Reason::PassThrough;
+    d.reason = in.output == OutputKind::LeiaSR ? Reason::LeiaSRWeave : Reason::PassThrough;
 
     // Extreme compatibility: the eye source is the engine's real backbuffer,
     // which the engine itself creates in its HDR format. There is no stereo
@@ -455,6 +473,25 @@ constexpr LuminanceRange luminance_range(const EngineHdr& engine, bool display_v
         r.min_nits = display_min_nits;
     }
     return r;
+}
+
+// The LeiaSR HDR weave's level (Flat3D_LeiaSRHDR): the picture is woven in
+// linear light divided by this and capped at 1.0 - the range the weaver is
+// built for - and multiplied by it again after the weave. The display's peak
+// (Windows HDR Calibration included): the display cannot show more, so the cap
+// loses nothing it would show. Not reported: 1000 nits. A garbage value takes
+// the nearer bound.
+constexpr float kLeiaWeavePeakDefaultNits = 1000.0f;
+constexpr float kLeiaWeavePeakMinNits = 100.0f;
+constexpr float kLeiaWeavePeakMaxNits = 10000.0f;
+
+constexpr float leia_weave_peak_nits(bool display_valid, float display_max_nits) {
+    if (!display_valid || !(display_max_nits > 0.0f)) {
+        return kLeiaWeavePeakDefaultNits; // NaN included
+    }
+    return display_max_nits < kLeiaWeavePeakMinNits   ? kLeiaWeavePeakMinNits
+           : display_max_nits > kLeiaWeavePeakMaxNits ? kLeiaWeavePeakMaxNits
+                                                      : display_max_nits;
 }
 
 // --- Second-eye copies ----------------------------------------------------------
@@ -846,6 +883,8 @@ constexpr const char* tag(Reason r) {
     case Reason::ForceOnWindowsHdrOff: return "windows-hdr-off";
     case Reason::ForceOnDisplayUnknown: return "display-unknown";
     case Reason::ForceOnApiUnsupported: return "force-on-api";
+    case Reason::LeiaSRWeave: return "leiasr-weave";
+    case Reason::LeiaHdrFailed: return "leiasr-hdr-failed";
     default: return "?";
     }
 }
@@ -881,7 +920,7 @@ constexpr const char* status_text(const Decision& d) {
     case Reason::EngineSDR: return "SDR (the game is not outputting HDR)";
     case Reason::EngineDeviceUnsupported: return "SDR (the game's HDR output type is not supported)";
     case Reason::OutputAnaglyph: return "SDR (HDR is not available with Anaglyph)";
-    case Reason::OutputLeiaSR: return "SDR (HDR is not available with LeiaSR yet)";
+    case Reason::OutputLeiaSR: return "SDR (LeiaSR HDR is off)";
     case Reason::OutputExternal: return "SDR (HDR is not available with this output)";
     case Reason::ApiUnsupported: return "SDR (HDR needs DX12 in this engine version)";
     case Reason::Capture8Bit: return "SDR (this game's stereo capture is 8-bit only)";
@@ -891,6 +930,11 @@ constexpr const char* status_text(const Decision& d) {
     case Reason::ForceOnWindowsHdrOff: return "SDR (Windows HDR is off for this display)";
     case Reason::ForceOnDisplayUnknown: return "SDR (the display's HDR state is not known yet)";
     case Reason::ForceOnApiUnsupported: return "SDR (Force HDR On needs DX12 in this engine version)";
+    case Reason::LeiaSRWeave:
+        return d.target == Encoding::PQ      ? "HDR10 through the LeiaSR weave (experimental)"
+               : d.target == Encoding::SCRGB ? "scRGB through the LeiaSR weave (experimental)"
+                                             : "SDR";
+    case Reason::LeiaHdrFailed: return "SDR (the LeiaSR HDR weave could not be set up)";
     default: return "SDR";
     }
 }

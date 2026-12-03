@@ -415,6 +415,12 @@ struct Flat3DFrameParams {
     int32_t leia_act_mode{-1};
     float leia_act_strength{1.0f};
     float leia_act_contrast{1.0f};
+    // LeiaSR HDR weave (Flat3D_LeiaSRHDR, experimental). Only with HDR eyes and
+    // an HDR backbuffer: the weaver input is the pair in linear light divided by
+    // leia_hdr_peak_nits (hdr::leia_weave_peak_nits), woven into an FP16
+    // intermediate and multiplied back into the backbuffer. Off: the SDR weave.
+    bool leia_hdr{false};
+    float leia_hdr_peak_nits{1000.0f};
 
     // Symmetric-projection mode: per-eye matrices identical (no shear);
     // convergence applied as a compositor image shift instead.
@@ -543,10 +549,10 @@ inline float sampled_eye_dir(const Flat3DFrameParams& params, bool depth_is_doub
     return (!one_view || params.afr_left_eye) ? 1.0f : -1.0f;
 }
 
-// Matches the cbuffer in the repack shader below. 12 dwords (3x float4):
-// nine meaningful values, then the tail padding an HLSL cbuffer rounds up to.
+// Matches the cbuffer in the repack shader below. 12 dwords (3x float4), every
+// slot now named (the last, weave_peak_nits, was the tail padding).
 // The D3D11 path uses sizeof() directly as the buffer ByteWidth, which D3D11
-// requires to be a 16-byte multiple, so the padding is load-bearing.
+// requires to be a 16-byte multiple, so the size is load-bearing.
 struct RepackConstants {
     int32_t out_size[2]{};
     int32_t mode{0};
@@ -566,8 +572,29 @@ struct RepackConstants {
     // the D3D12 root-constant count is unchanged.
     float ghost_contrast{1.0f};
     float ghost_lift{0.0f};
-    float pad[1]{};
+    // The last padding slot: read only with colorspace == kRepackWeaveLinear
+    // (the LeiaSR HDR weave input), where it is the level 1.0 stands for.
+    float weave_peak_nits{0.0f};
 };
+static_assert(sizeof(RepackConstants) == 12 * sizeof(uint32_t), "repack constants: 12 dwords (D3D12 root constants)");
+static_assert(sizeof(RepackConstants) % 16 == 0, "repack constants: a D3D11 constant buffer is a 16-byte multiple");
+
+// RepackConstants::colorspace for the LeiaSR HDR weave input
+// (Flat3D_LeiaSRHDR) - never a backbuffer: HDR eyes in linear light, BT.709
+// primaries, divided by weave_peak_nits and capped at 1.0 (the range the weaver
+// is built for). Wide-gamut colours stay as negative components, as in scRGB.
+// Not a Flat3DColorSpace: nothing else is ever in this space.
+constexpr int32_t kRepackWeaveLinear = 3;
+
+// The LeiaSR HDR weave's last pass (g_flat3d_leia_hdr_restore_hlsl): the woven
+// picture (kRepackWeaveLinear, 1.0 = peak_nits) encoded into the backbuffer.
+// One float4: a D3D12 root constant block of 4 dwords, a 16-byte D3D11 buffer.
+struct LeiaHdrRestoreConstants {
+    float peak_nits{1000.0f};
+    int32_t colorspace{0}; // Flat3DColorSpace of the backbuffer: HDR10_PQ or SCRGB
+    float pad[2]{};
+};
+static_assert(sizeof(LeiaHdrRestoreConstants) == 4 * sizeof(uint32_t), "LeiaSR HDR restore constants: 4 dwords");
 
 // Matches the cbuffer in the overlay shader below (16-byte aligned).
 // One draw per (eye, layer). uv_scale/uv_offset map output-pixel UV ->
@@ -804,6 +831,7 @@ cbuffer RepackParams : register(b0) {
     float  scene_scale;    // mild zoom so the shifted image still fills the eye
     float  ghost_contrast;   // ghost reduction, contrast squeeze (1.0 = no-op)
     float  ghost_lift;       // ghost reduction, black lift    (0.0 = no-op)
+    float  weave_peak_nits;  // colorspace 3 only (the LeiaSR HDR weave input): the level 1.0 stands for
 };
 
 // Ghost reduction: standard range compression for stereo crosstalk. Linear
@@ -906,6 +934,19 @@ float3 from_normalized(float3 c) {
         return srgb_to_linear(c) * (paper_white / 80.0);
     }
     return c;
+}
+
+// colorspace 3 (kRepackWeaveLinear), the LeiaSR HDR weave input: linear light
+// in BT.709 primaries / weave_peak_nits, capped at 1.0. BT.709 because the
+// weave is per subpixel: DWM composes in scRGB (BT.709) and an SDR weave
+// reaches the panel through that same space, so a BT.2020 weave would have a
+// 2020 -> 709 matrix mix the views' subpixels after the weave. Out-of-709
+// colours stay as negative components (not clipped), as in scRGB.
+static const int kWeaveLinear = 3;
+
+float3 eye_to_weave_linear(float3 c) {
+    float3 n = (eye_colorspace == 0) ? srgb_to_linear(c) * paper_white : hdr_to_nits709(c, eye_colorspace);
+    return min(n / max(weave_peak_nits, 1.0), 1.0);
 }
 
 // An EYE color in the OUTPUT space: equal -> untouched; SDR eyes -> encoded at
@@ -1177,10 +1218,64 @@ float4 ps_main(VSOut input) : SV_Target {
     // gap returns black, which every conversion keeps black).
     bool passthrough = (mode < kAnaRC); // every non-anaglyph mode (anaglyphs are grouped at the end)
     if (passthrough) {
-        c.rgb = eye_to_output(c.rgb);
+        c.rgb = (colorspace == kWeaveLinear) ? eye_to_weave_linear(c.rgb) : eye_to_output(c.rgb);
     }
 
     return c;
+}
+)";
+
+// LeiaSR HDR weave (Flat3D_LeiaSRHDR), the last pass: the woven intermediate
+// (linear light, BT.709, 1.0 = peak_nits; see kRepackWeaveLinear) multiplied
+// back up and encoded into the backbuffer - HDR10: nits -> BT.2020 -> PQ;
+// scRGB: nits / 80. Strictly 1:1: the intermediate is the backbuffer's size and
+// is read with Load (no sampler, no filtering), so the woven subpixel pattern
+// lands on exactly the physical pixels it was woven for. LeiaHdrRestoreConstants.
+static const char* const g_flat3d_leia_hdr_restore_hlsl = R"(
+cbuffer LeiaHdrRestore : register(b0) {
+    float  peak_nits;   // the level 1.0 in the woven picture stands for
+    int    colorspace;  // the backbuffer: 1 = HDR10 / PQ (BT.2020), 2 = scRGB (BT.709)
+    float2 pad;
+};
+
+Texture2D woven : register(t0);
+
+static const float PQ_M1 = 0.1593017578125;
+static const float PQ_M2 = 78.84375;
+static const float PQ_C1 = 0.8359375;
+static const float PQ_C2 = 18.8515625;
+static const float PQ_C3 = 18.6875;
+
+float3 nits_to_pq(float3 n) {
+    float3 y = pow(max(n, 0.0) / 10000.0, PQ_M1);
+    return pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), PQ_M2);
+}
+
+static const float3x3 kRec709ToRec2020 = {
+     0.6274040,  0.3292820,  0.0433136,
+     0.0690970,  0.9195400,  0.0113612,
+     0.0163916,  0.0880132,  0.8955950 };
+
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut vs_main(uint id : SV_VertexID) {
+    VSOut o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.uv = uv;
+    return o;
+}
+
+float4 ps_main(VSOut input) : SV_Target {
+    // SV_Position is the pixel centre: truncation gives this pixel's own texel.
+    float3 nits = woven.Load(int3(input.pos.xy, 0)).rgb * peak_nits; // linear BT.709 nits
+    if (colorspace == 1) {
+        return float4(nits_to_pq(mul(kRec709ToRec2020, nits)), 1.0);
+    }
+    return float4(nits / 80.0, 1.0);
 }
 )";
 
