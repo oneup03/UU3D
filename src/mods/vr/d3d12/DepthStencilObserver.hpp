@@ -199,6 +199,26 @@ private:
     // the color by one frame. Prefer opening windows when the title has them,
     // refreshing up to a small budget per consumer re-arm.
     std::atomic<uint32_t> m_capture_opening_budget{};
+    // Paced [DepthObserver][frames] line: what each frame (consumer re-arm) got.
+    // The f_ counters are per frame (taken at the re-arm), the others per line.
+    std::atomic<uint32_t> m_f_captures{};        // copies made
+    std::atomic<uint32_t> m_f_windows{};         // same-frame depth windows of a scene-shaped depth
+    std::atomic<uint32_t> m_f_not_upscaler{};    // ...refused: another resource is the upscaler's input
+    std::atomic<uint32_t> m_f_fewer_windows{};   // ...refused: fewer windows than the busiest resource
+    std::atomic<uint32_t> m_f_shape_refused{};   // ...refused by the shape adoption policy
+    std::atomic<uint32_t> m_f_over_budget{};     // ...accepted but past the per-frame capture budget
+    std::atomic<uint32_t> m_stat_switches{};     // captures from a different resource than the one before
+    std::atomic<uintptr_t> m_stat_last_resource{};
+    uint32_t m_stat_frames{};                    // re-arm thread only, like the rest below
+    uint32_t m_stat_captured{};
+    uint32_t m_stat_multi{};
+    uint32_t m_stat_copies{};
+    uint32_t m_stat_no_window{};
+    uint32_t m_stat_not_upscaler{};
+    uint32_t m_stat_fewer_windows{};
+    uint32_t m_stat_shape{};
+    uint32_t m_stat_budget{};
+    std::chrono::steady_clock::time_point m_stat_logged{};
     std::atomic<bool> m_opening_capture_seen{false};
     mutable std::mutex m_capture_mutex{};
     ComPtr m_captured_depth{};
