@@ -35,9 +35,9 @@ bases depending on which branch produced them.
     left eye. Moving objects in the right eye use the left eye's vectors,
     matched up through depth, so both eyes interpolate them the same way.
   - One status line under the checkbox shows whether it is generating and
-    how many pairs were generated and real in the last 5 seconds, or why it
-    is off. Hover it for the depth source, the motion source and the memory
-    in use. A warning appears below it when the game is over the video memory
+    the frame rate each eye is shown at, split into rendered and generated
+    frames, or why it is off. Hover it for the depth source, the motion
+    source and the memory in use. A warning appears below it when the game is over the video memory
     budget Windows gives it (that causes stutter; lower the texture quality
     or the resolution).
   - The game's own DLSS Frame Generation or FSR Frame Interpolation is
