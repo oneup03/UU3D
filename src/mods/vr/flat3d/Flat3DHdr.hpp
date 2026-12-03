@@ -158,7 +158,7 @@ constexpr EngineHdr unpack_engine_hdr(uint64_t v) {
 
 enum class OutputKind : uint8_t {
     PassThroughLayout, // SbS, TaB, interlaced, checkerboard, dual display, frame packed: the eyes reach the screen as they are
-    LeiaSR,            // SDR, unless the experimental HDR weave is on (Inputs::leia_hdr)
+    LeiaSR,            // HDR through the experimental weave (Reason::LeiaSRWeave); SDR once that failed
     Anaglyph,          // color matrices defined on SDR values
     External,          // Katanga and any plugin-owned output: an 8-bit consumer outside our swapchain
 };
@@ -228,10 +228,9 @@ struct Inputs {
     bool extreme_compat{false};         // the eyes are the real backbuffer (no stereo target of ours)
     bool capture_must_stay_8bit{false}; // a title whose stereo capture target is BGRA8-only
     bool eye_format_failed{false};      // the HDR stereo target could not be created (set by the allocation hooks)
-    // LeiaSR only (the other outputs never read these): the experimental HDR
-    // weave (Flat3D_LeiaSRHDR) makes LeiaSR decide like a pass-through layout;
-    // leia_hdr_failed = the compositor could not set it up (sticky for the session).
-    bool leia_hdr{false};
+    // LeiaSR only (the other outputs never read it): the compositor could not
+    // set the HDR weave up (sticky for the session). Otherwise LeiaSR decides
+    // like a pass-through layout.
     bool leia_hdr_failed{false};
     // Force HDR On only (the other policies never read these):
     bool display_hdr_known{false}; // the game window's display was read (Flat3DDisplayHdr)
@@ -252,7 +251,6 @@ enum class Reason : uint8_t {
     EngineSDR,               // the game is not outputting HDR
     EngineDeviceUnsupported, // HDR on, but an output device we cannot carry (linear / capture outputs)
     OutputAnaglyph,
-    OutputLeiaSR,
     OutputExternal,
     ApiUnsupported,          // D3D11 before UE5: the engine's HDR needs exclusive fullscreen there
     Capture8Bit,
@@ -264,7 +262,7 @@ enum class Reason : uint8_t {
     ForceOnDisplayUnknown,   // the display has not been read yet
     ForceOnApiUnsupported,   // D3D11 before UE5 with Extreme Compatibility (no stereo target of ours
                              // to make 10-bit; the D3D11 route needs one)
-    // LeiaSR with the experimental HDR weave (Inputs::leia_hdr):
+    // LeiaSR (the experimental HDR weave):
     LeiaSRWeave,             // HDR: the engine's encoding through the weave (scaled down, woven, scaled back up)
     LeiaHdrFailed,           // the compositor could not set the HDR weave up: SDR for the session
     // Force HDR On, UE4 on D3D11 (D3D11Route):
@@ -396,12 +394,9 @@ constexpr Decision decide(const Inputs& in) {
     switch (in.output) {
     case OutputKind::Anaglyph: return sdr(Reason::OutputAnaglyph, true);
     case OutputKind::LeiaSR:
-        // The experimental HDR weave (Flat3D_LeiaSRHDR): from here on LeiaSR
-        // decides like a pass-through layout - the compositors bring the picture
-        // into 0..1 for the weaver and back up after it. Off, or failed: SDR.
-        if (!in.leia_hdr) {
-            return sdr(Reason::OutputLeiaSR, true);
-        }
+        // The experimental HDR weave: LeiaSR decides like a pass-through
+        // layout - the compositors bring the picture into 0..1 for the weaver
+        // and back up after it. Failed: SDR for the session.
         if (in.leia_hdr_failed) {
             return sdr(Reason::LeiaHdrFailed, true);
         }
@@ -556,7 +551,7 @@ constexpr LuminanceRange luminance_range(const EngineHdr& engine, bool display_v
     return r;
 }
 
-// The LeiaSR HDR weave's level (Flat3D_LeiaSRHDR): the picture is woven in
+// The LeiaSR HDR weave's level: the picture is woven in
 // linear light divided by this and capped at 1.0 - the range the weaver is
 // built for - and multiplied by it again after the weave. The display's peak
 // (Windows HDR Calibration included): the display cannot show more, so the cap
@@ -1268,7 +1263,6 @@ constexpr const char* tag(Reason r) {
     case Reason::EngineSDR: return "engine-sdr";
     case Reason::EngineDeviceUnsupported: return "engine-device-unsupported";
     case Reason::OutputAnaglyph: return "anaglyph";
-    case Reason::OutputLeiaSR: return "leiasr";
     case Reason::OutputExternal: return "external-output";
     case Reason::ApiUnsupported: return "api";
     case Reason::Capture8Bit: return "capture-8bit";
@@ -1335,7 +1329,6 @@ constexpr const char* status_text(const Decision& d) {
     case Reason::EngineSDR: return "SDR (the game is not outputting HDR)";
     case Reason::EngineDeviceUnsupported: return "SDR (the game's HDR output type is not supported)";
     case Reason::OutputAnaglyph: return "SDR (HDR is not available with Anaglyph)";
-    case Reason::OutputLeiaSR: return "SDR (LeiaSR HDR is off)";
     case Reason::OutputExternal: return "SDR (HDR is not available with this output)";
     case Reason::ApiUnsupported: return "SDR (HDR needs DX12 in this engine version)";
     case Reason::Capture8Bit: return "SDR (this game's stereo capture is 8-bit only)";

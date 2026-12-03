@@ -1708,12 +1708,12 @@ void Flat3DCompositorD3D12::output_pair(ID3D12GraphicsCommandList* cmd, ID3D12Re
     // --- 3a. LeiaSR: build SbS from the eyes and weave into the backbuffer ---
     bool leia_done = false;
     if (params.mode == (int32_t)Flat3DOutputMode::LEIA_SR) {
-        // The experimental HDR weave (Flat3D_LeiaSRHDR) only with HDR eyes and
+        // The experimental HDR weave, only with HDR eyes and
         // an HDR backbuffer. A failure there fails it for the session and this
         // present weaves SDR instead; the weaver merely being unavailable (no
         // SR runtime) is not a failure and falls through to the SbS repack.
         bool hdr_tried = false;
-        if (leia_hdr_wanted(params) && ensure_leia_hdr(out_w, out_h)) {
+        if (leia_hdr_wanted() && ensure_leia_hdr(out_w, out_h)) {
             hdr_tried = true;
             build_sbs_hdr(cmd, params);
             leia_done = weave_leiasr(cmd, backbuffer, out_w, out_h, hwnd, params, true);
@@ -4297,8 +4297,8 @@ bool Flat3DCompositorD3D12::weave_leiasr(ID3D12GraphicsCommandList* cmd, ID3D12R
 #endif
 }
 
-bool Flat3DCompositorD3D12::leia_hdr_wanted(const Flat3DFrameParams& params) const {
-    return params.leia_hdr && !m_leia_hdr_failed && m_eye_encoding != hdr::Encoding::SDR &&
+bool Flat3DCompositorD3D12::leia_hdr_wanted() const {
+    return !m_leia_hdr_failed && m_eye_encoding != hdr::Encoding::SDR &&
            m_output_encoding != hdr::Encoding::SDR;
 }
 

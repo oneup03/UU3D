@@ -903,7 +903,7 @@ public:
     bool flat3d_hdr_eye_format_failed() const {
         return m_flat3d_hdr_eye_format_failed.load(std::memory_order_acquire);
     }
-    // Set by the compositors when the LeiaSR HDR weave (Flat3D_LeiaSRHDR) could
+    // Set by the compositors when the LeiaSR HDR weave could
     // not be set up or threw; sticky for the session: the decision then keeps
     // LeiaSR SDR and switches the engine's HDR off, as without the option.
     void set_flat3d_leia_hdr_failed() {
@@ -2157,12 +2157,8 @@ private:
     const ModCombo::Ptr m_flat3d_leia_act_mode{ ModCombo::create(generate_name("Flat3D_LeiaCrosstalkMode"), s_flat3d_leia_act_mode_names, 0) };
     const ModSlider::Ptr m_flat3d_leia_act_strength{ ModSlider::create(generate_name("Flat3D_LeiaCrosstalkStrength"), 0.0f, 3.0f, 1.0f) };
     const ModSlider::Ptr m_flat3d_leia_act_contrast{ ModSlider::create(generate_name("Flat3D_LeiaWeavingContrast"), 0.5f, 1.0f, 1.0f) };
-    // LeiaSR HDR weave (experimental): with it on, LeiaSR passes the game's HDR
-    // through like the other layouts (hdr::Inputs::leia_hdr) - the compositors
-    // weave the picture in linear light scaled into 0..1 and scale it back up.
-    // Off: LeiaSR is SDR, as before.
-    const ModToggle::Ptr m_flat3d_leia_hdr{ ModToggle::create(generate_name("Flat3D_LeiaSRHDR"), false) };
-    // The compositor could not set the HDR weave up (sticky for the session):
+    // LeiaSR HDR weave (experimental; LeiaSR follows HDR Output like the other
+    // layouts). The compositor could not set it up (sticky for the session):
     // the decision makes LeiaSR SDR again (hdr::Reason::LeiaHdrFailed).
     std::atomic<bool> m_flat3d_leia_hdr_failed{false};
 
@@ -2289,7 +2285,6 @@ public:
             *m_flat3d_leia_act_mode,
             *m_flat3d_leia_act_strength,
             *m_flat3d_leia_act_contrast,
-            *m_flat3d_leia_hdr,
             *m_flat3d_opentrack_enabled,
             *m_flat3d_opentrack_port,
             *m_flat3d_opentrack_pos_scale,
