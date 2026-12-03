@@ -811,6 +811,118 @@ private:
     Stats m_stats{};
 };
 
+// What the depth-adaptive HUD pre-pass handed the overlay on each present,
+// summarised per kind of present (resolve / carry) for the paced
+// [Flat3D][hud-probe] log line. Fed with the final classification mask and the
+// final tile depth of every present, in present order. D3D-free.
+//
+// Reading it: a marker that sits at ONE depth needs `toggled` and `jumps` near
+// zero on both kinds of present. `ui_change` tells whether the game redrew the
+// HUD somewhere else on that kind of present (about zero = the same HUD as the
+// present before).
+struct HudTileProbe {
+    static constexpr uint32_t kTiles = kHudMaskW * kHudMaskH;
+
+    struct Phase {
+        uint32_t n{0};             // presents
+        uint32_t world{0};         // tiles classified world (mask >= 0.2)
+        uint32_t depth{0};         // of those, tiles that carry a depth
+        uint32_t flat{0};          // committed world tiles (mask >= 0.45) with NO depth: drawn flat
+        double ui_change{0.0};     // summed UI change of the world tiles (classify alpha)
+        double z_sum{0.0};         // nearest tile depth, uu
+        uint32_t z_n{0};
+        uint32_t compared{0};      // presents with a present before them
+        uint32_t mask_changed{0};  // tiles that crossed the world threshold since the present before
+        uint32_t toggled{0};       // tiles world on both presents whose depth appeared / vanished
+        uint32_t depth_changed{0}; // tiles world on both presents whose depth moved by more than 5%
+        uint32_t jumps{0};         // presents whose nearest depth moved by more than 10%
+    };
+
+    // mask: RGBA8 rows, tile_depth: R32F rows (inv-z, 0 = none); pitches in bytes.
+    void add(bool resolve, const uint8_t* mask, uint32_t mask_pitch, const uint8_t* tile_depth, uint32_t depth_pitch) {
+        auto& ph = m_phase[resolve ? 0 : 1];
+        ++ph.n;
+
+        float max_invz = 0.0f;
+        for (uint32_t y = 0; y < kHudMaskH; ++y) {
+            const uint8_t* mrow = mask + (size_t)y * mask_pitch;
+            const float* drow = reinterpret_cast<const float*>(tile_depth + (size_t)y * depth_pitch);
+            for (uint32_t x = 0; x < kHudMaskW; ++x) {
+                const uint32_t i = y * kHudMaskW + x;
+                const float m = mrow[x * 4 + 0] / 255.0f;
+                const bool world = m >= 0.2f;
+                const float invz = world ? drow[x] : 0.0f;
+
+                if (world) {
+                    ++ph.world;
+                    ph.ui_change += mrow[x * 4 + 3] / 255.0;
+                    if (invz > 0.0f) {
+                        ++ph.depth;
+                        max_invz = invz > max_invz ? invz : max_invz;
+                    } else if (m >= 0.45f) {
+                        ++ph.flat;
+                    }
+                }
+
+                if (m_have_prev) {
+                    const bool was_world = m_prev_world[i] != 0;
+                    const float was = m_prev_invz[i];
+                    if (world != was_world) {
+                        ++ph.mask_changed;
+                    } else if (world) {
+                        if ((invz > 0.0f) != (was > 0.0f)) {
+                            ++ph.toggled;
+                        } else if (invz > 0.0f) {
+                            const float hi = invz > was ? invz : was;
+                            const float lo = invz > was ? was : invz;
+                            if (hi - lo > 0.05f * hi) {
+                                ++ph.depth_changed;
+                            }
+                        }
+                    }
+                }
+
+                m_prev_world[i] = world ? 1 : 0;
+                m_prev_invz[i] = invz;
+            }
+        }
+
+        if (max_invz > 0.0f) {
+            ph.z_sum += 1.0 / max_invz;
+            ++ph.z_n;
+        }
+        if (m_have_prev) {
+            ++ph.compared;
+            const float hi = max_invz > m_prev_max ? max_invz : m_prev_max;
+            const float lo = max_invz > m_prev_max ? m_prev_max : max_invz;
+            if (hi > 0.0f && hi - lo > 0.1f * hi) {
+                ++ph.jumps;
+            }
+        }
+        m_prev_max = max_invz;
+        m_have_prev = true;
+    }
+
+    // A present the pre-pass did not run on: the next one has nothing to compare with.
+    void gap() { m_have_prev = false; }
+
+    // which: 0 = resolve presents, 1 = carry presents. Clears that phase.
+    Phase take(int which) {
+        const Phase p = m_phase[which & 1];
+        m_phase[which & 1] = {};
+        return p;
+    }
+
+    bool any() const { return m_phase[0].n != 0 || m_phase[1].n != 0; }
+
+private:
+    Phase m_phase[2]{};
+    bool m_have_prev{false};
+    float m_prev_max{0.0f};
+    uint8_t m_prev_world[kTiles]{};
+    float m_prev_invz[kTiles]{};
+};
+
 // Fullscreen-triangle VS + repack PS. Compiled at runtime with D3DCompile
 // (vs_5_0 / ps_5_0) — same approach as VRto3D's DX11 presenter.
 static const char* const g_flat3d_repack_hlsl = R"(
@@ -1790,7 +1902,7 @@ float4 ps_main(VSOut input) : SV_Target {
             }
         }
         if (n > 0.0 && cov / n >= fill_gate) {
-            return float4(lerp(old, 0.0, blend_alpha), 0.6, occ, 0.0); // g=0.6: large-fill reject (debug)
+            return float4(lerp(old, 0.0, blend_alpha), 0.6, occ, saturate(peak_d0)); // g=0.6: large-fill reject (debug)
         }
     }
 
@@ -1809,7 +1921,7 @@ float4 ps_main(VSOut input) : SV_Target {
     // static evidence; hold the classification so a stationary marker keeps its
     // depth while the camera is still (occupancy still updated above).
     if (flow_valid == 0 && translating == 0) {
-        return float4(old, om.g, occ, 0.0); // hold class + reason (still camera)
+        return float4(old, om.g, occ, saturate(peak_d0)); // hold class + reason (still camera)
     }
 
     // #2 Permanent-panel halo: dilate saturated occupancy by halo_tiles so a
@@ -1860,7 +1972,9 @@ float4 ps_main(VSOut input) : SV_Target {
         a = blend_alpha * 0.4;
     }
 
-    return float4(lerp(old, target, a), reason, occ, 0.0);
+    // alpha = how much this tile's UI changed since the last present (read by
+    // the hud-probe diagnostic only; nothing samples the mask's alpha).
+    return float4(lerp(old, target, a), reason, occ, saturate(peak_d0));
 }
 )";
 
