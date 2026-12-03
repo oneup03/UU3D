@@ -838,11 +838,31 @@ struct HudTileProbe {
         uint32_t jumps{0};         // presents whose nearest depth moved by more than 10%
     };
 
+    // One present of the raw trace (the [Flat3D][hud-trace] line).
+    struct Entry {
+        uint8_t resolve{0};   // 1 = resolve present, 0 = carry present
+        uint8_t jump{0};      // nearest depth moved by more than 10% against the present before
+        uint16_t tiles{0};    // world tiles
+        float cx{0.0f};       // mask-weighted centre of the world tiles, in tiles
+        float cy{0.0f};
+        float ui_change{0.0f};
+        float invz{0.0f};     // nearest tile depth (0 = none)
+        float shift_px{0.0f}; // the left eye's HUD shift that depth gives
+    };
+    static constexpr uint32_t kTrace = 64;
+    static constexpr uint32_t kTraceAfter = 16; // presents recorded after the trigger
+
     // mask: RGBA8 rows, tile_depth: R32F rows (inv-z, 0 = none); pitches in bytes.
-    void add(bool resolve, const uint8_t* mask, uint32_t mask_pitch, const uint8_t* tile_depth, uint32_t depth_pitch) {
+    // k_px / inv_conv: the present's HUD shift constants (left eye px per
+    // (1/z - 1/conv), and 1/conv), so the trace can print the shift itself.
+    void add(bool resolve, const uint8_t* mask, uint32_t mask_pitch, const uint8_t* tile_depth, uint32_t depth_pitch,
+             float k_px = 0.0f, float inv_conv = 0.0f) {
         auto& ph = m_phase[resolve ? 0 : 1];
         ++ph.n;
 
+        double wsum = 0.0, wx = 0.0, wy = 0.0, change = 0.0;
+        uint32_t tiles = 0;
+        bool jumped = false;
         float max_invz = 0.0f;
         for (uint32_t y = 0; y < kHudMaskH; ++y) {
             const uint8_t* mrow = mask + (size_t)y * mask_pitch;
@@ -856,6 +876,11 @@ struct HudTileProbe {
                 if (world) {
                     ++ph.world;
                     ph.ui_change += mrow[x * 4 + 3] / 255.0;
+                    ++tiles;
+                    wsum += m;
+                    wx += m * (x + 0.5);
+                    wy += m * (y + 0.5);
+                    change += mrow[x * 4 + 3] / 255.0;
                     if (invz > 0.0f) {
                         ++ph.depth;
                         max_invz = invz > max_invz ? invz : max_invz;
@@ -897,10 +922,58 @@ struct HudTileProbe {
             const float lo = max_invz > m_prev_max ? m_prev_max : max_invz;
             if (hi > 0.0f && hi - lo > 0.1f * hi) {
                 ++ph.jumps;
+                jumped = true;
             }
         }
         m_prev_max = max_invz;
         m_have_prev = true;
+
+        Entry e{};
+        e.resolve = resolve ? 1 : 0;
+        e.jump = jumped ? 1 : 0;
+        e.tiles = (uint16_t)tiles;
+        e.cx = wsum > 0.0 ? (float)(wx / wsum) : 0.0f;
+        e.cy = wsum > 0.0 ? (float)(wy / wsum) : 0.0f;
+        e.ui_change = (float)change;
+        e.invz = max_invz;
+        e.shift_px = max_invz > 0.0f ? k_px * (max_invz - inv_conv) : 0.0f;
+        m_trace[m_trace_head % kTrace] = e;
+        ++m_trace_head;
+
+        // A depth change on a CARRY present is the one thing the other
+        // one-eye-per-present method never shows: keep the presents around it.
+        if (m_trace_countdown > 0) {
+            if (--m_trace_countdown == 0) {
+                m_trace_ready = true;
+            }
+        } else if (!m_trace_ready && jumped && !resolve) {
+            m_trace_countdown = kTraceAfter;
+            m_trace_why = 1;
+        }
+    }
+
+    // Ask for a trace of the next presents whatever happens in them (the
+    // periodic baseline); ignored while one is pending.
+    void request_trace() {
+        if (m_trace_countdown == 0 && !m_trace_ready) {
+            m_trace_countdown = kTrace;
+            m_trace_why = 0;
+        }
+    }
+
+    // A finished trace, oldest present first: fills out[0..count) and says
+    // why it was taken (1 = a depth change on a carry present, 0 = periodic).
+    bool take_trace(Entry (&out)[kTrace], uint32_t& count, int& why) {
+        if (!m_trace_ready) {
+            return false;
+        }
+        m_trace_ready = false;
+        count = m_trace_head < kTrace ? m_trace_head : kTrace;
+        for (uint32_t i = 0; i < count; ++i) {
+            out[i] = m_trace[(m_trace_head - count + i) % kTrace];
+        }
+        why = m_trace_why;
+        return true;
     }
 
     // A present the pre-pass did not run on: the next one has nothing to compare with.
@@ -921,6 +994,11 @@ private:
     float m_prev_max{0.0f};
     uint8_t m_prev_world[kTiles]{};
     float m_prev_invz[kTiles]{};
+    Entry m_trace[kTrace]{};
+    uint32_t m_trace_head{0};
+    uint32_t m_trace_countdown{0};
+    bool m_trace_ready{false};
+    int m_trace_why{0};
 };
 
 // Fullscreen-triangle VS + repack PS. Compiled at runtime with D3DCompile

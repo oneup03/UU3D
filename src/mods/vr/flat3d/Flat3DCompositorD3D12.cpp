@@ -1532,7 +1532,7 @@ void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, uint32_
 
             // Diagnostic readback, only where the depth buffer alternates eyes.
             if (params.afr_frame || params.warp_frame) {
-                hudprobe_copy(cmd, slot, resolve);
+                hudprobe_copy(cmd, slot, resolve, params);
             }
         }
     }
@@ -1543,7 +1543,8 @@ void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, uint32_
     }
 }
 
-void Flat3DCompositorD3D12::hudprobe_copy(ID3D12GraphicsCommandList* cmd, uint32_t slot, bool resolve) {
+void Flat3DCompositorD3D12::hudprobe_copy(ID3D12GraphicsCommandList* cmd, uint32_t slot, bool resolve,
+                                          const Flat3DFrameParams& params) {
     if (m_hudprobe_disabled || m_hud_mask[m_mask_idx] == nullptr || m_huddepth_tex[0] == nullptr) {
         return;
     }
@@ -1599,6 +1600,11 @@ void Flat3DCompositorD3D12::hudprobe_copy(ID3D12GraphicsCommandList* cmd, uint32
     }
 
     m_hudprobe_tag[slot] = resolve ? 1 : 2;
+    const float inv_scale = 1.0f / std::max(params.scene_scale, 1e-3f);
+    m_hudprobe_k_px[slot] = params.hud_k_px * inv_scale;
+    m_hudprobe_inv_conv[slot] = params.hud_inv_conv_uu;
+    m_hudprobe_flat_px[slot] = params.ui_shift_px;
+    m_hudprobe_cross_px[slot] = params.crosshair_shift_px;
 }
 
 void Flat3DCompositorD3D12::hudprobe_harvest(uint32_t slot) {
@@ -1612,12 +1618,38 @@ void Flat3DCompositorD3D12::hudprobe_harvest(uint32_t slot) {
         const D3D12_RANGE read_range{0, (SIZE_T)kHudProbeImageBytes * 2};
         if (SUCCEEDED(m_hudprobe_readback[slot]->Map(0, &read_range, &data)) && data != nullptr) {
             const auto* bytes = (const uint8_t*)data;
-            m_hudprobe.add(tag == 1, bytes, 256, bytes + kHudProbeImageBytes, 256);
+            m_hudprobe.add(tag == 1, bytes, 256, bytes + kHudProbeImageBytes, 256, m_hudprobe_k_px[slot],
+                           m_hudprobe_inv_conv[slot]);
             const D3D12_RANGE no_write{0, 0};
             m_hudprobe_readback[slot]->Unmap(0, &no_write);
         } else {
             m_hudprobe.gap();
         }
+    }
+
+    // Raw trace: 64 consecutive presents around a depth change on a carry
+    // present, or every 10 s as a baseline. Per present: r/c (resolve / carry),
+    // centre of the world tiles (tiles), tile count, nearest depth (uu), the
+    // left eye's shift it gives (px), the summed UI change; '!' = depth jump.
+    HudTileProbe::Entry trace[HudTileProbe::kTrace]{};
+    uint32_t trace_n = 0;
+    int trace_why = 0;
+    if (m_hudprobe.take_trace(trace, trace_n, trace_why)) {
+        std::string text{};
+        text.reserve(trace_n * 40);
+        for (uint32_t i = 0; i < trace_n; ++i) {
+            const auto& e = trace[i];
+            text += fmt::format(" | {}{} {:.1f},{:.1f} n{} z{:.0f} s{:+.1f} u{:.2f}", e.resolve ? 'r' : 'c', e.jump ? "!" : "",
+                                e.cx, e.cy, e.tiles, e.invz > 0.0f ? 1.0f / e.invz : 0.0f, e.shift_px, e.ui_change);
+        }
+        spdlog::info("[Flat3D][hud-trace] why={} conv={:.0f}uu flat_shift={:+.1f}px crosshair_shift={:+.1f}px{}",
+                     trace_why == 1 ? "carry-jump" : "periodic",
+                     m_hudprobe_inv_conv[slot] > 0.0f ? 1.0f / m_hudprobe_inv_conv[slot] : 0.0f, m_hudprobe_flat_px[slot],
+                     m_hudprobe_cross_px[slot], text);
+        m_hudtrace_logged = std::chrono::steady_clock::now();
+    } else if (std::chrono::steady_clock::now() - m_hudtrace_logged >= std::chrono::seconds(10)) {
+        m_hudtrace_logged = std::chrono::steady_clock::now();
+        m_hudprobe.request_trace();
     }
 
     const auto now = std::chrono::steady_clock::now();
