@@ -4960,12 +4960,16 @@ void VR::migrate_flat3d_hdr_output(const utility::Config& cfg, bool set_defaults
 }
 
 bool VR::flat3d_hdr_capture_must_stay_8bit() const {
-    // TODO(HDR phase 1): true for the titles whose Native Stereo Fix capture
-    // path validates or copies BGRA8 only - Kingdom Hearts III, Days Gone,
-    // NASCAR, Abzu, Finch (their title-specific capture validators in
-    // FFakeStereoRenderingHook.cpp). Nothing requests an HDR eye format before
-    // phase 1 wires the allocation hooks, so false is safe until then.
-    return false;
+    // The capture holds the right eye under Native Stereo Fix only.
+    if (!is_native_stereo_fix_enabled()) {
+        return false;
+    }
+
+    // The title paths whose capture factory or capture validator is BGRA8-only
+    // (FFakeStereoRenderingHook::refresh_native_fix_capture_8bit_only; none on
+    // this branch). Identified on the game thread (flat3d_hdr_poll_engine);
+    // true until it has looked.
+    return m_fake_stereo_hook == nullptr || m_fake_stereo_hook->native_fix_capture_is_8bit_only();
 }
 
 void VR::flat3d_hdr_poll_engine() {
@@ -4985,6 +4989,12 @@ void VR::flat3d_hdr_poll_engine() {
     }
 
     s_last_poll = now;
+
+    // Before the engine state: the decision needs to know whether this title's
+    // Native Stereo Fix capture can be HDR at all by the time the state is known.
+    if (m_fake_stereo_hook != nullptr) {
+        m_fake_stereo_hook->refresh_native_fix_capture_8bit_only();
+    }
 
     struct EngineHdrCVar {
         const wchar_t* name;
