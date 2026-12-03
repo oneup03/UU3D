@@ -1148,7 +1148,7 @@ Flat3DCompositorD3D12::UiInputs Flat3DCompositorD3D12::bind_ui_inputs(ID3D12Grap
     return {have_ui, have_menu};
 }
 
-void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12Resource* ui_tex,
+void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui_tex,
                                          ID3D12Resource* scene_depth, const Flat3DFrameParams& params) {
     // --- HUD world/static classification (mode 1) -----------------------------
     // Tiny mask ping-pong: classify against last frame's UI copy, then
@@ -1485,20 +1485,6 @@ void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, uint32_
             const bool resolve = m_huddepth_anchor.resolve_now(m_depth_sampled_dir, m_hud_classify_serial,
                                                                !params.hud_ui_ahead_of_depth);
 
-            // Paced trace of the choice above, only while it is a choice (a
-            // buffer that is always the same eye and state resolves every time).
-            if (const auto now = std::chrono::steady_clock::now();
-                now - m_huddepth_logged >= std::chrono::seconds(5)) {
-                m_huddepth_logged = now;
-                const auto st = m_huddepth_anchor.take_stats();
-                if (st.carries != 0 || st.inexact != 0) {
-                    spdlog::info("[Flat3D][hud-depth] resolves={} carries={} ui_ahead={} ui_ahead_resolves={} "
-                                 "eye_changes={} anchor={}",
-                                 st.resolves, st.carries, st.inexact, st.inexact_resolves, st.eye_changes,
-                                 m_huddepth_anchor.anchor_is_left() ? "L" : "R");
-                }
-            }
-
             // Resolve (k=0) then kHudDepthDiffusePasses min-z floods, ping-pong.
             // A carry present skips k=0: its first flood reads td0 as it stands.
             for (uint32_t k = resolve ? 0u : 1u; k <= kHudDepthDiffusePasses; ++k) {
@@ -1529,11 +1515,6 @@ void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, uint32_
             // Overlay t4 = final tile-depth (td0; kHudDepthDiffusePasses is even),
             // published at slot 6 for record_overlays' t0..t4 table.
             m_device->CreateShaderResourceView(m_huddepth_tex[0].Get(), &td_srv, at(6));
-
-            // Diagnostic readback, only where the depth buffer alternates eyes.
-            if (params.afr_frame || params.warp_frame) {
-                hudprobe_copy(cmd, slot, resolve, params);
-            }
         }
     }
 
@@ -1541,163 +1522,6 @@ void Flat3DCompositorD3D12::classify_hud(ID3D12GraphicsCommandList* cmd, uint32_
     if (m_hud_mode_effective == 1 && (!m_have_depth_srv || !classification_ok)) {
         m_hud_mode_effective = 0;
     }
-}
-
-void Flat3DCompositorD3D12::hudprobe_copy(ID3D12GraphicsCommandList* cmd, uint32_t slot, bool resolve,
-                                          const Flat3DFrameParams& params) {
-    if (m_hudprobe_disabled || m_hud_mask[m_mask_idx] == nullptr || m_huddepth_tex[0] == nullptr) {
-        return;
-    }
-
-    if (m_hudprobe_readback[slot] == nullptr) {
-        D3D12_HEAP_PROPERTIES rb_heap{};
-        rb_heap.Type = D3D12_HEAP_TYPE_READBACK;
-
-        D3D12_RESOURCE_DESC rb_desc{};
-        rb_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rb_desc.Width = (uint64_t)kHudProbeImageBytes * 2;
-        rb_desc.Height = 1;
-        rb_desc.DepthOrArraySize = 1;
-        rb_desc.MipLevels = 1;
-        rb_desc.SampleDesc.Count = 1;
-        rb_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-        if (FAILED(m_device->CreateCommittedResource(&rb_heap, D3D12_HEAP_FLAG_NONE, &rb_desc,
-                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                     IID_PPV_ARGS(&m_hudprobe_readback[slot])))) {
-            m_hudprobe_readback[slot].Reset();
-            m_hudprobe_disabled = true;
-            return;
-        }
-    }
-
-    // Both images are 64x36 with 4-byte texels: one 256-byte row each, the second
-    // image at a 512-byte aligned offset (36 * 256 = 9216).
-    ID3D12Resource* const images[2]{m_hud_mask[m_mask_idx].Get(), m_huddepth_tex[0].Get()};
-    const DXGI_FORMAT formats[2]{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_FLOAT};
-
-    for (int i = 0; i < 2; ++i) {
-        barrier(cmd, images[i], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-
-        D3D12_TEXTURE_COPY_LOCATION src{};
-        src.pResource = images[i];
-        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        src.SubresourceIndex = 0;
-
-        D3D12_TEXTURE_COPY_LOCATION dst{};
-        dst.pResource = m_hudprobe_readback[slot].Get();
-        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.PlacedFootprint.Offset = (uint64_t)i * kHudProbeImageBytes;
-        dst.PlacedFootprint.Footprint.Format = formats[i];
-        dst.PlacedFootprint.Footprint.Width = kHudMaskW;
-        dst.PlacedFootprint.Footprint.Height = kHudMaskH;
-        dst.PlacedFootprint.Footprint.Depth = 1;
-        dst.PlacedFootprint.Footprint.RowPitch = 256;
-
-        cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-
-        barrier(cmd, images[i], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    }
-
-    m_hudprobe_tag[slot] = resolve ? 1 : 2;
-    const float inv_scale = 1.0f / std::max(params.scene_scale, 1e-3f);
-    m_hudprobe_k_px[slot] = params.hud_k_px * inv_scale;
-    m_hudprobe_inv_conv[slot] = params.hud_inv_conv_uu;
-    m_hudprobe_flat_px[slot] = params.ui_shift_px;
-    m_hudprobe_cross_px[slot] = params.crosshair_shift_px;
-    m_hudprobe_map[slot][0] = params.ui_crop_x;
-    m_hudprobe_map[slot][1] = params.ui_crop_y;
-    m_hudprobe_map[slot][2] = params.ui_org_x;
-    m_hudprobe_map[slot][3] = params.ui_org_y;
-    m_hudprobe_map[slot][4] = params.ui_scale;
-    m_hudprobe_map[slot][5] = params.crosshair_region_center_y;
-    m_hudprobe_map[slot][6] = params.crosshair_mode == 1 ? params.crosshair_region_radius : 0.0f;
-}
-
-void Flat3DCompositorD3D12::hudprobe_harvest(uint32_t slot) {
-    const uint8_t tag = m_hudprobe_tag[slot];
-    m_hudprobe_tag[slot] = 0;
-
-    if (tag == 0 || m_hudprobe_readback[slot] == nullptr) {
-        m_hudprobe.gap(); // the pre-pass did not run on that present
-    } else {
-        void* data = nullptr;
-        const D3D12_RANGE read_range{0, (SIZE_T)kHudProbeImageBytes * 2};
-        if (SUCCEEDED(m_hudprobe_readback[slot]->Map(0, &read_range, &data)) && data != nullptr) {
-            const auto* bytes = (const uint8_t*)data;
-            m_hudprobe.add(tag == 1, bytes, 256, bytes + kHudProbeImageBytes, 256, m_hudprobe_k_px[slot],
-                           m_hudprobe_inv_conv[slot]);
-            const D3D12_RANGE no_write{0, 0};
-            m_hudprobe_readback[slot]->Unmap(0, &no_write);
-        } else {
-            m_hudprobe.gap();
-        }
-    }
-
-    // Raw trace: 64 consecutive presents around a depth change on a carry
-    // present, or every 10 s as a baseline. Per present: r/c (resolve / carry),
-    // centre of the world tiles (tiles), tile count, nearest depth (uu), the
-    // left eye's shift it gives (px), the summed UI change; '!' = depth jump.
-    HudTileProbe::Entry trace[HudTileProbe::kTrace]{};
-    uint32_t trace_n = 0;
-    int trace_why = 0;
-    if (m_hudprobe.take_trace(trace, trace_n, trace_why)) {
-        std::string text{};
-        text.reserve(trace_n * 40);
-        for (uint32_t i = 0; i < trace_n; ++i) {
-            const auto& e = trace[i];
-            text += fmt::format(" | {}{} {:.1f},{:.1f} n{} z{:.0f} s{:+.1f} u{:.2f}", e.resolve ? 'r' : 'c', e.jump ? "!" : "",
-                                e.cx, e.cy, e.tiles, e.invz > 0.0f ? 1.0f / e.invz : 0.0f, e.shift_px, e.ui_change);
-        }
-        spdlog::info("[Flat3D][hud-trace] why={} conv={:.0f}uu flat_shift={:+.1f}px crosshair_shift={:+.1f}px{}",
-                     trace_why == 1 ? "carry-jump" : "periodic",
-                     m_hudprobe_inv_conv[slot] > 0.0f ? 1.0f / m_hudprobe_inv_conv[slot] : 0.0f, m_hudprobe_flat_px[slot],
-                     m_hudprobe_cross_px[slot], text);
-        // The world tiles of the newest present, as the eye pixel their centre is
-        // drawn at before any depth shift (the same un-crop the pre-pass makes),
-        // and the crosshair region they may overlap.
-        HudTileProbe::Tile tiles[32]{};
-        const uint32_t tile_n = m_hudprobe.last_tiles(tiles, 32);
-        const float* map = m_hudprobe_map[slot];
-        std::string tile_text{};
-        for (uint32_t i = 0; i < tile_n; ++i) {
-            const float u = ((tiles[i].x + 0.5f) / (float)kHudMaskW - map[2]) / std::max(map[0], 1e-3f);
-            const float v = ((tiles[i].y + 0.5f) / (float)kHudMaskH - map[3]) / std::max(map[1], 1e-3f);
-            tile_text += fmt::format(" | {:.0f},{:.0f} m{:.2f} z{:.0f}", u * (float)m_eye_w, v * (float)m_eye_h, tiles[i].mask,
-                                     tiles[i].invz > 0.0f ? 1.0f / tiles[i].invz : 0.0f);
-        }
-        spdlog::info("[Flat3D][hud-tiles] eye={}x{} ui_scale={:.3f} crosshair=({:.0f},{:.0f}) r={:.0f}px tiles={}{}", m_eye_w,
-                     m_eye_h, map[4], 0.5f * (float)m_eye_w, map[5] * (float)m_eye_h, map[6] * (float)m_eye_w, tile_n,
-                     tile_text);
-        m_hudtrace_logged = std::chrono::steady_clock::now();
-    } else if (std::chrono::steady_clock::now() - m_hudtrace_logged >= std::chrono::seconds(10)) {
-        m_hudtrace_logged = std::chrono::steady_clock::now();
-        m_hudprobe.request_trace();
-    }
-
-    const auto now = std::chrono::steady_clock::now();
-    if (now - m_hudprobe_logged < std::chrono::seconds(5)) {
-        return;
-    }
-    m_hudprobe_logged = now;
-    if (!m_hudprobe.any()) {
-        return;
-    }
-
-    // Per-present averages: world / depth / flat tiles, nearest depth, how much
-    // the HUD under the world tiles changed; then what changed against the
-    // present before it.
-    const auto line = [](const HudTileProbe::Phase& p) {
-        const double n = p.n != 0 ? (double)p.n : 1.0;
-        const double c = p.compared != 0 ? (double)p.compared : 1.0;
-        return fmt::format("n={} world={:.1f} depth={:.1f} flat={:.1f} z={:.0f}uu ui_change={:.2f} "
-                           "vs_prev(mask={:.2f} toggled={:.2f} depth={:.2f} jumps={})",
-                           p.n, p.world / n, p.depth / n, p.flat / n, p.z_n != 0 ? p.z_sum / p.z_n : 0.0,
-                           p.ui_change / n, p.mask_changed / c, p.toggled / c, p.depth_changed / c, p.jumps);
-    };
-    const auto res = m_hudprobe.take(0);
-    const auto car = m_hudprobe.take(1);
-    spdlog::info("[Flat3D][hud-probe] resolve: {} | carry: {}", line(res), line(car));
 }
 
 bool Flat3DCompositorD3D12::snapshot_ui(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui_tex) {
@@ -1956,9 +1780,6 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         *out_ui_coverage = m_coverage_ema;
     }
 
-    // HUD tile probe: this slot's copy is a ring turn old and idle after the wait.
-    hudprobe_harvest(slot);
-
     auto* cmd = ctx.cmd_list.Get();
 
     // --- 1. Refresh eye cache from the double-wide --------------------------
@@ -2005,7 +1826,7 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
     ID3D12Resource* const ui_layer = present_only ? (m_ui_hold_valid ? m_hud_prev_ui.Get() : nullptr) : ui_tex;
     const auto ui = bind_ui_inputs(cmd, slot, ui_layer, menu_tex, scene_depth, params);
     if (!present_only) {
-        classify_hud(cmd, slot, ui_tex, scene_depth, params);
+        classify_hud(cmd, ui_tex, scene_depth, params);
         // Native frame generation: keep this UI for the present-only present
         // after it (mode 1's classification already made the same copy).
         if (framegen_ran && framegen->native) {
@@ -4271,8 +4092,6 @@ void Flat3DCompositorD3D12::reset() {
         m_depth_copied[i] = false;
         m_coverage_readback[i].Reset();
         m_coverage_copied[i] = false;
-        m_hudprobe_readback[i].Reset();
-        m_hudprobe_tag[i] = 0;
         m_anchor_cb[i].Reset(); // implicit unmap on release
         m_anchor_cb_ptr[i] = nullptr;
     }
@@ -4298,8 +4117,6 @@ void Flat3DCompositorD3D12::reset() {
     m_huddepth_rtv_heap.Reset();
     m_huddepth_srv_made = false;
     m_huddepth_anchor.reset();
-    m_hudprobe.gap();
-    m_hudprobe_disabled = false;
 
     destroy_leiasr();
 

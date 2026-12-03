@@ -213,7 +213,6 @@ private:
     // Which eye's depth buffer resolves the tile depth while the buffer
     // alternates eyes (AFR, Synced Sequential); see HudDepthEyeAnchor.
     HudDepthEyeAnchor m_huddepth_anchor{};
-    std::chrono::steady_clock::time_point m_huddepth_logged{}; // the paced [Flat3D][hud-depth] line
     uint32_t m_hud_classify_serial{0}; // one per composite
 
     // Repack pipeline.

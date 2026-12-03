@@ -354,11 +354,6 @@ void test_hud_anchor(Checker& c) {
             ok = ok && a.resolve_now(eyes[s % 4], s + 1, first) == (s % 4 == 0);
         }
         c.expect(ok, "swapping eye order resolves on the anchor eye's pair-first present only");
-
-        const auto st = a.take_stats();
-        c.expect(st.resolves == 10 && st.carries == 30 && st.inexact == 20, "the counters follow the cadence");
-        c.expect(st.inexact_resolves == 0 && st.eye_changes == 0, "no resolve that could flip the depth");
-        c.expect(a.take_stats().resolves == 0, "taking the counters clears them");
     }
     { // The same cadence joined on a pair's second present: the anchor moves to an exact one.
         HudDepthEyeAnchor a{};
