@@ -260,17 +260,23 @@ HRESULT WINAPI D3D11Hook::resize_buffers(
     // native size (pixel-exact output modes die under post-composite scaling).
     if (const auto fw = d3d11->m_forced_resize_w.load(), fh = d3d11->m_forced_resize_h.load();
         fw != 0 && fh != 0) {
-        // The engine's belief — Slate sizes its UI draw from this.
-        d3d11->m_engine_believed_w = width;
-        d3d11->m_engine_believed_h = height;
+        if (d3d11->is_ignored_resize_request(width, height)) {
+            // The step of UU3D's own resize bounce (ignore_resize_request_for):
+            // neither the engine's belief nor the game's resolution.
+            ++d3d11->m_ignored_resize_requests;
+        } else {
+            // The engine's belief — Slate sizes its UI draw from this.
+            d3d11->m_engine_believed_w = width;
+            d3d11->m_engine_believed_h = height;
 
-        // Preserve the request as the 3D render resolution — except within
-        // the suppress window after our own nudge/kick (games can re-apply
-        // OUR requested resolution multiple times, seconds apart; capturing
-        // those would silently jump the render resolution to native).
-        if (!d3d11->is_render_res_capture_suppressed()) {
-            d3d11->m_game_requested_w = width;
-            d3d11->m_game_requested_h = height;
+            // Preserve the request as the 3D render resolution — except within
+            // the suppress window after our own nudge/kick (games can re-apply
+            // OUR requested resolution multiple times, seconds apart; capturing
+            // those would silently jump the render resolution to native).
+            if (!d3d11->is_render_res_capture_suppressed()) {
+                d3d11->m_game_requested_w = width;
+                d3d11->m_game_requested_h = height;
+            }
         }
 
         // Pin in BOTH directions — see the D3D12 counterpart: UE's high-DPI

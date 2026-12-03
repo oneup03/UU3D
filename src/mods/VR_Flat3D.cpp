@@ -267,6 +267,24 @@ bool flat3d_install_clientrect_spoof() {
     return installed;
 }
 
+// --- Native output at rest ----------------------------------------------------
+// When the native-output machinery below last acted on the engine (a
+// borderless kick, a resolution nudge, a DPI re-flush or re-ask, the packed
+// spoof engaging or releasing) or saw the engine's size change. The D3D11 HDR
+// resize bounce (update_flat3d_params) only runs once this has been quiet for
+// a while, so it never lands in the middle of a resize the native output
+// started or is still watching. Present thread.
+struct Flat3DNativeActivity {
+    std::chrono::steady_clock::time_point last{};
+
+    void touch() { last = std::chrono::steady_clock::now(); }
+
+    bool quiet_for(std::chrono::steady_clock::duration d) const {
+        return std::chrono::steady_clock::now() - last > d;
+    }
+};
+Flat3DNativeActivity g_flat3d_native_activity{};
+
 // --- Packed-native engine re-read -------------------------------------------
 // The spoof only changes what the engine reads the NEXT time it asks. UE caches
 // its window size from GetClientRect when a WM_SIZE arrives
@@ -503,6 +521,7 @@ void flat3d_confine_cursor(HWND wnd, bool confine) {
 // Stop showing the engine a slice and let it read the real rect again.
 void flat3d_clientspoof_release() {
     if (g_flat3d_clientspoof_active.exchange(false, std::memory_order_acq_rel)) {
+        g_flat3d_native_activity.touch();
         g_pack_reread.active = false;
         flat3d_confine_cursor(g_flat3d_clientspoof_hwnd.load(std::memory_order_acquire), false);
         flat3d_post_size_reread(g_flat3d_clientspoof_hwnd.load(std::memory_order_acquire));
@@ -2599,6 +2618,12 @@ void VR::flat3d_note_engine_viewport_size(uint32_t w, uint32_t h) {
         return;
     }
 
+    // The step of the D3D11 HDR resize bounce (D3D11Hook::ignore_resize_request_for):
+    // a viewport the engine holds for a frame and gives back, not its own.
+    if (const auto& h11 = g_framework->get_d3d11_hook(); h11 != nullptr && h11->is_ignored_resize_request(w, h)) {
+        return;
+    }
+
     const auto refresh = [&](auto& hook) {
         // Only while the native hold pins the swapchain: outside it, the
         // belief stays what ResizeBuffers captured (zero in the VR runtimes).
@@ -2704,6 +2729,12 @@ void VR::update_flat3d_params() {
 
     const auto mode = (vrmod::flat3d::Flat3DOutputMode)m_flat3d_output_mode->value();
 
+    // The native output's window size and packing this present, for the D3D11
+    // HDR resize bounce (the HDR block below). 0 = no native output.
+    uint32_t native_win_w = 0;
+    uint32_t native_win_h = 0;
+    bool native_packed = false;
+
     // Katanga forces the game into a NORMAL WINDOW instead of the
     // borderless-fullscreen hold every other mode uses: the real 3D output
     // goes to the headset via the shared texture, so the game window is only a
@@ -2780,6 +2811,9 @@ void VR::update_flat3d_params() {
         const auto pack = vrmod::flat3d::native_pack_for(mode, swap_w, swap_h);
         m_flat3d_native_pack.store(pack.engaged, std::memory_order_release);
         const bool packed_native = pack.engaged;
+        native_win_w = win_w;
+        native_win_h = win_h;
+        native_packed = packed_native;
 
         // The swapchain/window stay at FULL native even when packed_native - the
         // display must be fully driven for real packed output. What packed_native
@@ -2803,6 +2837,7 @@ void VR::update_flat3d_params() {
                     g_flat3d_clientspoof_h_frac.load(std::memory_order_relaxed) != pack.h_frac;
 
                 if (reshaped) {
+                    g_flat3d_native_activity.touch();
                     flat3d_install_clientrect_spoof();
                     g_flat3d_clientspoof_w_frac.store(pack.w_frac, std::memory_order_relaxed);
                     g_flat3d_clientspoof_h_frac.store(pack.h_frac, std::memory_order_relaxed);
@@ -2854,6 +2889,7 @@ void VR::update_flat3d_params() {
             {
                 const auto real_dpi = flat3d_real_dpi_for_window(wnd);
                 g_flat3d_dpi_spoof_active.store(true, std::memory_order_release);
+                g_flat3d_native_activity.touch();
 
                 spdlog::info("[Flat3D] Native output: DPI spoof engaged (real {} dpi, reporting 96)", real_dpi);
 
@@ -2917,6 +2953,7 @@ void VR::update_flat3d_params() {
                 last_engine_w = cur_w;
                 last_engine_h = cur_h;
                 last_engine_size_change = std::chrono::steady_clock::now();
+                g_flat3d_native_activity.touch();
             }
 
             if (!packed_native && cur_w != 0 && (cur_w != swap_w || cur_h != swap_h)) {
@@ -2931,6 +2968,7 @@ void VR::update_flat3d_params() {
 
                     if (nudge_attempts < 6) {
                         ++nudge_attempts;
+                        g_flat3d_native_activity.touch();
 
                         const auto seed = [&](auto& hook) {
                             if (hook != nullptr) {
@@ -3098,6 +3136,7 @@ void VR::update_flat3d_params() {
                     if (now - last_compensate > std::chrono::seconds(4)) {
                         last_compensate = now;
                         ++compensate_attempts;
+                        g_flat3d_native_activity.touch();
 
                         if (g_flat3d_dpi_spoof_active.load(std::memory_order_acquire)) {
                             // The engine re-derived a scaled size while the
@@ -3180,6 +3219,7 @@ void VR::update_flat3d_params() {
 
                     if (now - last_kick > std::chrono::seconds(3)) {
                         last_kick = now;
+                        g_flat3d_native_activity.touch();
 
                         // Preserve the believed resolution as the 3D render
                         // resolution if a resize rewrite hasn't captured one,
@@ -3294,6 +3334,8 @@ void VR::update_flat3d_params() {
         // its re-arm count for the present path (hdr::pack_chain_request).
         static hdr::D3D11Route s_route{};
         static uint32_t s_route_rearms{0};
+        // Its resize bounce (hdr::D3D11ResizeBounce), re-armed with it.
+        static hdr::D3D11ResizeBounce s_bounce{};
         {
             const hdr::ForceKey key{flat3d_hdr_policy(), (int32_t)mode, (int32_t)m_rendering_method->value(),
                                     is_native_stereo_fix_enabled(), display_hdr_on};
@@ -3307,6 +3349,7 @@ void VR::update_flat3d_params() {
                 }
                 s_force.rearm();
                 s_route.rearm();
+                s_bounce.rearm();
                 ++s_route_rearms;
             }
         }
@@ -3670,6 +3713,125 @@ void VR::update_flat3d_params() {
 
             default:
                 break;
+            }
+
+            // Step 1 needs a viewport resize, and borderless under the native
+            // output hold none comes (hdr::D3D11ResizeBounce): once the 10-bit
+            // request is written, the chain still 8-bit and the native output
+            // at rest, the engine is shown a WM_SIZE kStepRows short and then
+            // the real size again. Slate resizes its backbuffer to the size a
+            // WM_SIZE carries (OnSizeChanged -> RequestResize), and the D3D11
+            // viewport takes r.DefaultBackBufferPixelFormat with it. The
+            // forced resize keeps the swap chain at native throughout, the
+            // window never moves, and the hooks keep the step out of the
+            // engine's belief and the game's resolution
+            // (D3D11Hook::ignore_resize_request_for); the restore is the real
+            // size, registered like the nudges (suppress_render_res_capture_for).
+            // Under the packed-native spoof the engine lays its slice out from
+            // GetClientRect, which still shows it the slice: the bounce moves
+            // only the backbuffer, and ends on what the packed re-read posted.
+            {
+                static HWND s_bounce_wnd{nullptr};
+                static uint32_t s_bounce_seen{0}; // the hook's ignored-request count at the shrink
+
+                auto& h11 = g_framework->get_d3d11_hook();
+                const auto wnd = g_framework->get_window();
+                uint32_t client_w = 0;
+                uint32_t client_h = 0;
+
+                // Waiting for the 10-bit chain: engaged, not refused, 8-bit, flip-model.
+                const bool route_waits = o.engaged && !s_route.refused() && !o.backbuffer_10bit && !bb_blt_model;
+
+                // The 10-bit request is written: the stereo target is 10-bit
+                // (committed together with r.DefaultBackBufferPixelFormat, right
+                // before its allocation) and the engine has that variable.
+                const auto request_written = [&]() {
+                    if (m_fake_stereo_hook == nullptr || !m_fake_stereo_hook->has_pixel_format_cvar()) {
+                        return false;
+                    }
+                    const auto target = m_fake_stereo_hook->get_render_target_manager()->get_render_target();
+                    auto* texture = target != nullptr ? (ID3D11Texture2D*)target->get_native_resource() : nullptr;
+                    if (texture == nullptr) {
+                        return false;
+                    }
+                    D3D11_TEXTURE2D_DESC desc{};
+                    texture->GetDesc(&desc);
+                    return vrmod::flat3d::backbuffer_kind_of(desc.Format) == hdr::BackBufferKind::TenBit;
+                };
+
+                // The native output at rest: the swap chain pinned, nothing of
+                // its own done and the engine's size unchanged for 3 s, no
+                // packed re-read pending, the window at the held size, and the
+                // engine's viewport the window's (packed: the spoof showing it
+                // its slice) - so the restore's real size is where it is now.
+                const auto at_rest = [&]() {
+                    if (h11 == nullptr || h11->get_forced_resize_width() == 0 || wnd == nullptr || IsIconic(wnd) ||
+                        native_win_w == 0 || g_pack_reread.active ||
+                        !g_flat3d_native_activity.quiet_for(std::chrono::seconds(3))) {
+                        return false;
+                    }
+                    RECT rc{};
+                    if (!flat3d_real_client_rect(wnd, &rc)) {
+                        return false;
+                    }
+                    client_w = (uint32_t)(rc.right - rc.left);
+                    client_h = (uint32_t)(rc.bottom - rc.top);
+                    if (client_w != native_win_w || client_h != native_win_h ||
+                        client_h <= 64 + hdr::D3D11ResizeBounce::kStepRows) {
+                        return false;
+                    }
+                    const auto rt = g_framework->get_rt_size();
+                    const bool believed = h11->get_engine_believed_width() != 0;
+                    const uint32_t engine_w = believed ? h11->get_engine_believed_width() : (uint32_t)rt.x;
+                    const uint32_t engine_h = believed ? h11->get_engine_believed_height() : (uint32_t)rt.y;
+                    if (engine_w == client_w && engine_h == client_h) {
+                        return !native_packed || (g_flat3d_clientspoof_active.load(std::memory_order_acquire) &&
+                                                  g_flat3d_clientspoof_hwnd.load(std::memory_order_acquire) == wnd);
+                    }
+                    if (!native_packed || !g_flat3d_clientspoof_active.load(std::memory_order_acquire) ||
+                        g_flat3d_clientspoof_hwnd.load(std::memory_order_acquire) != wnd) {
+                        return false;
+                    }
+                    // Packed: the belief may be the slice the engine lays out (refreshed from its viewport).
+                    RECT slice{0, 0, (LONG)client_w, (LONG)client_h};
+                    flat3d_slice_rect(&slice);
+                    return engine_w == (uint32_t)slice.right && engine_h == (uint32_t)slice.bottom;
+                };
+
+                hdr::D3D11BounceObservation bo{};
+                bo.wanted = route_waits && request_written() && at_rest();
+                bo.step_taken = o.backbuffer_10bit ||
+                                (h11 != nullptr && h11->get_ignored_resize_requests() != s_bounce_seen);
+                bo.now_ms = now_ms;
+
+                switch (s_bounce.step(bo)) {
+                case hdr::D3D11BounceAction::Shrink: {
+                    const uint32_t step_h = client_h - hdr::D3D11ResizeBounce::kStepRows;
+
+                    // The hooks first: the engine may take the step before PostMessage returns.
+                    h11->suppress_render_res_capture_for(15000); // as long as a nudge's: never shortens one
+                    h11->ignore_resize_request_for(client_w, step_h, hdr::D3D11ResizeBounce::kStepWindowMs);
+                    s_bounce_seen = h11->get_ignored_resize_requests();
+                    s_bounce_wnd = wnd;
+
+                    spdlog::info("[Flat3D][hdr] Force HDR On (DX11): the swap chain is still DXGI {} - resizing the "
+                                 "engine's viewport to {}x{} and back to {}x{} so it recreates its buffers in 10 bits "
+                                 "(bounce {} of {}{})",
+                                 (uint32_t)bb_fmt, client_w, step_h, client_w, client_h, s_bounce.bounces(),
+                                 hdr::D3D11ResizeBounce::kMaxBounces, native_packed ? ", packed slice untouched" : "");
+
+                    PostMessageW(wnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client_w, step_h));
+                    break;
+                }
+
+                case hdr::D3D11BounceAction::Restore:
+                    flat3d_post_size_reread(s_bounce_wnd);
+                    s_bounce_wnd = nullptr;
+                    break;
+
+                default:
+                    break;
+                }
             }
 
             m_flat3d_hdr_d3d11_request.store(hdr::pack_chain_request(s_route.color_space_wanted(), s_route_rearms),

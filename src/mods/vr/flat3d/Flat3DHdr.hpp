@@ -905,7 +905,8 @@ inline float engine_min_luminance_log10(float display_min_nits) {
 // drives the pieces itself, each only once the one before holds:
 //   1. the decision asks for the 10-bit stereo target (ForceOnD3D11Switching),
 //      which writes r.DefaultBackBufferPixelFormat 4; the engine recreates its
-//      swap chain in that format on its own (at its next viewport resize),
+//      swap chain in that format at its next viewport resize, which UU3D
+//      provokes when none comes (D3D11ResizeBounce),
 //   2. on that 10-bit flip-model chain the D3D11 present path sets the HDR10
 //      color space, after CheckColorSpaceSupport (ChainColorSpace),
 //   3. then the tonemapper: r.HDR.Display.OutputDevice 3 / 4 and ColorGamut
@@ -1113,6 +1114,102 @@ private:
     int64_t m_released_ms{-1};      // the last release (its restore may not show in the poll yet)
 };
 
+// Step 1 of the route needs a viewport RESIZE: UE4's D3D11 viewport reads
+// r.DefaultBackBufferPixelFormat only when it recreates its swap chain buffers,
+// and it does that only when its size (or fullscreen flag) changes - a
+// same-size request does nothing. Borderless under the native output hold
+// nothing resizes on its own (The Pathless sat on DXGI 87 for the whole wait),
+// so UU3D provokes it: a "bounce". The engine resizes its backbuffer to the
+// size a WM_SIZE carries, so VR_Flat3D.cpp posts one kStepRows short (the
+// step: the swap chain stays pinned at native, the window never moves, the
+// hooks keep the step out of the engine's belief and the game's resolution),
+// then the real size again (the restore) - two resizes, nothing persisted, no
+// setting touched. At most kMaxBounces per re-arm (D3D11Route::rearm re-arms
+// both), kIntervalMs apart; then the route's own kBackbufferWaitMs give-up
+// applies. Leaving the route needs none: a 10-bit SDR chain is fine.
+struct D3D11BounceObservation {
+    // A bounce may start: the route is engaged (not refused) on an 8-bit
+    // flip-model chain, the 10-bit request is written (the stereo target is
+    // 10-bit and the engine has the console variable) and the native output is
+    // at rest, with the engine's viewport at the window's size (VR_Flat3D.cpp).
+    bool wanted{false};
+    // The engine took the step: the swap chain hook saw the step's resize
+    // request since the shrink, or the chain is 10-bit now.
+    bool step_taken{false};
+    int64_t now_ms{0};
+};
+
+enum class D3D11BounceAction : uint8_t {
+    None,
+    Shrink,  // arm the hooks for the step size, then post the WM_SIZE kStepRows short
+    Restore, // post the real size (flat3d_post_size_reread); follows every Shrink
+};
+
+class D3D11ResizeBounce {
+public:
+    static constexpr uint32_t kMaxBounces = 2;
+    static constexpr int64_t kSettleMs = 1000;      // wanted this long first: the engine had a moment with the request
+    static constexpr int64_t kIntervalMs = 4000;    // from a restore to the next shrink
+    static constexpr int64_t kRestoreAfterMs = 500; // the restore at the latest, the step taken or not
+    static constexpr int64_t kStepWindowMs = 3000;  // how long the hooks treat the step size as UU3D's
+    static constexpr uint32_t kStepRows = 2;        // the step: this many rows short (even sizes stay even)
+
+    // Once per present. A shrink is always followed by its restore - whatever
+    // the route, the policy or a re-arm did in between - as soon as the engine
+    // took the step, at the latest kRestoreAfterMs after it. A restore that
+    // goes out before the engine took the step (a stalled game thread) is
+    // harmless: both sizes then reach the engine in one pump and it ends where
+    // it was; the next bounce tries again.
+    constexpr D3D11BounceAction step(const D3D11BounceObservation& o) {
+        if (m_shrunk_ms >= 0) {
+            if (o.step_taken || o.now_ms - m_shrunk_ms >= kRestoreAfterMs) {
+                m_shrunk_ms = -1;
+                m_restored_ms = o.now_ms;
+                return D3D11BounceAction::Restore;
+            }
+            return D3D11BounceAction::None;
+        }
+
+        if (!o.wanted) {
+            m_wanted_since_ms = -1;
+            return D3D11BounceAction::None;
+        }
+        if (m_wanted_since_ms < 0) {
+            m_wanted_since_ms = o.now_ms;
+        }
+        if (m_bounces >= kMaxBounces || o.now_ms - m_wanted_since_ms < kSettleMs ||
+            (m_restored_ms >= 0 && o.now_ms - m_restored_ms < kIntervalMs)) {
+            return D3D11BounceAction::None;
+        }
+
+        ++m_bounces;
+        m_shrunk_ms = o.now_ms;
+        return D3D11BounceAction::Shrink;
+    }
+
+    // With the route (D3D11Route::rearm): the budget starts over. A restore
+    // still pending stays pending, and the interval from the last restore holds.
+    constexpr void rearm() {
+        m_bounces = 0;
+        m_wanted_since_ms = -1;
+    }
+
+    constexpr uint32_t bounces() const { return m_bounces; }
+    constexpr bool restore_pending() const { return m_shrunk_ms >= 0; }
+
+private:
+    uint32_t m_bounces{0};
+    int64_t m_wanted_since_ms{-1};
+    int64_t m_shrunk_ms{-1};   // the pending shrink (its restore not posted yet)
+    int64_t m_restored_ms{-1}; // the last restore
+};
+
+// Both bounces fit in the route's wait for the 10-bit chain.
+static_assert(D3D11ResizeBounce::kSettleMs +
+                  D3D11ResizeBounce::kMaxBounces *
+                      (D3D11ResizeBounce::kRestoreAfterMs + D3D11ResizeBounce::kIntervalMs) <
+              D3D11Route::kBackbufferWaitMs);
+
 // The color space UU3D sets on the game's D3D11 swap chain (the D3D11 present
 // path, once per present). A chain is its swap chain, its buffer 0, the
 // buffers' size and format and the present path's count of buffer recreations
@@ -1295,6 +1392,14 @@ constexpr const char* tag(D3D11RouteAction a) {
     case D3D11RouteAction::SetTonemapper: return "set-tonemapper";
     case D3D11RouteAction::Release: return "release";
     case D3D11RouteAction::GiveUp: return "give-up";
+    default: return "none";
+    }
+}
+
+constexpr const char* tag(D3D11BounceAction a) {
+    switch (a) {
+    case D3D11BounceAction::Shrink: return "shrink";
+    case D3D11BounceAction::Restore: return "restore";
     default: return "none";
     }
 }
