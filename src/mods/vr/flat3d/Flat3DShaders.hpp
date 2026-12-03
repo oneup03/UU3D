@@ -254,6 +254,11 @@ struct Flat3DFrameParams {
     // presenting frame + push-side FIFO overflow clears. Monotonic; a change
     // between two pairs means the record chain between them broke.
     uint32_t afr_pair_drop_serial{0};
+    // The UI of this present is one world tick AHEAD of the scene depth: the
+    // pair's forced second draw under Synchronized Sequential + Skip Draw (the
+    // world ticks after that draw, before Slate paints). Only the HUD tile-depth
+    // pre-pass reads it (HudDepthEyeAnchor); false = same state, or not known.
+    bool hud_ui_ahead_of_depth{false};
     bool native_stereo_layout{false}; // native-stereo-fix: sample left half
     // Which eye the bound scene depth is when the caller knows better than the
     // layout rule in sampled_eye_dir (+1 = left, -1 = right, 0 = derive). Only the
@@ -705,58 +710,105 @@ static_assert(sizeof(HudDepthConstants) == 16 * sizeof(uint32_t), "hud depth con
 // marker up to ~this many tiles of radius (8-neighbourhood per pass).
 constexpr uint32_t kHudDepthDiffusePasses = 6;
 
-// Which eye's depth buffer the tile-depth pre-pass resolves from (mode 1).
+// Which presents the tile-depth pre-pass resolves on (mode 1).
 //
-// In the one-eye-per-present methods (Alternating/AFR, Synchronized Sequential)
-// the scene-depth buffer belongs to the left eye on one present and the right
-// eye on the next. The lateral eye correction in resolve_invz is exact on a
-// flat surface, but a tile beside a depth EDGE resolves to the near surface in
-// one eye's buffer and to the far one in the other's (the edge sits half the
-// disparity difference to either side). Resolving every present therefore
-// flips a marker near an edge between two depths at the present rate - seen as
-// a doubled icon once frame generation re-draws the HUD on both eyes every
-// present.
+// EYE. In the one-eye-per-present methods (Alternating/AFR, Synchronized
+// Sequential) the scene-depth buffer belongs to the left eye on one present and
+// the right eye on the next. The lateral eye correction in resolve_invz is
+// exact on a flat surface, but a tile beside a depth EDGE resolves to the near
+// surface in one eye's buffer and to the far one in the other's (the edge sits
+// half the disparity difference to either side). Resolving every present
+// therefore flips a marker near an edge between two depths at the present rate
+// - seen as a doubled icon once frame generation re-draws the HUD on both eyes
+// every present.
 //
-// So the first eye seen is the ANCHOR: its presents resolve, the other eye's
-// presents CARRY the last resolved tile depth (the diffuse passes re-flood it
+// PHASE. Synchronized Sequential with the Skip Draw method draws the pair's
+// second eye at the start of the next engine tick and then lets the world tick:
+// on that present the UI already shows the NEXT world state while the depth
+// buffer still holds the pair's. A resolve there reads the depth one tick of
+// camera motion beside the marker; a resolve on the pair's first present reads
+// it exactly under it. The eye order swaps every pair in some titles (Hogwarts:
+// L R, R L, L R ...), so "the anchor eye's presents" alternate between the two
+// phases and a marker near an edge flips between two depths while the camera
+// moves. `exact` = this present's UI and depth are the same world state.
+//
+// So the first eye seen is the ANCHOR: its exact presents resolve, every other
+// present CARRIES the last resolved tile depth (the diffuse passes re-flood it
 // under the current mask, so a moving marker keeps its depth; a tile nothing
 // reaches is resolved fresh as a fallback). A buffer that is always the same
-// eye (Native Stereo, Native Stereo Fix, double-wide depth) resolves every
-// present exactly as before. D3D-free: tests/Flat3DDepthShapeTests.cpp.
+// eye and state (Native Stereo, Native Stereo Fix, double-wide depth) resolves
+// every present exactly as before. D3D-free: tests/Flat3DDepthShapeTests.cpp.
 struct HudDepthEyeAnchor {
-    // Consecutive carries before the other eye becomes the anchor (a cadence
-    // that stopped alternating must not freeze the depth).
-    static constexpr uint32_t kMaxCarry = 2;
+    // Consecutive carries before a present resolves whatever it is (a cadence
+    // that stopped alternating must not freeze the depth). Three covers the
+    // longest regular wait: with eye order L R, R L and only the pair's first
+    // present exact, the anchor eye's exact present is every fourth one.
+    static constexpr uint32_t kMaxCarry = 3;
 
     // One call per pre-pass. sampled_dir: the eye of this present's depth
     // buffer (+1 left, -1 right). serial: advances by one on every present the
     // HUD is classified on, whether or not the pre-pass runs, so a gap is
-    // visible. true = resolve from this buffer, false = carry.
-    bool resolve_now(float sampled_dir, uint32_t serial) {
+    // visible. exact: the UI was drawn for the world state the depth buffer
+    // holds. true = resolve from this buffer, false = carry.
+    bool resolve_now(float sampled_dir, uint32_t serial, bool exact = true) {
         const bool continuous = m_valid && serial - m_serial == 1;
         m_serial = serial;
 
-        if (continuous && sampled_dir != m_dir && m_carried < kMaxCarry) {
+        // An anchor taken on an inexact present (the first one seen, or a forced
+        // resolve) moves to the first exact present, whichever eye that is.
+        const bool better_anchor = exact && !m_exact;
+
+        m_stats.inexact += exact ? 0u : 1u;
+
+        if (continuous && !better_anchor && (sampled_dir != m_dir || !exact) && m_carried < kMaxCarry) {
             ++m_carried;
+            ++m_stats.carries;
             return false;
         }
 
+        ++m_stats.resolves;
+        m_stats.inexact_resolves += exact ? 0u : 1u;
+        m_stats.eye_changes += (m_valid && sampled_dir != m_dir) ? 1u : 0u;
+
         m_valid = true;
         m_dir = sampled_dir;
+        m_exact = exact;
         m_carried = 0;
         return true;
     }
 
+    // What the pre-pass did since the last call (the paced [Flat3D][hud-depth]
+    // log line). A steady marker depth needs inexact_resolves and eye_changes
+    // at zero; either one counting up is a depth that can flip between two values.
+    struct Stats {
+        uint32_t resolves{0};
+        uint32_t carries{0};
+        uint32_t inexact{0};          // presents whose UI was ahead of the depth
+        uint32_t inexact_resolves{0}; // of those, the ones that resolved anyway
+        uint32_t eye_changes{0};      // resolves from the other eye than the resolve before
+    };
+
+    Stats take_stats() {
+        const Stats s = m_stats;
+        m_stats = {};
+        return s;
+    }
+
+    bool anchor_is_left() const { return m_dir > 0.0f; }
+
     void reset() {
         m_valid = false;
+        m_exact = true;
         m_carried = 0;
     }
 
 private:
     bool m_valid{false};
+    bool m_exact{true}; // the anchor was taken on an exact present
     float m_dir{1.0f};
     uint32_t m_serial{0};
     uint32_t m_carried{0};
+    Stats m_stats{};
 };
 
 // Fullscreen-triangle VS + repack PS. Compiled at runtime with D3DCompile
