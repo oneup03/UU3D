@@ -1119,12 +1119,12 @@ private:
 // and it does that only when its size (or fullscreen flag) changes - a
 // same-size request does nothing. Borderless under the native output hold
 // nothing resizes on its own (The Pathless sat on DXGI 87 for the whole wait),
-// so UU3D provokes it: a "bounce". The engine resizes its backbuffer to the
-// size a WM_SIZE carries, so VR_Flat3D.cpp posts one kStepRows short (the
-// step: the swap chain stays pinned at native, the window never moves, the
+// so UU3D provokes it: a "bounce". VR_Flat3D.cpp makes the game window
+// kStepRows shorter (the step: the swap chain stays pinned at native, the
 // hooks keep the step out of the engine's belief and the game's resolution),
-// then the real size again (the restore) - two resizes, nothing persisted, no
-// setting touched. At most kMaxBounces per re-arm (D3D11Route::rearm re-arms
+// then its real size again (the restore) - two resizes, nothing persisted, no
+// setting touched. A real window resize, because a posted WM_SIZE that only
+// carried another size was ignored (The Pathless, UE 4.25). At most kMaxBounces per re-arm (D3D11Route::rearm re-arms
 // both), kIntervalMs apart; then the route's own kBackbufferWaitMs give-up
 // applies. Leaving the route needs none: a 10-bit SDR chain is fine.
 struct D3D11BounceObservation {
@@ -1141,8 +1141,8 @@ struct D3D11BounceObservation {
 
 enum class D3D11BounceAction : uint8_t {
     None,
-    Shrink,  // arm the hooks for the step size, then post the WM_SIZE kStepRows short
-    Restore, // post the real size (flat3d_post_size_reread); follows every Shrink
+    Shrink,  // arm the hooks for the step size, then make the window kStepRows shorter
+    Restore, // the window's real size again; follows every Shrink
 };
 
 class D3D11ResizeBounce {

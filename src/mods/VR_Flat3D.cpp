@@ -285,6 +285,11 @@ struct Flat3DNativeActivity {
 };
 Flat3DNativeActivity g_flat3d_native_activity{};
 
+// The D3D11 HDR resize bounce has the game window two rows short right now
+// (its restore not sent yet): the borderless kick must not answer that as a
+// wrong window size. Present thread.
+bool g_flat3d_hdr_bounce_stepped = false;
+
 // --- Packed-native engine re-read -------------------------------------------
 // The spoof only changes what the engine reads the NEXT time it asks. UE caches
 // its window size from GetClientRect when a WM_SIZE arrives
@@ -3213,7 +3218,7 @@ void VR::update_flat3d_params() {
                 // DPI-multiplied believed resolution (e.g. 5760x3240 on a 150%
                 // display) — an OVERSIZED window stretches the native swapchain
                 // (only the top-left crop visible) just as a small one crops UI.
-                if (client_w != win_w || client_h != win_h || framed) {
+                if ((client_w != win_w || client_h != win_h || framed) && !g_flat3d_hdr_bounce_stepped) {
                     static std::chrono::steady_clock::time_point last_kick{};
                     const auto now = std::chrono::steady_clock::now();
 
@@ -3718,20 +3723,22 @@ void VR::update_flat3d_params() {
             // Step 1 needs a viewport resize, and borderless under the native
             // output hold none comes (hdr::D3D11ResizeBounce): once the 10-bit
             // request is written, the chain still 8-bit and the native output
-            // at rest, the engine is shown a WM_SIZE kStepRows short and then
-            // the real size again. Slate resizes its backbuffer to the size a
-            // WM_SIZE carries (OnSizeChanged -> RequestResize), and the D3D11
-            // viewport takes r.DefaultBackBufferPixelFormat with it. The
-            // forced resize keeps the swap chain at native throughout, the
-            // window never moves, and the hooks keep the step out of the
-            // engine's belief and the game's resolution
-            // (D3D11Hook::ignore_resize_request_for); the restore is the real
-            // size, registered like the nudges (suppress_render_res_capture_for).
-            // Under the packed-native spoof the engine lays its slice out from
-            // GetClientRect, which still shows it the slice: the bounce moves
-            // only the backbuffer, and ends on what the packed re-read posted.
+            // at rest, the game WINDOW is made kStepRows shorter and then its
+            // real size again, on the game thread under the window hold's
+            // bypass, like the borderless kick. A real window resize is the
+            // one thing this is known to follow: The Pathless went from DXGI
+            // 24 to 87 on the kick at injection, and ignored a posted WM_SIZE
+            // that only carried another size. The forced resize keeps the
+            // swap chain at native throughout, and the hooks keep the step out
+            // of the engine's belief and the game's resolution
+            // (D3D11Hook::ignore_resize_request_for); the restore is registered
+            // like the nudges (suppress_render_res_capture_for). Not under the
+            // packed-native spoof: the engine reads a slice of the window
+            // there, so the step's size is not the one the hooks are told.
             {
                 static HWND s_bounce_wnd{nullptr};
+                static uint32_t s_bounce_w{0}; // the window's size before the step
+                static uint32_t s_bounce_h{0};
                 static uint32_t s_bounce_seen{0}; // the hook's ignored-request count at the shrink
 
                 auto& h11 = g_framework->get_d3d11_hook();
@@ -3799,7 +3806,7 @@ void VR::update_flat3d_params() {
                 };
 
                 hdr::D3D11BounceObservation bo{};
-                bo.wanted = route_waits && request_written() && at_rest();
+                bo.wanted = route_waits && !native_packed && request_written() && at_rest();
                 bo.step_taken = o.backbuffer_10bit ||
                                 (h11 != nullptr && h11->get_ignored_resize_requests() != s_bounce_seen);
                 bo.now_ms = now_ms;
@@ -3808,25 +3815,36 @@ void VR::update_flat3d_params() {
                 case hdr::D3D11BounceAction::Shrink: {
                     const uint32_t step_h = client_h - hdr::D3D11ResizeBounce::kStepRows;
 
-                    // The hooks first: the engine may take the step before PostMessage returns.
+                    // The hooks first: the engine may take the step within the same tick.
                     h11->suppress_render_res_capture_for(15000); // as long as a nudge's: never shortens one
                     h11->ignore_resize_request_for(client_w, step_h, hdr::D3D11ResizeBounce::kStepWindowMs);
                     s_bounce_seen = h11->get_ignored_resize_requests();
                     s_bounce_wnd = wnd;
+                    s_bounce_w = client_w;
+                    s_bounce_h = client_h;
+                    g_flat3d_hdr_bounce_stepped = true;
 
                     spdlog::info("[Flat3D][hdr] Force HDR On (DX11): the swap chain is still DXGI {} - resizing the "
-                                 "engine's viewport to {}x{} and back to {}x{} so it recreates its buffers in 10 bits "
-                                 "(bounce {} of {}{})",
+                                 "game window to {}x{} and back to {}x{} so the engine recreates its buffers in 10 "
+                                 "bits (bounce {} of {})",
                                  (uint32_t)bb_fmt, client_w, step_h, client_w, client_h, s_bounce.bounces(),
-                                 hdr::D3D11ResizeBounce::kMaxBounces, native_packed ? ", packed slice untouched" : "");
+                                 hdr::D3D11ResizeBounce::kMaxBounces);
 
-                    PostMessageW(wnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client_w, step_h));
+                    // The window's own (game) thread, ours and never held - as the borderless kick.
+                    GameThreadWorker::get().enqueue([wnd, w = client_w, h = step_h]() {
+                        Flat3DWindowHoldBypass bypass{};
+                        SetWindowPos(wnd, nullptr, 0, 0, (int)w, (int)h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    });
                     break;
                 }
 
                 case hdr::D3D11BounceAction::Restore:
-                    flat3d_post_size_reread(s_bounce_wnd);
+                    GameThreadWorker::get().enqueue([wnd = s_bounce_wnd, w = s_bounce_w, h = s_bounce_h]() {
+                        Flat3DWindowHoldBypass bypass{};
+                        SetWindowPos(wnd, nullptr, 0, 0, (int)w, (int)h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    });
                     s_bounce_wnd = nullptr;
+                    g_flat3d_hdr_bounce_stepped = false;
                     break;
 
                 default:
