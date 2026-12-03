@@ -192,7 +192,13 @@ Anaglyph, Katanga or LeiaSR); the line under it shows what is in effect. The
 brightness of the HUD, the UU3D menu and the cursor on an HDR picture follows the
 Windows SDR content brightness (**HUD Brightness: Auto**, on by default); with it
 off, **HDR Paper White (nits)** sets it. A config that had **Force SDR Output**
-off starts on *Follow the Game*.
+off starts on *Follow the Game*. *Force HDR On (experimental)* also switches
+Unreal's own HDR output on in a game that has it off or has no HDR option (DX12,
+or DX11 in UE5; Windows HDR must be on for the display). It gives up after three
+tries if the game stays SDR, and switching to another option hands the game its
+HDR setting back. **Use Windows HDR Calibration** (on by default) gives the
+engine the display's calibrated peak and black level (UE4: the nearer of its
+1000 and 2000 nit tone curves).
 
 **Hold Window Size** — keeps the game window pinned borderless at the display's
 native rect: the game's own resize and move calls are rewritten to it instead of

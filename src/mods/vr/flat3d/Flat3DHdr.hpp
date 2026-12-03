@@ -2,7 +2,8 @@
 
 // HDR policy of the 3D Display runtime: which encoding the stereo picture is
 // carried in from the engine to the output, and whether the engine's own HDR
-// output has to be switched off; the compositors' eye / output encodings. D3D-free
+// output has to be switched off (or, under Force HDR On, on); the compositors'
+// eye / output encodings. D3D-free
 // and Windows-free, so the whole decision table is unit-tested
 // (tests/Flat3DHdrTests.cpp).
 //
@@ -13,6 +14,7 @@
 // at injection: the game's HDR setting, the option and the output mode can all
 // change while the game runs.
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 
@@ -24,7 +26,8 @@ namespace vrmod::flat3d::hdr {
 enum class Policy : int32_t {
     ForceSDR = 0,   // switch the engine's HDR output off (the default, and the behaviour before this option)
     FollowGame = 1, // pass the game's own HDR through where the output can carry it
-    ForceOn = 2,    // switch Unreal's HDR on: not implemented yet, resolves like FollowGame (the menu does not offer it)
+    ForceOn = 2,    // FollowGame, and switch Unreal's own HDR output on where the game left it off
+                    // (D3D12, and UE5 on D3D11; ForceAttempts, ForcedState)
 };
 
 // How the picture's values are encoded (the engine's tonemapper output).
@@ -219,6 +222,10 @@ struct Inputs {
     bool extreme_compat{false};         // the eyes are the real backbuffer (no stereo target of ours)
     bool capture_must_stay_8bit{false}; // a title whose stereo capture target is BGRA8-only
     bool eye_format_failed{false};      // the HDR stereo target could not be created (set by the allocation hooks)
+    // Force HDR On only (the other policies never read these):
+    bool display_hdr_known{false}; // the game window's display was read (Flat3DDisplayHdr)
+    bool display_hdr_on{false};    // Windows HDR is on for that display
+    bool force_refused{false};     // ForceAttempts gave up on this setup
 };
 
 // Why the target is what it is. Every value has a status line (status_text).
@@ -228,13 +235,18 @@ enum class Reason : uint8_t {
     EngineUnknown,           // the engine's HDR cvars were not read (yet)
     EngineSDR,               // the game is not outputting HDR
     EngineDeviceUnsupported, // HDR on, but an output device we cannot carry (linear / capture outputs)
-    ForceOnNotImplemented,   // Force HDR On with the game in SDR
     OutputAnaglyph,
     OutputLeiaSR,
     OutputExternal,
     ApiUnsupported,          // D3D11 before UE5: the engine's HDR needs exclusive fullscreen there
     Capture8Bit,
     EyeFormatFailed,
+    // Force HDR On with the game in SDR:
+    ForceOnSwitching,        // nothing in the way: UU3D is switching the engine's HDR on (ForceAttempts)
+    ForceOnRefused,          // ForceAttempts gave up: the engine stayed SDR
+    ForceOnWindowsHdrOff,    // Windows HDR is off for the game window's display
+    ForceOnDisplayUnknown,   // the display has not been read yet
+    ForceOnApiUnsupported,   // D3D11 before UE5 (its HDR needs exclusive fullscreen; a later route)
     Count,
 };
 
@@ -261,6 +273,30 @@ constexpr Decision sdr(Reason reason, bool force_engine_sdr) {
     d.force_engine_sdr = force_engine_sdr;
     return d;
 }
+
+// Force HDR On with the game in SDR: the first thing in the way of switching
+// the engine's HDR on, else the state of the attempts. The game is in SDR, so
+// nothing is forced off; and nothing is forced on where FollowGame would not
+// carry the result (the API, an 8-bit-only capture, a failed HDR stereo target)
+// or where the engine cannot engage (Windows HDR off for the display).
+constexpr Decision force_on_while_sdr(const Inputs& in) {
+    if (!in.d3d12 && !in.ue5) {
+        return sdr(Reason::ForceOnApiUnsupported, false);
+    }
+    if (in.capture_must_stay_8bit) {
+        return sdr(Reason::Capture8Bit, false);
+    }
+    if (in.eye_format_failed) {
+        return sdr(Reason::EyeFormatFailed, false);
+    }
+    if (!in.display_hdr_known) {
+        return sdr(Reason::ForceOnDisplayUnknown, false);
+    }
+    if (!in.display_hdr_on) {
+        return sdr(Reason::ForceOnWindowsHdrOff, false);
+    }
+    return sdr(in.force_refused ? Reason::ForceOnRefused : Reason::ForceOnSwitching, false);
+}
 } // namespace detail
 
 // HDR only when the option allows it, the engine outputs an encoding we carry,
@@ -269,6 +305,9 @@ constexpr Decision sdr(Reason reason, bool force_engine_sdr) {
 // status line. Output kinds come before the engine state so that Katanga /
 // anaglyph keep forcing SDR (as Katanga always did) even while the engine state
 // is unknown and only the swapchain says HDR.
+// Force HDR On differs from Follow the Game only while the game is in SDR
+// (force_on_while_sdr); once the engine reports HDR - its own or switched on by
+// UU3D - the two decide alike.
 constexpr Decision decide(const Inputs& in) {
     using detail::sdr;
 
@@ -288,7 +327,7 @@ constexpr Decision decide(const Inputs& in) {
         return sdr(Reason::EngineUnknown, false);
     }
     if (!in.engine.enabled || is_sdr_output_device(in.engine.output_device)) {
-        return sdr(in.policy == Policy::ForceOn ? Reason::ForceOnNotImplemented : Reason::EngineSDR, false);
+        return in.policy == Policy::ForceOn ? detail::force_on_while_sdr(in) : sdr(Reason::EngineSDR, false);
     }
 
     const auto encoding = encoding_of(in.engine);
@@ -463,7 +502,7 @@ struct RetryKey {
     constexpr bool operator==(const RetryKey&) const = default;
 };
 
-enum class RetryCause : uint8_t { None, Policy, OutputMode, RenderingMethod, EngineHdrOn };
+enum class RetryCause : uint8_t { None, Policy, OutputMode, RenderingMethod, EngineHdrOn, DisplayHdrOn };
 
 // Why `now` deserves another attempt after `before`. The engine's HDR only
 // counts when it goes from off to on. EngineHdrOn is the one cause the game
@@ -493,8 +532,258 @@ constexpr const char* retry_text(RetryCause c) {
     case RetryCause::OutputMode: return "output mode changed";
     case RetryCause::RenderingMethod: return "rendering method changed";
     case RetryCause::EngineHdrOn: return "the game's HDR was switched on";
+    case RetryCause::DisplayHdrOn: return "Windows HDR was switched on";
     default: return "";
     }
+}
+
+// --- Force HDR On -------------------------------------------------------------------
+// Policy::ForceOn switches Unreal's own HDR output on where the game left it off:
+// r.HDR.EnableHDROutput 1 (the engine then recreates its swapchain as HDR10 on
+// D3D12, and on UE5 D3D11), and the output device / gamut where the engine's own
+// sink does not set them. The present thread decides (VR::update_flat3d_params),
+// the game thread writes the console variables.
+
+constexpr uint32_t kForceMaxAttempts = 3;
+constexpr int64_t kForceAttemptIntervalMs = 10000; // attempts at least this far apart
+constexpr int64_t kForceSettleMs = 3000;           // the engine's own sink may set the device first
+constexpr int64_t kForceHoldMs = 60000;            // a force that held this long: a later loss starts over
+constexpr float kForce2000NitFromNits = 1500.0f;   // display peak from which the 2000 nit curve is nearer
+
+enum class ForceAction : uint8_t {
+    None,
+    SwitchOn,  // r.HDR.EnableHDROutput 1 (an attempt)
+    SetDevice, // r.HDR.Display.OutputDevice forced_output_device() + ColorGamut Rec2020: on, but an SDR device
+    GiveUp,    // the game refused: give back what was forced; refused until re-armed
+};
+
+struct ForceObservation {
+    bool switching{false};     // the decision is Reason::ForceOnSwitching (and no restore of the game's own HDR is pending)
+    EngineHdr engine{};
+    bool hdr_reached{false};   // the decision passes HDR through
+    bool swapchain_hdr{false}; // the game's backbuffer is 10-bit or FP16
+    int64_t now_ms{0};
+};
+
+// The attempts. Once per present under Force HDR On:
+// - switching: an attempt at once, then at most one every kForceAttemptIntervalMs,
+//   kForceMaxAttempts in all. An attempt is SwitchOn (engine off) or SetDevice
+//   (engine on with an SDR device). After a SwitchOn the engine gets
+//   kForceSettleMs; on, but still on an SDR device: one SetDevice in the same
+//   attempt. Still SDR one interval after the last attempt: GiveUp.
+// - the engine reports HDR after an attempt but the swapchain stays 8-bit (HDR
+//   compiled out, the RHI says the display cannot): GiveUp once that has lasted
+//   kForceSettleMs and the attempt is an interval old.
+// - HDR held for kForceHoldMs: the attempts start over, so a game that switches
+//   its HDR off much later (a settings apply) gets switched on again.
+// Refused stays until rearm() (VR: the policy, output mode or rendering method
+// changes, or Windows HDR for the display goes from off to on).
+class ForceAttempts {
+public:
+    constexpr ForceAction step(const ForceObservation& o) {
+        if (m_refused) {
+            return ForceAction::None;
+        }
+
+        if (o.hdr_reached) {
+            if (m_attempts == 0) {
+                m_held_since_ms = -1;
+                m_mismatch_since_ms = -1;
+                return ForceAction::None; // the game's own HDR, or a force that held
+            }
+            if (o.swapchain_hdr) {
+                m_mismatch_since_ms = -1;
+                if (m_held_since_ms < 0) {
+                    m_held_since_ms = o.now_ms;
+                } else if (o.now_ms - m_held_since_ms >= kForceHoldMs) {
+                    m_attempts = 0;
+                    m_held_since_ms = -1;
+                }
+                return ForceAction::None;
+            }
+            m_held_since_ms = -1;
+            if (m_mismatch_since_ms < 0) {
+                m_mismatch_since_ms = o.now_ms;
+            }
+            if (o.now_ms - m_mismatch_since_ms >= kForceSettleMs &&
+                o.now_ms - m_last_attempt_ms >= kForceAttemptIntervalMs) {
+                m_refused = true;
+                return ForceAction::GiveUp;
+            }
+            return ForceAction::None;
+        }
+
+        m_held_since_ms = -1;
+        m_mismatch_since_ms = -1;
+
+        if (!o.switching) {
+            return ForceAction::None;
+        }
+
+        const bool first = m_attempts == 0;
+        const int64_t since = o.now_ms - m_last_attempt_ms;
+
+        if (!first && !m_device_sent && o.engine.enabled && is_sdr_output_device(o.engine.output_device) &&
+            since >= kForceSettleMs) {
+            m_device_sent = true;
+            return ForceAction::SetDevice;
+        }
+        if (!first && since < kForceAttemptIntervalMs) {
+            return ForceAction::None;
+        }
+        if (m_attempts >= kForceMaxAttempts) {
+            m_refused = true;
+            return ForceAction::GiveUp;
+        }
+
+        ++m_attempts;
+        m_last_attempt_ms = o.now_ms;
+        m_device_sent = o.engine.enabled;
+        return o.engine.enabled ? ForceAction::SetDevice : ForceAction::SwitchOn;
+    }
+
+    constexpr void rearm() { *this = ForceAttempts{}; }
+    constexpr bool refused() const { return m_refused; }
+    constexpr uint32_t attempts() const { return m_attempts; }
+
+private:
+    uint32_t m_attempts{0};
+    int64_t m_last_attempt_ms{0};
+    bool m_device_sent{false};
+    bool m_refused{false};
+    int64_t m_held_since_ms{-1};     // HDR with an HDR swapchain since (after an attempt)
+    int64_t m_mismatch_since_ms{-1}; // engine HDR with an SDR swapchain since (after an attempt)
+};
+
+// The engine state UU3D changed when it switched the engine's HDR on, to give
+// it back - and the rule that a state UU3D forced on is never taken for the
+// game's own: the Force SDR restore (VR) puts the game's own HDR back on after
+// Force SDR switched it off, and must never "restore" a forced state.
+struct ForceRestore {
+    bool switch_off{false}; // r.HDR.EnableHDROutput was 0 before UU3D switched it on
+    int32_t output_device{0};
+    int32_t color_gamut{0};
+
+    constexpr bool operator==(const ForceRestore&) const = default;
+};
+
+class ForcedState {
+public:
+    // After a release the engine's HDR counts as UU3D's until the poll reports
+    // it off (it lags by up to a second) or this long has passed.
+    static constexpr int64_t kReleaseLagMs = 15000;
+
+    // UU3D is about to write the engine's HDR console variables. The state
+    // before is recorded on the first write only - and a force taken again
+    // while a release is still settling keeps the state from before the
+    // earlier force (what the engine reports then is UU3D's, not the game's).
+    constexpr void take(const EngineHdr& before) {
+        if (!m_active) {
+            m_active = true;
+            m_restore = m_releasing ? m_released : ForceRestore{!before.enabled, before.output_device, before.color_gamut};
+        }
+        m_releasing = false;
+    }
+
+    // Give the engine's HDR state back: what to write.
+    constexpr ForceRestore release(int64_t now_ms) {
+        const auto r = m_restore;
+        m_active = false;
+        m_restore = ForceRestore{};
+        m_released = r;
+        m_releasing = true;
+        m_released_ms = now_ms;
+        return r;
+    }
+
+    // Once per present: whether the engine's HDR state is UU3D's.
+    constexpr bool owns(const EngineHdr& e, int64_t now_ms) {
+        if (m_releasing && ((e.known && !e.enabled) || now_ms - m_released_ms >= kReleaseLagMs)) {
+            m_releasing = false;
+        }
+        return m_active || m_releasing;
+    }
+
+    constexpr bool active() const { return m_active; }
+
+private:
+    bool m_active{false};
+    ForceRestore m_restore{};
+    ForceRestore m_released{}; // the last release's record (while it settles)
+    bool m_releasing{false};
+    int64_t m_released_ms{0};
+};
+
+// Force SDR switched the engine's HDR off: remember it as the game's own (to put
+// it back later) only when UU3D did not switch it on itself.
+constexpr bool remember_as_games_own(bool engine_hdr, bool owned_by_uu3d) {
+    return engine_hdr && !owned_by_uu3d;
+}
+
+// What re-arms Force HDR On after the game refused. Windows HDR only counts when
+// it goes from off to on for the game window's display.
+struct ForceKey {
+    Policy policy{Policy::ForceSDR};
+    int32_t output_mode{0};
+    int32_t rendering_method{0};
+    bool native_stereo_fix{false};
+    bool display_hdr_on{false};
+
+    constexpr bool operator==(const ForceKey&) const = default;
+};
+
+constexpr RetryCause force_rearm_cause(const ForceKey& before, const ForceKey& now) {
+    if (now.policy != before.policy) {
+        return RetryCause::Policy;
+    }
+    if (now.output_mode != before.output_mode) {
+        return RetryCause::OutputMode;
+    }
+    if (now.rendering_method != before.rendering_method || now.native_stereo_fix != before.native_stereo_fix) {
+        return RetryCause::RenderingMethod;
+    }
+    if (now.display_hdr_on && !before.display_hdr_on) {
+        return RetryCause::DisplayHdrOn;
+    }
+    return RetryCause::None;
+}
+
+// The PQ output device UU3D sets: UE4 has two fixed tone curves (1000 and 2000
+// nit), so with "Use Windows HDR calibration" the display's (calibrated) peak
+// picks the nearer one; without it, or without a read-out, 1000 nit.
+constexpr int32_t forced_output_device(bool use_windows_calibration, bool display_valid, float display_max_nits) {
+    return use_windows_calibration && display_valid && display_max_nits >= kForce2000NitFromNits
+               ? (int32_t)OutputDevice::HDR_ACES_2000nit_ST2084
+               : (int32_t)OutputDevice::HDR_ACES_1000nit_ST2084;
+}
+
+// UE5.1+: the display's (calibrated) range for r.HDR.Display.MaxLuminance /
+// r.HDR.Display.MinLuminanceLog10, clamped to what a tone curve can sensibly
+// target. A missing or garbage value takes the nearer bound.
+constexpr int32_t kEngineMaxLuminanceMin = 300;
+constexpr int32_t kEngineMaxLuminanceMax = 10000;
+constexpr float kEngineMinLuminanceMin = 0.0001f; // log10 = -4, the engine's default
+constexpr float kEngineMinLuminanceMax = 1.0f;
+
+constexpr int32_t engine_max_luminance(float display_max_nits) {
+    if (!(display_max_nits >= (float)kEngineMaxLuminanceMin)) {
+        return kEngineMaxLuminanceMin; // NaN included
+    }
+    if (display_max_nits >= (float)kEngineMaxLuminanceMax) {
+        return kEngineMaxLuminanceMax;
+    }
+    return (int32_t)(display_max_nits + 0.5f);
+}
+
+constexpr float engine_min_luminance_nits(float display_min_nits) {
+    if (!(display_min_nits >= kEngineMinLuminanceMin)) {
+        return kEngineMinLuminanceMin; // 0 = not reported, NaN included
+    }
+    return display_min_nits > kEngineMinLuminanceMax ? kEngineMinLuminanceMax : display_min_nits;
+}
+
+inline float engine_min_luminance_log10(float display_min_nits) {
+    return std::log10(engine_min_luminance_nits(display_min_nits));
 }
 
 // --- Config migration -------------------------------------------------------------
@@ -546,14 +835,27 @@ constexpr const char* tag(Reason r) {
     case Reason::EngineUnknown: return "engine-unknown";
     case Reason::EngineSDR: return "engine-sdr";
     case Reason::EngineDeviceUnsupported: return "engine-device-unsupported";
-    case Reason::ForceOnNotImplemented: return "force-on-not-implemented";
     case Reason::OutputAnaglyph: return "anaglyph";
     case Reason::OutputLeiaSR: return "leiasr";
     case Reason::OutputExternal: return "external-output";
     case Reason::ApiUnsupported: return "api";
     case Reason::Capture8Bit: return "capture-8bit";
     case Reason::EyeFormatFailed: return "eye-format-failed";
+    case Reason::ForceOnSwitching: return "force-on-switching";
+    case Reason::ForceOnRefused: return "force-on-refused";
+    case Reason::ForceOnWindowsHdrOff: return "windows-hdr-off";
+    case Reason::ForceOnDisplayUnknown: return "display-unknown";
+    case Reason::ForceOnApiUnsupported: return "force-on-api";
     default: return "?";
+    }
+}
+
+constexpr const char* tag(ForceAction a) {
+    switch (a) {
+    case ForceAction::SwitchOn: return "switch-on";
+    case ForceAction::SetDevice: return "set-device";
+    case ForceAction::GiveUp: return "give-up";
+    default: return "none";
     }
 }
 
@@ -578,13 +880,17 @@ constexpr const char* status_text(const Decision& d) {
     case Reason::EngineUnknown: return "SDR (the game's HDR setting is not known yet)";
     case Reason::EngineSDR: return "SDR (the game is not outputting HDR)";
     case Reason::EngineDeviceUnsupported: return "SDR (the game's HDR output type is not supported)";
-    case Reason::ForceOnNotImplemented: return "SDR (Force HDR On is not implemented yet)";
     case Reason::OutputAnaglyph: return "SDR (HDR is not available with Anaglyph)";
     case Reason::OutputLeiaSR: return "SDR (HDR is not available with LeiaSR yet)";
     case Reason::OutputExternal: return "SDR (HDR is not available with this output)";
     case Reason::ApiUnsupported: return "SDR (HDR needs DX12 in this engine version)";
     case Reason::Capture8Bit: return "SDR (this game's stereo capture is 8-bit only)";
     case Reason::EyeFormatFailed: return "SDR (the HDR render target could not be created)";
+    case Reason::ForceOnSwitching: return "SDR (switching the game's HDR on...)";
+    case Reason::ForceOnRefused: return "SDR (the game refused HDR)";
+    case Reason::ForceOnWindowsHdrOff: return "SDR (Windows HDR is off for this display)";
+    case Reason::ForceOnDisplayUnknown: return "SDR (the display's HDR state is not known yet)";
+    case Reason::ForceOnApiUnsupported: return "SDR (Force HDR On needs DX12 in this engine version)";
     default: return "SDR";
     }
 }

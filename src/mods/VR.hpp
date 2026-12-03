@@ -909,6 +909,12 @@ public:
     // Game thread (on_pre_engine_tick): read the engine's HDR cvars into
     // m_flat3d_engine_hdr, at most once a second, while 3D Display is the runtime.
     void flat3d_hdr_poll_engine();
+    // Game thread, from the poll: Force HDR On's "Use Windows HDR Calibration"
+    // hand-over (the cvars' current values: UE5.1+ MaxLuminance /
+    // MinLuminanceLog10, absent before UE5.1).
+    void flat3d_hdr_apply_windows_calibration(const vrmod::flat3d::hdr::EngineHdr& engine,
+                                              std::optional<int32_t> max_luminance,
+                                              std::optional<float> min_luminance_log10);
 
     // The 3D output always holds on the PRIMARY display (3D users keep the 3D
     // panel primary); this makes the native-output hold deterministic.
@@ -1887,11 +1893,13 @@ private:
     std::atomic<uint32_t> m_fg_nsf_windows{0};
     // HDR Output (vrmod::flat3d::hdr::Policy). Force SDR asks the engine to
     // switch its HDR output off (the behaviour before this option); Follow the
-    // Game passes the game's own HDR through where the output can carry it.
-    // Force HDR On (Policy::ForceOn) is not offered until it is implemented.
+    // Game passes the game's own HDR through where the output can carry it;
+    // Force HDR On also switches Unreal's HDR output on where the game left it
+    // off (D3D12, and UE5 on D3D11).
     static const inline std::vector<std::string> s_flat3d_hdr_output_names{
         "Force SDR",
         "Follow the Game",
+        "Force HDR On (experimental)",
     };
     const ModCombo::Ptr m_flat3d_hdr_output{ ModCombo::create(generate_name("Flat3D_HDROutput"), s_flat3d_hdr_output_names, 0) };
     // The option before HDR Output. Not drawn; still loaded and saved so a config
@@ -1904,6 +1912,14 @@ private:
     std::atomic<vrmod::flat3d::hdr::Decision> m_flat3d_hdr_decision{vrmod::flat3d::hdr::Decision{}};
     static_assert(std::atomic<vrmod::flat3d::hdr::Decision>::is_always_lock_free);
     std::atomic<bool> m_flat3d_hdr_eye_format_failed{false};
+    // Force HDR On: UU3D switched the engine's HDR on and has not given it back
+    // (hdr::ForcedState::active, published by the present thread).
+    std::atomic<bool> m_flat3d_hdr_forced_on{false};
+    // Force HDR On: hand the display's (Windows HDR Calibration) range to the
+    // engine while UU3D holds its HDR on - UE5.1+ r.HDR.Display.MaxLuminance /
+    // MinLuminanceLog10, UE4 the 1000 / 2000 nit output device. A game's own
+    // HDR keeps its own values.
+    const ModToggle::Ptr m_flat3d_hdr_use_windows_calibration{ ModToggle::create(generate_name("Flat3D_HDRUseWindowsCalibration"), true) };
     std::atomic<bool> m_flat3d_raw_eye_dump_requested{false};
     // Native output holds the game window borderless at the display's native
     // rect. Some engines re-apply their own window rect between our polls
@@ -2173,6 +2189,7 @@ public:
             *m_flat3d_framegen_nsf_left_probe,
             *m_flat3d_hdr_output,
             *m_flat3d_force_sdr,
+            *m_flat3d_hdr_use_windows_calibration,
             *m_flat3d_window_hold,
             *m_flat3d_keep_saved_video_settings,
             *m_flat3d_fov_multiplier,
