@@ -265,8 +265,7 @@ private:
                             ID3D12Resource* menu_tex, ID3D12Resource* scene_depth, const Flat3DFrameParams& params);
     // HUD world/static classification + per-tile depth pre-pass (mode 1); sets
     // m_hud_mode_effective.
-    void classify_hud(ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12Resource* ui_tex,
-                      ID3D12Resource* scene_depth,
+    void classify_hud(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui_tex, ID3D12Resource* scene_depth,
                       const Flat3DFrameParams& params);
     // Full-screen-GUI coverage reduction into this ring slot's readback.
     void coverage(ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12Resource* ui_tex,
@@ -450,24 +449,6 @@ private:
     // Which eye's depth buffer resolves the tile depth while the buffer
     // alternates eyes (AFR, Synced Sequential); see HudDepthEyeAnchor.
     HudDepthEyeAnchor m_huddepth_anchor{};
-    std::chrono::steady_clock::time_point m_huddepth_logged{}; // the paced [Flat3D][hud-depth] line
-    // Diagnostic: the final mask + tile depth of each present in the methods
-    // whose depth buffer alternates eyes, read back one ring turn later and
-    // summarised in the paced [Flat3D][hud-probe] line (HudTileProbe).
-    static constexpr uint32_t kHudProbeImageBytes = kHudMaskH * 256; // 64 texels x 4 bytes = one 256-byte row
-    ComPtr<ID3D12Resource> m_hudprobe_readback[kRing]{};
-    uint8_t m_hudprobe_tag[kRing]{}; // 0 = nothing copied, 1 = resolve present, 2 = carry present
-    float m_hudprobe_k_px[kRing]{};     // left-eye HUD shift per (1/z - 1/conv) on that present
-    float m_hudprobe_inv_conv[kRing]{}; // 1 / convergence (uu) on that present
-    float m_hudprobe_flat_px[kRing]{};  // left-eye flat HUD shift
-    float m_hudprobe_cross_px[kRing]{}; // left-eye crosshair region shift
-    float m_hudprobe_map[kRing][7]{};   // ui_crop x/y, ui_org x/y, ui_scale, crosshair centre y, radius
-    std::chrono::steady_clock::time_point m_hudtrace_logged{};
-    bool m_hudprobe_disabled{false};
-    HudTileProbe m_hudprobe{};
-    std::chrono::steady_clock::time_point m_hudprobe_logged{};
-    void hudprobe_copy(ID3D12GraphicsCommandList* cmd, uint32_t slot, bool resolve, const Flat3DFrameParams& params);
-    void hudprobe_harvest(uint32_t slot);
     uint32_t m_hud_classify_serial{0}; // one per classify_hud call
 
     // Synced-sequential pair lock: mid-pair stash of the first eye so only

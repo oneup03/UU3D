@@ -729,8 +729,9 @@ constexpr uint32_t kHudDepthDiffusePasses = 6;
 // camera motion beside the marker; a resolve on the pair's first present reads
 // it exactly under it. The eye order swaps every pair in some titles (Hogwarts:
 // L R, R L, L R ...), so "the anchor eye's presents" alternate between the two
-// phases and a marker near an edge flips between two depths while the camera
-// moves. `exact` = this present's UI and depth are the same world state.
+// phases, and a marker near an edge would read its depth at two different
+// places while the camera moves. `exact` = this present's UI and depth are the
+// same world state.
 //
 // So the first eye seen is the ANCHOR: its exact presents resolve, every other
 // present CARRIES the last resolved tile depth (the diffuse passes re-flood it
@@ -758,17 +759,10 @@ struct HudDepthEyeAnchor {
         // resolve) moves to the first exact present, whichever eye that is.
         const bool better_anchor = exact && !m_exact;
 
-        m_stats.inexact += exact ? 0u : 1u;
-
         if (continuous && !better_anchor && (sampled_dir != m_dir || !exact) && m_carried < kMaxCarry) {
             ++m_carried;
-            ++m_stats.carries;
             return false;
         }
-
-        ++m_stats.resolves;
-        m_stats.inexact_resolves += exact ? 0u : 1u;
-        m_stats.eye_changes += (m_valid && sampled_dir != m_dir) ? 1u : 0u;
 
         m_valid = true;
         m_dir = sampled_dir;
@@ -776,25 +770,6 @@ struct HudDepthEyeAnchor {
         m_carried = 0;
         return true;
     }
-
-    // What the pre-pass did since the last call (the paced [Flat3D][hud-depth]
-    // log line). A steady marker depth needs inexact_resolves and eye_changes
-    // at zero; either one counting up is a depth that can flip between two values.
-    struct Stats {
-        uint32_t resolves{0};
-        uint32_t carries{0};
-        uint32_t inexact{0};          // presents whose UI was ahead of the depth
-        uint32_t inexact_resolves{0}; // of those, the ones that resolved anyway
-        uint32_t eye_changes{0};      // resolves from the other eye than the resolve before
-    };
-
-    Stats take_stats() {
-        const Stats s = m_stats;
-        m_stats = {};
-        return s;
-    }
-
-    bool anchor_is_left() const { return m_dir > 0.0f; }
 
     void reset() {
         m_valid = false;
@@ -808,218 +783,6 @@ private:
     float m_dir{1.0f};
     uint32_t m_serial{0};
     uint32_t m_carried{0};
-    Stats m_stats{};
-};
-
-// What the depth-adaptive HUD pre-pass handed the overlay on each present,
-// summarised per kind of present (resolve / carry) for the paced
-// [Flat3D][hud-probe] log line. Fed with the final classification mask and the
-// final tile depth of every present, in present order. D3D-free.
-//
-// Reading it: a marker that sits at ONE depth needs `toggled` and `jumps` near
-// zero on both kinds of present. `ui_change` tells whether the game redrew the
-// HUD somewhere else on that kind of present (about zero = the same HUD as the
-// present before).
-struct HudTileProbe {
-    static constexpr uint32_t kTiles = kHudMaskW * kHudMaskH;
-
-    struct Phase {
-        uint32_t n{0};             // presents
-        uint32_t world{0};         // tiles classified world (mask >= 0.2)
-        uint32_t depth{0};         // of those, tiles that carry a depth
-        uint32_t flat{0};          // committed world tiles (mask >= 0.45) with NO depth: drawn flat
-        double ui_change{0.0};     // summed UI change of the world tiles (classify alpha)
-        double z_sum{0.0};         // nearest tile depth, uu
-        uint32_t z_n{0};
-        uint32_t compared{0};      // presents with a present before them
-        uint32_t mask_changed{0};  // tiles that crossed the world threshold since the present before
-        uint32_t toggled{0};       // tiles world on both presents whose depth appeared / vanished
-        uint32_t depth_changed{0}; // tiles world on both presents whose depth moved by more than 5%
-        uint32_t jumps{0};         // presents whose nearest depth moved by more than 10%
-    };
-
-    // One present of the raw trace (the [Flat3D][hud-trace] line).
-    struct Entry {
-        uint8_t resolve{0};   // 1 = resolve present, 0 = carry present
-        uint8_t jump{0};      // nearest depth moved by more than 10% against the present before
-        uint16_t tiles{0};    // world tiles
-        float cx{0.0f};       // mask-weighted centre of the world tiles, in tiles
-        float cy{0.0f};
-        float ui_change{0.0f};
-        float invz{0.0f};     // nearest tile depth (0 = none)
-        float shift_px{0.0f}; // the left eye's HUD shift that depth gives
-    };
-    static constexpr uint32_t kTrace = 64;
-    static constexpr uint32_t kTraceAfter = 16; // presents recorded after the trigger
-
-    // mask: RGBA8 rows, tile_depth: R32F rows (inv-z, 0 = none); pitches in bytes.
-    // k_px / inv_conv: the present's HUD shift constants (left eye px per
-    // (1/z - 1/conv), and 1/conv), so the trace can print the shift itself.
-    void add(bool resolve, const uint8_t* mask, uint32_t mask_pitch, const uint8_t* tile_depth, uint32_t depth_pitch,
-             float k_px = 0.0f, float inv_conv = 0.0f) {
-        auto& ph = m_phase[resolve ? 0 : 1];
-        ++ph.n;
-
-        double wsum = 0.0, wx = 0.0, wy = 0.0, change = 0.0;
-        uint32_t tiles = 0;
-        bool jumped = false;
-        float max_invz = 0.0f;
-        for (uint32_t y = 0; y < kHudMaskH; ++y) {
-            const uint8_t* mrow = mask + (size_t)y * mask_pitch;
-            const float* drow = reinterpret_cast<const float*>(tile_depth + (size_t)y * depth_pitch);
-            for (uint32_t x = 0; x < kHudMaskW; ++x) {
-                const uint32_t i = y * kHudMaskW + x;
-                const float m = mrow[x * 4 + 0] / 255.0f;
-                const bool world = m >= 0.2f;
-                const float invz = world ? drow[x] : 0.0f;
-
-                if (world) {
-                    ++ph.world;
-                    ph.ui_change += mrow[x * 4 + 3] / 255.0;
-                    ++tiles;
-                    wsum += m;
-                    wx += m * (x + 0.5);
-                    wy += m * (y + 0.5);
-                    change += mrow[x * 4 + 3] / 255.0;
-                    if (invz > 0.0f) {
-                        ++ph.depth;
-                        max_invz = invz > max_invz ? invz : max_invz;
-                    } else if (m >= 0.45f) {
-                        ++ph.flat;
-                    }
-                }
-
-                if (m_have_prev) {
-                    const bool was_world = m_prev_world[i] != 0;
-                    const float was = m_prev_invz[i];
-                    if (world != was_world) {
-                        ++ph.mask_changed;
-                    } else if (world) {
-                        if ((invz > 0.0f) != (was > 0.0f)) {
-                            ++ph.toggled;
-                        } else if (invz > 0.0f) {
-                            const float hi = invz > was ? invz : was;
-                            const float lo = invz > was ? was : invz;
-                            if (hi - lo > 0.05f * hi) {
-                                ++ph.depth_changed;
-                            }
-                        }
-                    }
-                }
-
-                m_prev_world[i] = world ? (mrow[x * 4 + 0] != 0 ? mrow[x * 4 + 0] : (uint8_t)1) : (uint8_t)0;
-                m_prev_invz[i] = invz;
-            }
-        }
-
-        if (max_invz > 0.0f) {
-            ph.z_sum += 1.0 / max_invz;
-            ++ph.z_n;
-        }
-        if (m_have_prev) {
-            ++ph.compared;
-            const float hi = max_invz > m_prev_max ? max_invz : m_prev_max;
-            const float lo = max_invz > m_prev_max ? m_prev_max : max_invz;
-            if (hi > 0.0f && hi - lo > 0.1f * hi) {
-                ++ph.jumps;
-                jumped = true;
-            }
-        }
-        m_prev_max = max_invz;
-        m_have_prev = true;
-
-        Entry e{};
-        e.resolve = resolve ? 1 : 0;
-        e.jump = jumped ? 1 : 0;
-        e.tiles = (uint16_t)tiles;
-        e.cx = wsum > 0.0 ? (float)(wx / wsum) : 0.0f;
-        e.cy = wsum > 0.0 ? (float)(wy / wsum) : 0.0f;
-        e.ui_change = (float)change;
-        e.invz = max_invz;
-        e.shift_px = max_invz > 0.0f ? k_px * (max_invz - inv_conv) : 0.0f;
-        m_trace[m_trace_head % kTrace] = e;
-        ++m_trace_head;
-
-        // A depth change on a CARRY present is the one thing the other
-        // one-eye-per-present method never shows: keep the presents around it.
-        if (m_trace_countdown > 0) {
-            if (--m_trace_countdown == 0) {
-                m_trace_ready = true;
-            }
-        } else if (!m_trace_ready && jumped && !resolve) {
-            m_trace_countdown = kTraceAfter;
-            m_trace_why = 1;
-        }
-    }
-
-    // The world tiles of the latest present: tile x / y, mask (0..1), inv-z.
-    struct Tile {
-        uint8_t x{0};
-        uint8_t y{0};
-        float mask{0.0f};
-        float invz{0.0f};
-    };
-    uint32_t last_tiles(Tile* out, uint32_t max) const {
-        uint32_t n = 0;
-        for (uint32_t i = 0; i < kTiles && n < max; ++i) {
-            if (m_prev_world[i] != 0) {
-                out[n].x = (uint8_t)(i % kHudMaskW);
-                out[n].y = (uint8_t)(i / kHudMaskW);
-                out[n].mask = m_prev_world[i] / 255.0f;
-                out[n].invz = m_prev_invz[i];
-                ++n;
-            }
-        }
-        return n;
-    }
-
-    // Ask for a trace of the next presents whatever happens in them (the
-    // periodic baseline); ignored while one is pending.
-    void request_trace() {
-        if (m_trace_countdown == 0 && !m_trace_ready) {
-            m_trace_countdown = kTrace;
-            m_trace_why = 0;
-        }
-    }
-
-    // A finished trace, oldest present first: fills out[0..count) and says
-    // why it was taken (1 = a depth change on a carry present, 0 = periodic).
-    bool take_trace(Entry (&out)[kTrace], uint32_t& count, int& why) {
-        if (!m_trace_ready) {
-            return false;
-        }
-        m_trace_ready = false;
-        count = m_trace_head < kTrace ? m_trace_head : kTrace;
-        for (uint32_t i = 0; i < count; ++i) {
-            out[i] = m_trace[(m_trace_head - count + i) % kTrace];
-        }
-        why = m_trace_why;
-        return true;
-    }
-
-    // A present the pre-pass did not run on: the next one has nothing to compare with.
-    void gap() { m_have_prev = false; }
-
-    // which: 0 = resolve presents, 1 = carry presents. Clears that phase.
-    Phase take(int which) {
-        const Phase p = m_phase[which & 1];
-        m_phase[which & 1] = {};
-        return p;
-    }
-
-    bool any() const { return m_phase[0].n != 0 || m_phase[1].n != 0; }
-
-private:
-    Phase m_phase[2]{};
-    bool m_have_prev{false};
-    float m_prev_max{0.0f};
-    uint8_t m_prev_world[kTiles]{};
-    float m_prev_invz[kTiles]{};
-    Entry m_trace[kTrace]{};
-    uint32_t m_trace_head{0};
-    uint32_t m_trace_countdown{0};
-    bool m_trace_ready{false};
-    int m_trace_why{0};
 };
 
 // Fullscreen-triangle VS + repack PS. Compiled at runtime with D3DCompile
@@ -2001,7 +1764,7 @@ float4 ps_main(VSOut input) : SV_Target {
             }
         }
         if (n > 0.0 && cov / n >= fill_gate) {
-            return float4(lerp(old, 0.0, blend_alpha), 0.6, occ, saturate(peak_d0)); // g=0.6: large-fill reject (debug)
+            return float4(lerp(old, 0.0, blend_alpha), 0.6, occ, 0.0); // g=0.6: large-fill reject (debug)
         }
     }
 
@@ -2020,7 +1783,7 @@ float4 ps_main(VSOut input) : SV_Target {
     // static evidence; hold the classification so a stationary marker keeps its
     // depth while the camera is still (occupancy still updated above).
     if (flow_valid == 0 && translating == 0) {
-        return float4(old, om.g, occ, saturate(peak_d0)); // hold class + reason (still camera)
+        return float4(old, om.g, occ, 0.0); // hold class + reason (still camera)
     }
 
     // #2 Permanent-panel halo: dilate saturated occupancy by halo_tiles so a
@@ -2071,9 +1834,7 @@ float4 ps_main(VSOut input) : SV_Target {
         a = blend_alpha * 0.4;
     }
 
-    // alpha = how much this tile's UI changed since the last present (read by
-    // the hud-probe diagnostic only; nothing samples the mask's alpha).
-    return float4(lerp(old, target, a), reason, occ, saturate(peak_d0));
+    return float4(lerp(old, target, a), reason, occ, 0.0);
 }
 )";
 
