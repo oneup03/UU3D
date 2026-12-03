@@ -223,56 +223,11 @@ void DepthStencilCaptureObserver::request_ue5_rdg_depth_capture() {
             m_tw_split.store(split, std::memory_order_release);
         }
         {
-            // Per frame: did the consumer get a new depth copy, and if not, why.
-            // A frame with no copy leaves the consumer on the previous frame's
-            // depth (the other eye's under Alternating / Synchronized Sequential).
-            const auto captures = m_f_captures.exchange(0, std::memory_order_acq_rel);
-            m_stat_late += m_f_late.exchange(0, std::memory_order_acq_rel);
-            m_frame_captured_resource.store(0, std::memory_order_release);
-            const auto windows = m_f_windows.exchange(0, std::memory_order_acq_rel);
-            const auto not_upscaler = m_f_not_upscaler.exchange(0, std::memory_order_acq_rel);
-            const auto fewer = m_f_fewer_windows.exchange(0, std::memory_order_acq_rel);
-            const auto shape = m_f_shape_refused.exchange(0, std::memory_order_acq_rel);
-            const auto budget = m_f_over_budget.exchange(0, std::memory_order_acq_rel);
-            ++m_stat_frames;
-            m_stat_copies += captures;
-            if (captures != 0) {
-                ++m_stat_captured;
-                m_stat_multi += captures > 1 ? 1 : 0;
-            } else if (windows == 0) {
-                ++m_stat_no_window;
-            } else if (not_upscaler != 0) {
-                ++m_stat_not_upscaler;
-            } else if (fewer != 0) {
-                ++m_stat_fewer_windows;
-            } else if (shape != 0) {
-                ++m_stat_shape;
-            } else if (budget != 0) {
-                ++m_stat_budget;
-            }
-            const auto now = std::chrono::steady_clock::now();
-            if (now - m_stat_logged >= std::chrono::seconds(5)) {
-                m_stat_logged = now;
-                if (m_stat_captured != 0 && (m_stat_captured != m_stat_frames || m_stat_late != 0)) {
-                    SPDLOG_INFO("[DepthObserver][frames] frames={} with a new depth copy={} (more than one copy={}, copies={}, "
-                                "taken at the upscaler={}) "
-                                "without={} (no depth window={} refused as not the upscaler's input={} refused for fewer "
-                                "windows={} refused by shape={} over the capture budget={}) resource switches={}",
-                                m_stat_frames, m_stat_captured, m_stat_multi, m_stat_copies, m_stat_late,
-                                m_stat_frames - m_stat_captured, m_stat_no_window, m_stat_not_upscaler,
-                                m_stat_fewer_windows, m_stat_shape, m_stat_budget,
-                                m_stat_switches.load(std::memory_order_relaxed));
-                }
-                m_stat_frames = m_stat_captured = m_stat_multi = m_stat_copies = m_stat_late = 0;
-                m_stat_no_window = m_stat_not_upscaler = m_stat_fewer_windows = m_stat_shape = m_stat_budget = 0;
-                m_stat_switches.store(0, std::memory_order_relaxed);
-            }
-        }
-        {
             std::scoped_lock _{m_trace_mutex};
             m_adoption.end_frame();
             m_picker.end_frame();
         }
+        m_frame_captured_resource.store(0, std::memory_order_release);
         m_ue5_rdg_depth_capture_requested.store(true, std::memory_order_release);
         m_capture_opening_budget.store(opening_captures_per_frame(), std::memory_order_release);
     }
@@ -467,13 +422,9 @@ bool DepthStencilCaptureObserver::accept_candidate_window_locked(uintptr_t resou
         return false;
     }
     const auto& candidate = m_traced_depth_resources.find(resource)->second;
-    m_f_windows.fetch_add(1, std::memory_order_relaxed);
-    if (!m_adoption.on_window(classify_locked(candidate.width, candidate.height), candidate.width,
-                              candidate.height)) {
-        m_f_shape_refused.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    return pick_scene_depth_locked(resource, candidate.width, candidate.height);
+    return m_adoption.on_window(classify_locked(candidate.width, candidate.height), candidate.width,
+                                candidate.height) &&
+           pick_scene_depth_locked(resource, candidate.width, candidate.height);
 }
 
 bool DepthStencilCaptureObserver::pick_scene_depth_locked(uintptr_t resource, uint64_t width, uint32_t height) {
@@ -482,8 +433,6 @@ bool DepthStencilCaptureObserver::pick_scene_depth_locked(uintptr_t resource, ui
     if (verdict == Verdict::ACCEPT) {
         return true;
     }
-    (verdict == Verdict::NOT_UPSCALER_INPUT ? m_f_not_upscaler : m_f_fewer_windows)
-        .fetch_add(1, std::memory_order_relaxed);
     // One line per refused resource (a handful at most: the log names them all).
     bool logged = false;
     for (const auto k : m_picker_logged) {
@@ -527,11 +476,11 @@ void DepthStencilCaptureObserver::note_scene_depth_hint(ID3D12Resource* resource
 
     // The frame's depth windows gave no copy (the picker refused them: this
     // resource was not the upscaler's input lately - a game that rotates its
-    // scene depth through a large pool - or the frame had none). The upscaler
-    // is reading the scene depth right now, shader-readable, on this command
-    // list: copy it here, so the consumer never falls back to the previous
-    // frame's depth (the other eye's under Alternating / Synchronized
-    // Sequential, where frame generation then drops the frame).
+    // scene depth through a large pool, Sword of the Sea - or the frame had
+    // none). The upscaler is reading the scene depth right now, shader-readable,
+    // on this command list: copy it here, so the consumer never falls back to
+    // the previous frame's depth (the other eye's under Alternating /
+    // Synchronized Sequential, where frame generation then drops the frame).
     //   Only a frame with NO copy takes this: a title whose windows work keeps
     //   exactly the copies it had. Same-frame titles only, and not in two-window
     //   mode (its copies are numbered by window).
@@ -552,19 +501,24 @@ void DepthStencilCaptureObserver::note_scene_depth_hint(ID3D12Resource* resource
         }
     }
     bool captured{};
+    bool log_once{};
     {
         std::scoped_lock _{m_capture_mutex};
         captured = capture_depth_before_restore_locked(command_list, resource,
                                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0,
                                                        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, false);
+        if (captured && !m_late_capture_logged) {
+            m_late_capture_logged = true;
+            log_once = true;
+        }
     }
     if (captured) {
         m_frame_captured_resource.store(key, std::memory_order_release);
-        m_f_captures.fetch_add(1, std::memory_order_relaxed);
-        m_f_late.fetch_add(1, std::memory_order_relaxed);
-        if (m_stat_last_resource.exchange(key, std::memory_order_relaxed) != key) {
-            m_stat_switches.fetch_add(1, std::memory_order_relaxed);
-        }
+    }
+    if (log_once) {
+        SPDLOG_INFO("[DepthObserver][scene-depth] a frame without a depth copy took it from the upscaler's depth input "
+                    "0x{:X} (this game rotates its scene depth; logged once)",
+                    key);
     }
 }
 
@@ -651,12 +605,8 @@ bool DepthStencilCaptureObserver::try_adopt_depth_candidate_from_barrier(
         // Exact (display-size) shapes as always; a render-resolution shape only
         // when the adoption policy lets it (no exact depth lately, the largest).
         const auto shape = classify_locked(resource_desc.Width, resource_desc.Height);
-        if (shape == depth_shape::Shape::NONE) {
-            return false;
-        }
-        m_f_windows.fetch_add(1, std::memory_order_relaxed);
-        if (!m_adoption.on_window(shape, resource_desc.Width, resource_desc.Height)) {
-            m_f_shape_refused.fetch_add(1, std::memory_order_relaxed);
+        if (shape == depth_shape::Shape::NONE ||
+            !m_adoption.on_window(shape, resource_desc.Width, resource_desc.Height)) {
             return false;
         }
         // Several depth targets can share the shape: only the scene depth.
@@ -1161,7 +1111,6 @@ void DepthStencilCaptureObserver::on_resource_barriers(
                         budget, budget - 1, std::memory_order_acq_rel))) {
                 }
                 if (!acquired) {
-                    m_f_over_budget.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
             } else if (!m_ue5_rdg_depth_capture_requested.exchange(false, std::memory_order_acq_rel)) {
@@ -1204,10 +1153,6 @@ void DepthStencilCaptureObserver::on_resource_barriers(
 
             if (captured && !into_first) {
                 m_frame_captured_resource.store(resource_key, std::memory_order_release);
-                m_f_captures.fetch_add(1, std::memory_order_relaxed);
-                if (m_stat_last_resource.exchange(resource_key, std::memory_order_relaxed) != resource_key) {
-                    m_stat_switches.fetch_add(1, std::memory_order_relaxed);
-                }
             }
             if (captured) {
                 if (opening_capture_window && !m_opening_capture_seen.exchange(true, std::memory_order_acq_rel)) {
