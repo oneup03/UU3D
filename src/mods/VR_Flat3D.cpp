@@ -3280,6 +3280,31 @@ void VR::update_flat3d_params() {
             }
         }
 
+        vrmod::flat3d::Flat3DDisplayHdr::get().refresh(g_framework->get_window());
+        const auto display = vrmod::flat3d::Flat3DDisplayHdr::get().info();
+        const bool display_hdr_on = display.valid && display.hdr_enabled;
+
+        // Force HDR On (present thread only): the attempts (hdr::ForceAttempts)
+        // and what UU3D changed to switch the engine's HDR on (hdr::ForcedState).
+        // A refusal is re-armed by a change of the policy, the output mode or
+        // the rendering method, or Windows HDR going from off to on.
+        static hdr::ForceAttempts s_force{};
+        static hdr::ForcedState s_forced{};
+        {
+            const hdr::ForceKey key{flat3d_hdr_policy(), (int32_t)mode, (int32_t)m_rendering_method->value(),
+                                    is_native_stereo_fix_enabled(), display_hdr_on};
+            static std::optional<hdr::ForceKey> s_force_key{};
+            const auto cause = s_force_key.has_value() ? hdr::force_rearm_cause(*s_force_key, key) : hdr::RetryCause::None;
+            s_force_key = key;
+
+            if (cause != hdr::RetryCause::None) {
+                if (s_force.refused() && key.policy == hdr::Policy::ForceOn) {
+                    spdlog::info("[Flat3D][hdr] {}: Force HDR On tries again", hdr::retry_text(cause));
+                }
+                s_force.rearm();
+            }
+        }
+
         hdr::Inputs in{};
         in.policy = flat3d_hdr_policy();
         in.engine = flat3d_engine_hdr();
@@ -3289,11 +3314,12 @@ void VR::update_flat3d_params() {
         in.extreme_compat = m_extreme_compat_mode->value();
         in.capture_must_stay_8bit = flat3d_hdr_capture_must_stay_8bit();
         in.eye_format_failed = flat3d_hdr_eye_format_failed();
+        in.display_hdr_known = display.valid;
+        in.display_hdr_on = display_hdr_on;
+        in.force_refused = s_force.refused();
 
         const auto decision = hdr::decide(in);
         m_flat3d_hdr_decision.store(decision, std::memory_order_release);
-
-        vrmod::flat3d::Flat3DDisplayHdr::get().refresh(g_framework->get_window());
 
         DXGI_FORMAT bb_fmt = DXGI_FORMAT_UNKNOWN;
         bool bb_pq = false;
@@ -3345,6 +3371,47 @@ void VR::update_flat3d_params() {
         };
         static HdrSwitchedOff s_hdr_switched_off{};
 
+        const int64_t now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+
+        // Force HDR On gives back what it switched on when the policy leaves it,
+        // when the decision now wants the engine in SDR (an output or a stereo
+        // target that cannot carry HDR - Force SDR below switches it off too),
+        // and when the game refused (below). The HDR switch goes back off only
+        // where UU3D switched it on; the output device and gamut go back to what
+        // the game had (UE4 picks the tonemapper output from the device alone).
+        const auto release_forced = [&](const char* why) {
+            const auto r = s_forced.release(now_ms);
+            m_flat3d_hdr_forced_on.store(false, std::memory_order_release);
+            spdlog::info("[Flat3D][hdr] Force HDR On: giving the game's HDR state back ({}) - {}output device {} "
+                         "gamut {}",
+                         why, r.switch_off ? "HDR output off, " : "", r.output_device, r.color_gamut);
+
+            GameThreadWorker::get().enqueue([r]() {
+                if (auto* engine = sdk::UEngine::get(); engine != nullptr) {
+                    if (r.switch_off) {
+                        engine->exec(L"r.HDR.EnableHDROutput 0");
+                    }
+                    engine->exec(L"r.HDR.Display.OutputDevice " + std::to_wstring(r.output_device));
+                    engine->exec(L"r.HDR.Display.ColorGamut " + std::to_wstring(r.color_gamut));
+                }
+            });
+        };
+
+        if (s_forced.active()) {
+            if (in.policy != hdr::Policy::ForceOn) {
+                release_forced("HDR Output changed");
+            } else if (decision.force_engine_sdr) {
+                release_forced(hdr::tag(decision.reason));
+            }
+        }
+
+        // While UU3D holds the engine's HDR on (and until the engine reports it
+        // off after a release), it is not the game's own: Force SDR below must
+        // not remember it for the restore.
+        const bool hdr_owned_by_uu3d = s_forced.owns(in.engine, now_ms);
+
         if (decision.force_engine_sdr && (swapchain_hdr || engine_hdr)) {
             static std::chrono::steady_clock::time_point last_sdr_nudge{};
             const auto now = std::chrono::steady_clock::now();
@@ -3361,8 +3428,9 @@ void VR::update_flat3d_params() {
                     }
                 });
 
-                // Remember what was switched off, to put it back (below).
-                if (engine_hdr) {
+                // Remember what was switched off, to put it back (below) -
+                // never a state UU3D itself switched on.
+                if (hdr::remember_as_games_own(engine_hdr, hdr_owned_by_uu3d)) {
                     s_hdr_switched_off.pending = true;
                     s_hdr_switched_off.device = in.engine.output_device;
                     s_hdr_switched_off.gamut = in.engine.color_gamut;
@@ -3378,15 +3446,29 @@ void VR::update_flat3d_params() {
         // so without this the user had to restart the game after choosing
         // Follow the Game or leaving Anaglyph. This only restores what UU3D
         // itself switched off in this session - it never turns HDR on in a game
-        // that had it off.
+        // that had it off, and never a state Force HDR On switched on
+        // (hdr::remember_as_games_own). Under Force HDR On the game's own HDR
+        // comes back this way too, before any force (ForceObservation::switching).
         //   The engine's own reaction to the switch may pick a stock output
         //   device; a game's own device (Hogwarts Legacy: 10) and its gamut are
         //   written back once the engine reports HDR on again.
         if (s_hdr_switched_off.pending && !decision.force_engine_sdr && in.engine.known) {
             const auto now = std::chrono::steady_clock::now();
+            // Only when the HDR picture that comes back is one UU3D can carry:
+            // with the remembered state on again the decision must not force
+            // SDR once more (a title whose capture must stay 8-bit, a failed HDR
+            // target, UE4 on D3D11 - those decisions only show once the engine
+            // reports HDR), or the two would switch it on and off in turn.
+            auto with_hdr_back = in;
+            with_hdr_back.engine.enabled = true;
+            with_hdr_back.engine.output_device = s_hdr_switched_off.device;
+            with_hdr_back.engine.color_gamut = s_hdr_switched_off.gamut;
+            const bool nothing_in_the_way =
+                (decision.reason == hdr::Reason::EngineSDR || decision.reason == hdr::Reason::ForceOnSwitching) &&
+                !hdr::decide(with_hdr_back).force_engine_sdr;
 
             if (!in.engine.enabled) {
-                if (decision.reason == hdr::Reason::EngineSDR && now - s_hdr_switched_off.at > std::chrono::seconds(5)) {
+                if (nothing_in_the_way && now - s_hdr_switched_off.at > std::chrono::seconds(5)) {
                     if (s_hdr_switched_off.attempts >= 3) {
                         s_hdr_switched_off.pending = false;
                         spdlog::warn("[Flat3D][hdr] the game's HDR did not come back on - switch it on in the game's "
@@ -3428,20 +3510,90 @@ void VR::update_flat3d_params() {
             }
         }
 
+        // Force HDR On: switch the engine's HDR output on (hdr::ForceAttempts;
+        // the decision says ForceOnSwitching only when nothing else is in the
+        // way and Windows HDR is on for the display). Not while the restore
+        // above is still putting the game's own HDR back.
+        if (in.policy == hdr::Policy::ForceOn) {
+            hdr::ForceObservation o{};
+            o.switching = decision.reason == hdr::Reason::ForceOnSwitching && !s_hdr_switched_off.pending;
+            o.engine = in.engine;
+            o.hdr_reached = decision.hdr();
+            o.swapchain_hdr = vrmod::flat3d::backbuffer_kind_of(bb_fmt) != hdr::BackBufferKind::Other;
+            o.now_ms = now_ms;
+
+            switch (s_force.step(o)) {
+            case hdr::ForceAction::SwitchOn:
+                s_forced.take(in.engine);
+                m_flat3d_hdr_forced_on.store(true, std::memory_order_release);
+                spdlog::info("[Flat3D][hdr] Force HDR On: switching the game's HDR output on (attempt {} of {})",
+                             s_force.attempts(), hdr::kForceMaxAttempts);
+
+                GameThreadWorker::get().enqueue([]() {
+                    if (auto* engine = sdk::UEngine::get(); engine != nullptr) {
+                        engine->exec(L"r.HDR.EnableHDROutput 1");
+                    }
+                });
+                break;
+
+            case hdr::ForceAction::SetDevice: {
+                s_forced.take(in.engine);
+                m_flat3d_hdr_forced_on.store(true, std::memory_order_release);
+                const int32_t device = hdr::forced_output_device(m_flat3d_hdr_use_windows_calibration->value(),
+                                                                 display.valid, display.max_nits);
+                spdlog::info("[Flat3D][hdr] Force HDR On: HDR output is on with SDR output device {} - setting device "
+                             "{}, gamut Rec2020 (attempt {} of {})",
+                             in.engine.output_device, device, s_force.attempts(), hdr::kForceMaxAttempts);
+
+                GameThreadWorker::get().enqueue([device]() {
+                    if (auto* engine = sdk::UEngine::get(); engine != nullptr) {
+                        engine->exec(L"r.HDR.Display.OutputDevice " + std::to_wstring(device));
+                        engine->exec(L"r.HDR.Display.ColorGamut " +
+                                     std::to_wstring((int32_t)hdr::ColorGamut::Rec2020));
+                    }
+                });
+                break;
+            }
+
+            case hdr::ForceAction::GiveUp:
+                if (decision.hdr()) {
+                    spdlog::warn("[Flat3D][hdr] Force HDR On: the game did not switch its HDR output on (the engine "
+                                 "reports HDR, its swapchain stayed SDR after {} attempts)",
+                                 s_force.attempts());
+                } else {
+                    spdlog::warn("[Flat3D][hdr] Force HDR On: the game did not switch its HDR output on (still SDR "
+                                 "after {} attempts)",
+                                 s_force.attempts());
+                }
+                if (s_forced.active()) {
+                    release_forced("the game refused HDR");
+                }
+                break;
+
+            default:
+                break;
+            }
+        }
+
         // One line per change of any input or of the decision (at most one a
         // second, so a flapping input cannot flood the log; the settled state
         // is still logged once the second has passed).
+        //   force: none / forced (UU3D holds the engine's HDR on) / refused,
+        //   and the attempts of the current Force HDR On round.
+        const uint8_t force_state = s_force.refused() ? 2 : s_forced.active() ? 1 : 0;
         struct HdrLogKey {
             hdr::Policy policy;
             uint64_t engine;
             DXGI_FORMAT bb_fmt;
             bool bb_pq;
             hdr::Decision decision;
+            uint8_t force_state;
+            uint32_t force_attempts;
             bool operator==(const HdrLogKey&) const = default;
         };
         static std::optional<HdrLogKey> s_logged{};
         static std::chrono::steady_clock::time_point s_logged_at{};
-        const HdrLogKey key{in.policy, hdr::pack(in.engine), bb_fmt, bb_pq, decision};
+        const HdrLogKey key{in.policy, hdr::pack(in.engine), bb_fmt, bb_pq, decision, force_state, s_force.attempts()};
         const auto now = std::chrono::steady_clock::now();
 
         if ((!s_logged.has_value() || !(*s_logged == key)) && now - s_logged_at >= std::chrono::seconds(1)) {
@@ -3458,11 +3610,13 @@ void VR::update_flat3d_params() {
                 }
             }
 
+            static constexpr const char* kForceStateText[]{"none", "forced", "refused"};
             spdlog::info("[Flat3D][hdr] policy={} engine={} -> {} | swapchain fmt={} pq_tracked={} | decision: "
-                         "target={} eye_pf={} force_sdr={} reason={}",
+                         "target={} eye_pf={} force_sdr={} reason={} | force={} attempts={}",
                          hdr::tag(in.policy), engine_text, hdr::name(hdr::encoding_of(in.engine)), (uint32_t)bb_fmt,
                          bb_pq ? 1 : 0, hdr::name(decision.target), hdr::pixel_format_name(decision.eye_pixel_format),
-                         decision.force_engine_sdr ? 1 : 0, hdr::tag(decision.reason));
+                         decision.force_engine_sdr ? 1 : 0, hdr::tag(decision.reason), kForceStateText[force_state],
+                         s_force.attempts());
         }
     }
 
@@ -5077,21 +5231,31 @@ void VR::flat3d_hdr_poll_engine() {
         sdk::IConsoleVariable* var;
         uint32_t lookups;
     };
-    // The renderer registers these at startup. r.HDR.Display.MaxLuminance
-    // exists from UE5.1 only: on older engines it stays missing after its lookups.
+    // The renderer registers these at startup. r.HDR.Display.MaxLuminance and
+    // MinLuminanceLog10 exist from UE5.1 only: on older engines they stay
+    // missing after their lookups (MinLuminanceLog10, a float, is only looked
+    // up and read where MaxLuminance exists; Force HDR On's calibration).
     static EngineHdrCVar s_cvars[]{
         {L"r.HDR.EnableHDROutput", nullptr, 0},
         {L"r.HDR.Display.OutputDevice", nullptr, 0},
         {L"r.HDR.Display.ColorGamut", nullptr, 0},
         {L"r.HDR.Display.MaxLuminance", nullptr, 0},
+        {L"r.HDR.Display.MinLuminanceLog10", nullptr, 0},
     };
+    constexpr size_t kMaxLuminance = 3;
+    constexpr size_t kMinLuminanceLog10 = 4;
     constexpr size_t kCount = sizeof(s_cvars) / sizeof(s_cvars[0]);
     std::optional<int32_t> values[kCount]{};
+    std::optional<float> min_luminance_log10{};
 
     const auto console_manager = sdk::FConsoleManager::get();
 
     for (size_t i = 0; i < kCount && console_manager != nullptr; ++i) {
         auto& c = s_cvars[i];
+
+        if (i == kMinLuminanceLog10 && s_cvars[kMaxLuminance].var == nullptr) {
+            continue;
+        }
 
         if (c.var == nullptr) {
             // The console object list is scanned linearly: look a missing name
@@ -5106,7 +5270,11 @@ void VR::flat3d_hdr_poll_engine() {
         }
 
         try {
-            values[i] = c.var->GetInt();
+            if (i == kMinLuminanceLog10) {
+                min_luminance_log10 = c.var->GetFloat();
+            } else {
+                values[i] = c.var->GetInt();
+            }
         } catch (...) {
             spdlog::warn("[Flat3D][hdr] could not read {}", utility::narrow(c.name));
             c.var = nullptr;
@@ -5119,9 +5287,143 @@ void VR::flat3d_hdr_poll_engine() {
     engine.enabled = values[0].value_or(0) != 0;
     engine.output_device = values[1].value_or(0);
     engine.color_gamut = values[2].value_or(0);
-    engine.max_nits = std::max(values[3].value_or(0), 0);
+    engine.max_nits = std::max(values[kMaxLuminance].value_or(0), 0);
 
     m_flat3d_engine_hdr.store(vrmod::flat3d::hdr::pack(engine), std::memory_order_release);
+
+    flat3d_hdr_apply_windows_calibration(engine, values[kMaxLuminance], min_luminance_log10);
+}
+
+// Force HDR On + "Use Windows HDR Calibration" (game thread, from the poll):
+// while UU3D holds the engine's HDR on, hand the display's range - the values a
+// Windows HDR Calibration profile changes - to the engine's tone curve.
+//   UE5.1+ (r.HDR.Display.MaxLuminance exists): MaxLuminance / MinLuminanceLog10
+//   from the display's peak / black (clamped, hdr::engine_max_luminance).
+//   UE4: only the two fixed curves; the stock PQ device (3 / 4) nearer the peak
+//   (hdr::forced_output_device; the 1000 nit curve with the toggle off).
+// Written only where the engine's value differs, and evaluated once each time
+// this starts to apply and once per change of the display read-out (or of the
+// toggle), so a game writing its own value back is not fought every second. A
+// game's own HDR (Follow the Game, or Force HDR On with the game's HDR on)
+// keeps its own values: nothing is written unless UU3D switched the HDR on.
+// UE5: the engine's values before the first write are put back when the
+// toggle goes off or the force ends.
+void VR::flat3d_hdr_apply_windows_calibration(const vrmod::flat3d::hdr::EngineHdr& engine,
+                                              std::optional<int32_t> max_luminance,
+                                              std::optional<float> min_luminance_log10) {
+    namespace hdr = vrmod::flat3d::hdr;
+
+    struct Calibration {
+        bool evaluated{false}; // the current key was compared (and written where it differed)
+        int32_t key_max{0};
+        int32_t key_min_micro{0};
+        int32_t key_device{0};
+        bool have_previous{false}; // UE5: the engine's values before the first write
+        int32_t previous_max{0};
+        float previous_min_log10{0.0f};
+    };
+    static Calibration s_cal{};
+
+    auto* const ue = sdk::UEngine::get();
+
+    if (ue == nullptr) {
+        return;
+    }
+
+    const auto display = vrmod::flat3d::Flat3DDisplayHdr::get().info();
+    const bool forced = flat3d_hdr_policy() == hdr::Policy::ForceOn &&
+                        m_flat3d_hdr_forced_on.load(std::memory_order_acquire);
+    const bool use = forced && m_flat3d_hdr_use_windows_calibration->value();
+    const bool engine_hdr = hdr::encoding_of(engine) != hdr::Encoding::SDR;
+
+    if (max_luminance.has_value()) {
+        // UE5.1+.
+        if (s_cal.have_previous && !use) {
+            const int32_t max = s_cal.previous_max;
+            const float min_log10 = s_cal.previous_min_log10;
+            s_cal = Calibration{};
+
+            spdlog::info("[Flat3D][hdr] Windows calibration released: engine peak {} nits, min log10 {:.3f} restored",
+                         max, min_log10);
+            ue->exec(L"r.HDR.Display.MaxLuminance " + std::to_wstring(max));
+            ue->exec(std::format(L"r.HDR.Display.MinLuminanceLog10 {:.3f}", min_log10));
+            return;
+        }
+
+        if (!use || !engine_hdr || !display.valid || display.max_nits <= 0.0f || !min_luminance_log10.has_value()) {
+            s_cal.evaluated = false;
+            return;
+        }
+
+        const int32_t want_max = hdr::engine_max_luminance(display.max_nits);
+        const float want_min_nits = hdr::engine_min_luminance_nits(display.min_nits);
+        const float want_min_log10 = hdr::engine_min_luminance_log10(display.min_nits);
+        const int32_t key_min_micro = (int32_t)(want_min_nits * 1000000.0f + 0.5f);
+
+        if (s_cal.evaluated && s_cal.key_max == want_max && s_cal.key_min_micro == key_min_micro) {
+            return;
+        }
+
+        s_cal.evaluated = true;
+        s_cal.key_max = want_max;
+        s_cal.key_min_micro = key_min_micro;
+
+        const bool differs =
+            *max_luminance != want_max || std::abs(*min_luminance_log10 - want_min_log10) > 0.005f;
+
+        if (!differs) {
+            return;
+        }
+
+        if (!s_cal.have_previous) {
+            s_cal.have_previous = true;
+            s_cal.previous_max = *max_luminance;
+            s_cal.previous_min_log10 = *min_luminance_log10;
+        }
+
+        spdlog::info("[Flat3D][hdr] Windows calibration -> engine: peak {} nits, min {:.4f} nits (was {} / log10 "
+                     "{:.3f})",
+                     want_max, want_min_nits, *max_luminance, *min_luminance_log10);
+        ue->exec(L"r.HDR.Display.MaxLuminance " + std::to_wstring(want_max));
+        ue->exec(std::format(L"r.HDR.Display.MinLuminanceLog10 {:.3f}", want_min_log10));
+        return;
+    }
+
+    // UE4: the device UU3D picks for its forced HDR (hdr::forced_output_device:
+    // nearer the display's peak with the toggle on, the 1000 nit curve with it
+    // off), also over a curve the engine's own sink chose. Only a stock PQ
+    // device is switched between the two curves; a game's own device (Hogwarts
+    // Legacy: 10) or an scRGB one never. After the force ends the device goes
+    // back with the rest of the forced state (hdr::ForcedState).
+    const bool stock_pq = engine.output_device == (int32_t)hdr::OutputDevice::HDR_ACES_1000nit_ST2084 ||
+                          engine.output_device == (int32_t)hdr::OutputDevice::HDR_ACES_2000nit_ST2084;
+    const bool display_readout = display.valid && display.max_nits > 0.0f;
+
+    if (!forced || !engine.known || !engine.enabled || !stock_pq || (use && !display_readout)) {
+        s_cal.evaluated = false;
+        return;
+    }
+
+    const int32_t want_device = hdr::forced_output_device(use, display.valid, display.max_nits);
+
+    if (s_cal.evaluated && s_cal.key_device == want_device) {
+        return;
+    }
+
+    s_cal.evaluated = true;
+    s_cal.key_device = want_device;
+
+    if (engine.output_device == want_device) {
+        return;
+    }
+
+    if (use) {
+        spdlog::info("[Flat3D][hdr] Windows calibration -> engine: output device {} (display peak {:.0f} nits)",
+                     want_device, display.max_nits);
+    } else {
+        spdlog::info("[Flat3D][hdr] Force HDR On: output device {} (Use Windows HDR Calibration is off)", want_device);
+    }
+    ue->exec(L"r.HDR.Display.OutputDevice " + std::to_wstring(want_device));
 }
 
 void VR::on_draw_sidebar_flat3d() {
@@ -5297,7 +5599,8 @@ void VR::on_draw_sidebar_flat3d() {
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Force SDR: switches the game's HDR output off.\n"
                               "Follow the Game: the game's own HDR reaches the 3D output\n"
-                              "(not with Anaglyph, Katanga or LeiaSR).");
+                              "(not with Anaglyph, Katanga or LeiaSR).\n"
+                              "Force HDR On: switches the game's HDR on too (DX12 or UE5, Windows HDR on).");
         }
         // Mirror the combo into the old toggle (also after the context menu's
         // "Reset to default", which draw() does not report), so an older build
@@ -5308,10 +5611,20 @@ void VR::on_draw_sidebar_flat3d() {
 
         const auto decision = flat3d_hdr_decision();
         const auto display = vrmod::flat3d::Flat3DDisplayHdr::get().info();
+        const char* forced = decision.hdr() && m_flat3d_hdr_forced_on.load(std::memory_order_acquire) ? " (forced)" : "";
         if (decision.hdr() && display.valid && display.max_nits > 0.0f) {
-            ImGui::TextDisabled("%s, display peak %.0f nits", hdr::status_text(decision), display.max_nits);
+            ImGui::TextDisabled("%s%s, display peak %.0f nits", hdr::status_text(decision), forced, display.max_nits);
         } else {
-            ImGui::TextDisabled("%s", hdr::status_text(decision));
+            ImGui::TextDisabled("%s%s", hdr::status_text(decision), forced);
+        }
+
+        if (flat3d_hdr_policy() == hdr::Policy::ForceOn) {
+            m_flat3d_hdr_use_windows_calibration->draw("Use Windows HDR Calibration");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Gives the engine the display's calibrated peak and black level\n"
+                                  "(UE4: picks its 1000 or 2000 nit curve).\n"
+                                  "Only while UU3D holds the game's HDR on.");
+            }
         }
 
         if (flat3d_hdr_policy() != hdr::Policy::ForceSDR) {
