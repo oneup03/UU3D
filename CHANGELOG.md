@@ -10,6 +10,31 @@ root, Modern under `modern\`), so entries apply to both unless a heading says
 otherwise. Earlier nightlies were a single build, alternating between the two
 bases depending on which branch produced them.
 
+## Unreleased
+
+### Added
+- **HDR pass-through (experimental, DX12).** *Force SDR Output* on the 3D
+  Display page is now **HDR Output**: *Force SDR* (the default, as before) or
+  *Follow the Game*. With *Follow the Game*, a game that outputs HDR keeps
+  its own HDR picture in Side-by-Side, Top-and-Bottom, interlaced,
+  checkerboard, Dual Display and Frame Packed output. Anaglyph, Katanga and
+  LeiaSR still switch the game to SDR. A line under the setting says what is
+  in effect and why.
+  - Why HDR looked washed out before: UU3D made the game render its eyes in
+    8 bits and then encoded them to HDR a second time. The eyes now keep the
+    game's 10-bit or floating-point HDR format, including the right eye under
+    *Native Stereo Fix* on Unreal Engine 4, and are passed through untouched.
+  - The HUD, the UU3D menu and the cursor are drawn at the Windows *SDR
+    content brightness* (*HUD Brightness: Auto*), or at a level you set.
+  - 3D screenshots of an HDR picture are saved as a normal SDR JPG.
+  - Frame generation follows the game's HDR format.
+  - If the game will not give UU3D an HDR render target, it falls back to
+    SDR and says so. An old profile with *Force SDR Output* turned off becomes
+    *Follow the Game*.
+  - Not yet: *Native Stereo Fix* on Unreal Engine 5, LeiaSR, and switching
+    HDR on in games that have no HDR option. Windows Auto HDR is neither
+    switched on nor blocked by UU3D.
+
 ## Nightly 00056
 
 ### Added
