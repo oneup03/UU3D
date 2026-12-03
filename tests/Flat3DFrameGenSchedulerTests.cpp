@@ -1332,11 +1332,41 @@ void test_provider_dir(int& failures) {
     expect(fg::provider_dir_for(L"modern", dll, none) == L"modern", "provider: no parent component");
     expect(fg::provider_dir_for(L"", dll, none).empty(), "provider: empty directory stays empty");
 }
+// Camera cut or fast motion (translation_is_cut): only a step out of line with
+// the camera's recent speed restarts the interpolator.
+void test_translation_cut(int& failures) {
+    auto expect = [&](bool ok, const char* what) {
+        if (!ok) {
+            ++failures;
+            std::cerr << "FAILED: " << what << '\n';
+        }
+    };
+    const double floor_m = 2.0;
+
+    expect(!fg::translation_is_cut(0.5, 33.0, 15.0, floor_m), "cut: a step under the floor is never a cut");
+    expect(fg::translation_is_cut(5.0, 33.0, -1.0, floor_m), "cut: over the floor with no speed history is a cut");
+    expect(fg::translation_is_cut(5.0, 0.0, 40.0, floor_m), "cut: over the floor with no frame time is a cut");
+    // Surfing at 60 m/s, an eye's frames 66 ms apart: 4 m a step, steady.
+    expect(!fg::translation_is_cut(4.0, 66.0, 60.0, floor_m), "cut: steady fast motion is not a cut");
+    // The same speed across a long frame (a hitch three times as long).
+    expect(!fg::translation_is_cut(12.0, 200.0, 60.0, floor_m), "cut: a hitch at the same speed is not a cut");
+    // Accelerating hard: twice the speed of the step before.
+    expect(!fg::translation_is_cut(8.0, 66.0, 60.0, floor_m), "cut: doubling the speed is not a cut");
+    // Standing still, then 5 m in one step: a teleport / camera switch.
+    expect(fg::translation_is_cut(5.0, 33.0, 0.0, floor_m), "cut: a jump from rest is a cut");
+    // Walking at 4 m/s, then 6 m in one step.
+    expect(fg::translation_is_cut(6.0, 33.0, 4.0, floor_m), "cut: a jump while walking is a cut");
+    // A cutscene cut while surfing: 30 m in a step that speed covers 4 m of.
+    expect(fg::translation_is_cut(30.0, 66.0, 60.0, floor_m), "cut: a jump while moving fast is a cut");
+    // Far beyond the floor at any speed.
+    expect(fg::translation_is_cut(60.0, 66.0, 500.0, floor_m), "cut: a step of 25 floors is always a cut");
+}
 } // namespace
 
 int test_flat3d_framegen_scheduler() {
     int failures{};
     test_provider_dir(failures);
+    test_translation_cut(failures);
     test_synced(failures);
     test_afr(failures);
     test_native(failures);

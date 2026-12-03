@@ -1320,6 +1320,7 @@ void InputResolver::reset_eye(int eye) {
     for (int e = 0; e < 2; ++e) {
         if (eye < 0 || eye == e) {
             m_eye[e].have_prev = false;
+            m_eye[e].prev_speed_mps = -1.0;
         }
     }
 }
@@ -1501,8 +1502,16 @@ bool InputResolver::resolve_eye(ID3D12GraphicsCommandList* cmd, int eye, uint32_
         const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
         const double rot = rotation_delta_deg(prev.view_to_world, cur.view_to_world);
         const double fov_ratio = std::fabs((double)cur.projection.m[5] / (double)prev.projection.m[5]);
-        jumped = dist > m_thresholds.max_translation_m || rot > m_thresholds.max_rotation_deg ||
-                 fov_ratio > m_thresholds.max_fov_ratio || fov_ratio < 1.0 / m_thresholds.max_fov_ratio;
+        // Translation: a cut only when out of line with the recent camera
+        // speed (fast steady motion is not one). The frame time is the
+        // eye's own (two engine frames under Alternating).
+        const double step_ms = qpc_to_ms(cur.qpc - prev.qpc);
+        const bool step_timed = step_ms >= 1.0 && step_ms <= 1000.0;
+        jumped = translation_is_cut(dist, step_timed ? step_ms : 0.0, e.prev_speed_mps,
+                                    m_thresholds.max_translation_m) ||
+                 rot > m_thresholds.max_rotation_deg || fov_ratio > m_thresholds.max_fov_ratio ||
+                 fov_ratio < 1.0 / m_thresholds.max_fov_ratio;
+        e.prev_speed_mps = step_timed ? dist / (step_ms / 1000.0) : -1.0;
     }
 
     // --- descriptors (rotating set)
