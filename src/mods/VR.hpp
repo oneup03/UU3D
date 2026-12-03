@@ -1817,10 +1817,8 @@ private:
     // A 3D screenshot capture is running (set by the D3D12 side; frame
     // generation stands down so the capture holds real pairs).
     std::atomic<bool> m_flat3d_framegen_screenshot{false};
-    // The game's own frame generation as last checked (GameFrameGenCause) and
-    // the cvar value behind DLSSG_ON / FSRFI_ON.
+    // The game's own frame generation as last checked (GameFrameGenCause).
     std::atomic<uint8_t> m_fg_game_cause{(uint8_t)GameFrameGenCause::CHECKING};
-    std::atomic<int32_t> m_fg_game_value{0};
     // Debug (advanced): under Flat3D + Native Stereo, skip every other engine tick
     // or viewport draw (the Synced Sequential Method picks which) with no forced
     // redraw, and log whether the skipped frames still present. Off by default.

@@ -318,6 +318,32 @@ struct Flat3DCompositorD3D12::FrameGen {
             return "off";
         }
     }
+
+    // The same states in a few words, for the menu's one status line.
+    static const char* state_label(State s) {
+        switch (s) {
+        case State::PROVING:
+            return "Starting";
+        case State::GENERATING:
+            return "Generating";
+        case State::NO_PAIR:
+            return "Idle (camera still or menu)";
+        case State::NO_RECORD:
+            return "Idle (menu or loading)";
+        case State::NO_DEPTH:
+            return "Idle (no depth for this frame)";
+        case State::NO_CAMERA:
+            return "Idle (no camera data for this frame)";
+        case State::DISPATCH_FAIL:
+            return "Idle (FSR error, see log)";
+        case State::NATIVE_WAIT:
+            return "Starting (checking both eyes)";
+        case State::NATIVE_CADENCE:
+            return "Idle (frame pacing not steady, see log)";
+        default:
+            return "Off";
+        }
+    }
 };
 
 Flat3DCompositorD3D12::Flat3DCompositorD3D12() = default;
@@ -3359,6 +3385,7 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         fg.nsf_why_published = in.nsf_left_why;
         m_fg_status.active = fg.active;
         m_fg_status.state = FrameGen::state_text(fg.active ? fg.state : FrameGen::State::OFF);
+        m_fg_status.label = FrameGen::state_label(fg.active ? fg.state : FrameGen::State::OFF);
         if (fg.active && fg.state == FrameGen::State::NATIVE_WAIT && fg.native_missing[0] != '\0') {
             m_fg_status.state += std::string{" - missing: "} + fg.native_missing;
         }

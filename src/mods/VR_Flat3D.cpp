@@ -50,6 +50,7 @@
 #include "vr/GameDepthCapture.hpp"
 #include "vr/flat3d/Flat3DAutoConvergence.hpp"
 #include "vr/flat3d/Flat3DDisplayTiming.hpp"
+#include "vr/flat3d/Flat3DFrameGenScheduler.hpp"
 
 #include "VR.hpp"
 
@@ -4514,96 +4515,103 @@ VR::Flat3DFrameGenBlock VR::flat3d_framegen_block_before_game() const {
     return FG_ARMED;
 }
 
+// The FSR frame generation runtime: one file for both backends, at the package root.
+static constexpr const wchar_t* kFlat3DFrameGenProviderDll = L"amd_fidelityfx_framegeneration_dx12.dll";
+static constexpr const char* kFlat3DFrameGenMissing =
+    "Unavailable - amd_fidelityfx_framegeneration_dx12.dll is missing from the UU3D folder.";
+
+// The folder our FSR frame generation runtime is loaded from: the backend's
+// own, or the package root for a backend that sits in 'modern' without a copy
+// (framegen::provider_dir_for - the runtime ships once for both backends).
+static const std::wstring& flat3d_framegen_provider_dir() {
+    static const std::wstring s_dir = [] {
+        const auto dir = utility::get_module_directoryw(GetModuleHandleW(L"UEVRBackend.dll"));
+        if (!dir.has_value()) {
+            return std::wstring{};
+        }
+        return vrmod::flat3d::framegen::provider_dir_for(*dir, kFlat3DFrameGenProviderDll, [](const std::wstring& path) {
+            return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        });
+    }();
+    return s_dir;
+}
+
 std::string VR::flat3d_framegen_status_reason() const {
+    // One short line each: this is the menu's status text (and the log's
+    // "not armed" line; the details of a blocked case are in the log lines of
+    // the code that measured it).
     switch (flat3d_framegen_block()) {
     case FG_ARMED:
         return {};
     case FG_OPTION_OFF:
         return g_framework->is_dx11() ? "Requires DX12." : "Off.";
     case FG_NOT_FLAT3D:
-        return "3D Display mode is not the active runtime.";
+        return "3D Display mode is not active.";
     case FG_NOT_DX12:
         return "Requires DX12.";
     case FG_BACKEND_PENDING:
-        return "Loading the FSR frame generation runtime...";
+        return "Loading FSR...";
     case FG_BACKEND_FAILED: {
         auto backend = m_d3d12.get_flat3d_framegen_status().backend;
         if (backend.rfind("provider DLL not found", 0) == 0) {
-            return "Unavailable - amd_fidelityfx_framegeneration_dx12.dll is missing next to UEVRBackend.dll.";
+            return kFlat3DFrameGenMissing;
         }
-        return "Unavailable for this session - " + backend;
+        return "Unavailable this session - " + backend;
     }
     case FG_METHOD_NATIVE:
         return "Not supported with this rendering method.";
     case FG_METHOD_AFW:
-        return "Not available with Alternate Frame Warping (AFW). Use Rendering Method = Alternating/AFR or "
-               "Synchronized Sequential with Frame Generation instead.";
+        return "Not available with AFW - use Alternating/AFR or Synchronized Sequential.";
     case FG_NO_PRESENT_ON_SKIP:
-        return "This game does not present on skipped frames - use Synced Sequential or AFR";
+        return "Not possible with Native Stereo in this game - use Synchronized Sequential or AFR.";
     case FG_NSF_DEPTH_SOURCE: // no longer returned (any depth source arms)
         return "Off - Native Stereo Fix: no usable depth source.";
     case FG_NSF_LEFT_DEPTH: {
-        const auto detail = m_fg_nsf_windows.load(std::memory_order_relaxed);
-        const std::string count = std::to_string(detail);
+        const std::string count = std::to_string(m_fg_nsf_windows.load(std::memory_order_relaxed));
         switch ((Flat3DNsfLeftDepth)m_fg_nsf_left_depth.load(std::memory_order_relaxed)) {
         case Flat3DNsfLeftDepth::DSV_NO_CAPTURE:
-            return "Off - Native Stereo Fix: the DSV Observer has captured no scene depth - it saw no depth buffer of "
-                   "the display's shape, at display or render resolution, being written and read. Use Depth Source "
-                   "= DLSS Depth or Engine Pool.";
+            return "Off - DSV Observer found no scene depth. Try Depth Source = DLSS Depth or Engine Pool.";
         case Flat3DNsfLeftDepth::DSV_PREVIOUS_FRAME:
-            return "Off - Native Stereo Fix: the DSV Observer only sees the previous frame's depth in this title (no "
-                   "same-frame depth windows). Use Depth Source = DLSS Depth or Engine Pool.";
+            return "Off - DSV Observer only has the previous frame's depth here. Try Depth Source = DLSS Depth or "
+                   "Engine Pool.";
         case Flat3DNsfLeftDepth::DSV_WINDOWS:
-            return "Off - Native Stereo Fix: " + count + " same-frame depth windows per frame - more than the DSV "
-                   "Observer captures, and they do not split evenly between the two scene passes, so its depth may "
-                   "be the left eye's. Use Depth Source = DLSS Depth or Engine Pool.";
+            return "Off - DSV Observer cannot tell the two eyes' depth apart here (" + count +
+                   " depth passes per frame). Try Depth Source = DLSS Depth or Engine Pool.";
         case Flat3DNsfLeftDepth::DSV_STALE:
-            return "Off - Native Stereo Fix: the DSV Observer stopped capturing scene depth (none for 3 s). Use Depth "
-                   "Source = DLSS Depth or Engine Pool if this stays.";
+            return "Off - DSV Observer stopped capturing depth. Try Depth Source = DLSS Depth or Engine Pool if this "
+                   "stays.";
         case Flat3DNsfLeftDepth::DLSS_NO_INPUT:
-            return "Off - Native Stereo Fix: DLSS Depth has no DLSS input - turn DLSS on in the game, or use Depth "
-                   "Source = Engine Pool.";
+            return "Off - Depth Source = DLSS Depth needs DLSS on in the game. Or use Engine Pool.";
         case Flat3DNsfLeftDepth::DLSS_STALE:
-            return "Off - Native Stereo Fix: DLSS has not run for 3 s (menu or loading screen?) - DLSS Depth has no "
-                   "depth for the frames shown. Waiting for DLSS; Engine Pool works without it.";
+            return "Waiting for DLSS to run (menu or loading screen?).";
         case Flat3DNsfLeftDepth::DLSS_ONE_PASS:
-            return "Off - Native Stereo Fix: DLSS ran " + count + " time(s) per frame - only one of the two scene "
-                   "passes uses it, so its depth cannot be assigned to an eye. Use Depth Source = Engine Pool.";
+            return "Off - DLSS runs for one eye only in this game (" + count +
+                   " per frame). Use Depth Source = Engine Pool.";
         case Flat3DNsfLeftDepth::POOL_MISSING:
-            return "Off - Native Stereo Fix: Engine Pool has not found SceneDepthZ (for 3 s). Try Depth Source = DLSS "
-                   "Depth or DSV Observer.";
+            return "Off - Engine Pool found no scene depth. Try Depth Source = DLSS Depth or DSV Observer.";
         case Flat3DNsfLeftDepth::PER_DRAW_MISSING:
-            return "Off - Native Stereo Fix: Per-Draw Capture has no draw-attributed scene depth (it cannot see depth "
-                   "created before UU3D loaded). Use Depth Source = Engine Pool or DLSS Depth.";
+            return "Off - Per-Draw Capture has no scene depth. Use Depth Source = Engine Pool or DLSS Depth.";
         default:
-            return "Off - Native Stereo Fix: the right eye's depth is missing, so neither eye has depth.";
+            return "Off - no scene depth for either eye.";
         }
     }
     case FG_EXTREME_COMPAT:
-        return "Not supported with Extreme Compatibility Mode yet.";
-    case FG_GAME_FRAMEGEN: {
-        const int32_t value = m_fg_game_value.load(std::memory_order_relaxed);
+        return "Not supported with Extreme Compatibility Mode.";
+    case FG_GAME_FRAMEGEN:
         switch (flat3d_game_framegen_cause()) {
         case GameFrameGenCause::CHECKING:
             return "Checking the game's own frame generation...";
         case GameFrameGenCause::DLSSG_ON:
-            return "Off - the game's DLSS Frame Generation is on (r.Streamline.DLSSG.Enable=" + std::to_string(value) +
-                   ") and did not switch off. Turn it off in the game's settings.";
         case GameFrameGenCause::DLSSG_UNREADABLE:
-            return "Off - DLSS Frame Generation (nvngx_dlssg.dll) is loaded and r.Streamline.DLSSG.Enable could not "
-                   "be read. Turn the game's frame generation off; if this stays, the title cannot use ours yet.";
+            return "Off - turn DLSS Frame Generation off in the game's settings.";
         case GameFrameGenCause::FSRFI_ON:
-            return "Off - the game's FSR Frame Generation is on (r.FidelityFX.FI.Enabled=" + std::to_string(value) +
-                   ") and did not switch off. Turn it off in the game's settings.";
         case GameFrameGenCause::FSRFI_UNREADABLE:
-            return "Off - the game loaded its own FSR frame generation runtime and r.FidelityFX.FI.Enabled could not "
-                   "be read. Turn the game's frame generation off; if this stays, the title cannot use ours yet.";
+            return "Off - turn FSR Frame Generation off in the game's settings.";
         default:
-            return "Off - the game's own frame generation is active.";
+            return "Off - turn the game's own frame generation off.";
         }
-    }
     case FG_SCREENSHOT:
-        return "Paused while a 3D screenshot is captured.";
+        return "Paused for a 3D screenshot.";
     }
 
     return {};
@@ -4645,8 +4653,9 @@ void VR::flat3d_framegen_log_transition() {
     }
 }
 
-// A module with this base name loaded from anywhere but the backend's own
-// directory (our FSR provider has a same-named copy there). Game thread, once a
+// A module with this base name loaded from anywhere but the folder our own
+// FSR runtime is loaded from (a same-named file: the package root, which is
+// NOT the backend's folder for the modern backend). Game thread, once a
 // second at most.
 static bool flat3d_game_loaded_module(const wchar_t* base_name) {
     HMODULE mods[1024]{};
@@ -4654,10 +4663,7 @@ static bool flat3d_game_loaded_module(const wchar_t* base_name) {
     if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &needed)) {
         return GetModuleHandleW(base_name) != nullptr;
     }
-    static const std::wstring s_own_dir = [] {
-        const auto dir = utility::get_module_directoryw(GetModuleHandleW(L"UEVRBackend.dll"));
-        return dir.has_value() ? *dir : std::wstring{};
-    }();
+    const std::wstring& s_own_dir = flat3d_framegen_provider_dir();
     const size_t n = std::min<size_t>(needed / sizeof(HMODULE), std::size(mods));
     for (size_t i = 0; i < n; ++i) {
         wchar_t path[MAX_PATH * 2]{};
@@ -4777,24 +4783,20 @@ void VR::flat3d_framegen_neutralise_game_framegen() {
     const auto& dlssg = s_cvars[0];
     const auto& fsrfi = s_cvars[1];
     const bool dlssg_module = GetModuleHandleW(L"nvngx_dlssg.dll") != nullptr;
-    const bool fsrfi_module = flat3d_game_loaded_module(L"amd_fidelityfx_framegeneration_dx12.dll");
+    const bool fsrfi_module = flat3d_game_loaded_module(kFlat3DFrameGenProviderDll);
     const auto unknown = [](CVarState st) { return st == CVarState::ABSENT || st == CVarState::UNREADABLE; };
 
     GameFrameGenCause cause = GameFrameGenCause::NONE;
-    int32_t value = 0;
     if (dlssg.state == CVarState::ON) {
         cause = GameFrameGenCause::DLSSG_ON;
-        value = dlssg.value;
     } else if (unknown(dlssg.state) && dlssg_module) {
         cause = GameFrameGenCause::DLSSG_UNREADABLE;
     } else if (fsrfi.state == CVarState::ON) {
         cause = GameFrameGenCause::FSRFI_ON;
-        value = fsrfi.value;
     } else if (unknown(fsrfi.state) && fsrfi_module) {
         cause = GameFrameGenCause::FSRFI_UNREADABLE;
     }
 
-    m_fg_game_value.store(value, std::memory_order_relaxed);
     const auto previous = (GameFrameGenCause)m_fg_game_cause.exchange((uint8_t)cause, std::memory_order_acq_rel);
 
     if (previous != cause) {
@@ -4913,21 +4915,17 @@ void VR::on_draw_sidebar_flat3d() {
                           "while the 3D app covers the game window, with t.MaxFPS uncapped - use\n"
                           "this if you see a stutter every few minutes with those outputs.\n"
                           "Native Stereo + Frame Generation: No-Tear Fast and Use In-Game Setting\n"
-                          "present at interval 1 (t.MaxFPS uncapped) while it runs - the generated\n"
-                          "and the real pair are submitted back to back and need the display to\n"
-                          "space them.");
+                          "present at interval 1 while it generates.");
     }
 
-    // Frame Generation: usable under DX12 when the FSR runtime sits next to the
-    // backend and has not failed this session (an option that is already on can
-    // always be turned off). Transient reasons (method, warmup, screenshot) show
-    // as status only.
+    // Frame Generation: usable under DX12 when the FSR runtime is in the package
+    // and has not failed this session (an option that is already on can always
+    // be turned off). One status line; the details are in its tooltip.
     {
         static const bool s_provider_present = [] {
-            const auto dir = utility::get_module_directoryw(GetModuleHandleW(L"UEVRBackend.dll"));
-            return dir.has_value() &&
-                   GetFileAttributesW((*dir + L"\\amd_fidelityfx_framegeneration_dx12.dll").c_str()) !=
-                       INVALID_FILE_ATTRIBUTES;
+            const auto& dir = flat3d_framegen_provider_dir();
+            return !dir.empty() && GetFileAttributesW((dir + L"\\" + kFlat3DFrameGenProviderDll).c_str()) !=
+                                       INVALID_FILE_ATTRIBUTES;
         }();
         const auto backend = m_d3d12.get_flat3d_framegen_backend();
         const bool usable = !g_framework->is_dx11() && s_provider_present &&
@@ -4937,65 +4935,43 @@ void VR::on_draw_sidebar_flat3d() {
         m_flat3d_framegen->draw("Frame Generation");
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip("Per-eye AMD FSR 3.1 frame generation: each eye is interpolated on its\n"
-                              "own before the 3D pack, so every refresh shows a complete new stereo pair.\n"
-                              "Synchronized Sequential: the game runs at HALF the pair rate and latency\n"
-                              "rises by about one pair interval. Alternating/AFR: every present shows a\n"
-                              "time-matched pair (one eye generated) instead of a fresh and a stale eye,\n"
-                              "one engine frame late. Native Stereo (incl. Native Stereo Fix): the game\n"
-                              "skips every other tick or draw (Synced Sequential Method picks which) and\n"
-                              "the presents alternate between a generated pair and the real one, one\n"
-                              "engine frame late. Not available with AFW. DX12 only.\n"
-                              "Moving objects use the game's DLSS or UE velocity motion vectors\n"
-                              "(AFR / Synced: while the Ghosting Fix is active), camera motion\n"
-                              "otherwise. The game's own frame generation is switched off while\n"
-                              "this runs. VSync Override keeps its meaning: No-Tear Fast caps the\n"
-                              "game at 1x refresh (Native: interval 1).");
+            ImGui::SetTooltip("Generates every other frame for each eye (AMD FSR 3.1), so the game\n"
+                              "renders half of the frames shown. Adds about one frame of latency.\n"
+                              "DX12 only. Works with Alternating/AFR, Synchronized Sequential, Native\n"
+                              "Stereo and Native Stereo Fix - not with AFW.\n"
+                              "The game's own frame generation is switched off while this is on.");
         }
 
         if (const auto reason = flat3d_framegen_status_reason(); !reason.empty()) {
             if (!usable || m_flat3d_framegen->value()) {
-                text_disabled_wrapped(!s_provider_present && !g_framework->is_dx11()
-                                          ? "Unavailable - amd_fidelityfx_framegeneration_dx12.dll is missing next to "
-                                            "UEVRBackend.dll."
-                                          : reason.c_str());
+                text_disabled_wrapped(!s_provider_present && !g_framework->is_dx11() ? kFlat3DFrameGenMissing
+                                                                                     : reason.c_str());
             }
         } else {
             const auto st = m_d3d12.get_flat3d_framegen_status();
-            const std::string state = "State: " + (st.state.empty() ? std::string{"starting"} : st.state);
-            text_disabled_wrapped(state.c_str());
-            // Wrapped: under the Native Stereo Fix the line names both eyes' depth.
-            const std::string depth_line = "FSR " + (st.provider.empty() ? std::string{"?"} : st.provider) +
-                                           " | depth: " + (st.depth.empty() ? std::string{"?"} : st.depth);
-            text_disabled_wrapped(depth_line.c_str());
-            ImGui::TextDisabled("Motion vectors: %s", st.mv.empty() ? "?" : st.mv.c_str());
-            if (!st.mv_note.empty()) {
-                text_disabled_wrapped(st.mv_note.c_str());
-            }
-            ImGui::TextDisabled("Last 5 s: %u generated, %u real | %.0f MB per eye", st.generated, st.real,
-                                (double)st.memory_per_eye / (1024.0 * 1024.0));
-            if (!st.vram.empty()) {
-                if (st.vram_warn) {
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.65f, 0.2f, 1.0f));
-                    ImGui::TextWrapped("%s", st.vram.c_str());
-                    ImGui::PopStyleColor();
-                } else {
-                    text_disabled_wrapped(st.vram.c_str());
+            ImGui::TextDisabled("%s: %u generated, %u real (last 5 s)", st.label.empty() ? "Starting" : st.label.c_str(),
+                                st.generated, st.real);
+            if (ImGui::IsItemHovered()) {
+                std::string details = "FSR " + (st.provider.empty() ? std::string{"?"} : st.provider) + ", " +
+                                      std::to_string(st.memory_per_eye / (1024 * 1024)) + " MB per eye\n" +
+                                      "Depth: " + (st.depth.empty() ? std::string{"?"} : st.depth) + "\n" +
+                                      "Motion vectors: " + (st.mv.empty() ? std::string{"?"} : st.mv);
+                if (!st.mv_note.empty()) {
+                    details += "\n" + st.mv_note;
                 }
-            }
-            if (is_flat3d_framegen_native_cadence()) {
-                if (flat3d_framegen_native_pacing()) {
-                    text_disabled_wrapped("The game runs at half the pair rate: every other tick / draw is skipped "
-                                          "and its present shows the real pair.");
-                    if (m_flat3d_vsync->value() == 2) {
-                        text_disabled_wrapped("No-Tear Fast presents at interval 1 here, with t.MaxFPS uncapped: the "
-                                              "generated and the real pair are submitted back to back, so interval 0 "
-                                              "would discard the generated one.");
-                    } else if (m_flat3d_vsync->value() == 0) {
-                        text_disabled_wrapped("Use In-Game Setting presents at interval 1 here: the generated and the "
-                                              "real pair are submitted back to back and must be spaced by the display.");
-                    }
+                if (!st.vram.empty()) {
+                    details += "\n" + st.vram;
                 }
+                if (is_flat3d_framegen_native_cadence() && flat3d_framegen_native_pacing() &&
+                    (m_flat3d_vsync->value() == 2 || m_flat3d_vsync->value() == 0)) {
+                    details += "\nVSync Override presents at interval 1 while this generates.";
+                }
+                ImGui::SetTooltip("%s", details.c_str());
+            }
+            if (st.vram_warn && !st.vram.empty()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.65f, 0.2f, 1.0f));
+                ImGui::TextWrapped("%s", st.vram.c_str());
+                ImGui::PopStyleColor();
             }
         }
     }

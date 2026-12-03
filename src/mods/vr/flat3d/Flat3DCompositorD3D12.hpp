@@ -154,7 +154,8 @@ public:
     struct FrameGenStatus {
         std::string backend{};        // Backend::status() or why the backend failed
         std::string provider{};       // "3.1.6", empty before the first context
-        std::string state{};          // "generating", "waiting for ...", ...
+        std::string state{};          // "generating", "waiting for ...", ... (the log's wording)
+        std::string label{};          // the same state in a few words, for the menu
         std::string depth{};          // depth source name (+ trust)
         std::string mv{};             // motion vector tier of each eye's last dispatch ("L: ..., R: ...")
         std::string mv_note{};        // why a higher tier was not used (empty when both eyes use DLSS)
