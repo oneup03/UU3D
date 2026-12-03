@@ -898,8 +898,8 @@ public:
     }
     // NGX EvaluateFeature hook: the DLSS depth input is the scene depth. Tells
     // the DSV Observer which of several same-shaped depth targets to capture.
-    void note_flat3d_scene_depth(ID3D12Resource* depth) {
-        m_d3d12.note_flat3d_scene_depth(depth);
+    void note_flat3d_scene_depth(ID3D12Resource* depth, ID3D12GraphicsCommandList* command_list) {
+        m_d3d12.note_flat3d_scene_depth(depth, command_list);
     }
 
     // The "DLSS Depth" source snapshots the game's DLSS input depth into our own

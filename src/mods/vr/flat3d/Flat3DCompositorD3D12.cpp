@@ -177,11 +177,6 @@ struct Flat3DCompositorD3D12::FrameGen {
     uint64_t ts_hz{0};
     double disp_ms_sum{0.0};
     uint32_t disp_samples{0};
-    // How long composite() waited for its ring slot's previous work (three
-    // presents old) to finish on the GPU: about zero with GPU headroom, a
-    // large share of the frame time when the GPU is the limit.
-    double gpu_wait_ms_sum{0.0};
-    uint32_t gpu_wait_samples{0};
 
     // 5 s window (presents actually shown generated / real, inputs missing).
     std::chrono::steady_clock::time_point window_start{};
@@ -1785,13 +1780,7 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
 
     // Waiting the fence here guarantees this slot's depth readback buffer is
     // idle — harvest it BEFORE re-recording.
-    const auto wait_begin = std::chrono::steady_clock::now();
     ctx.wait(INFINITE);
-    if (m_fg != nullptr) {
-        m_fg->gpu_wait_ms_sum +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_begin).count();
-        ++m_fg->gpu_wait_samples;
-    }
 
     if (m_depth_copied[slot]) {
         read_depth_slot(slot, nearz_uu, out_center_uu, out_nearest_uu);
@@ -3236,7 +3225,6 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
     if (now - fg.window_start >= std::chrono::seconds(5)) {
         const auto st = fg.scheduler.consume_stats();
         const double disp_ms = fg.disp_samples != 0 ? fg.disp_ms_sum / (double)fg.disp_samples : 0.0;
-        const double gpu_wait_ms = fg.gpu_wait_samples != 0 ? fg.gpu_wait_ms_sum / (double)fg.gpu_wait_samples : 0.0;
         const uint64_t mem = fg.backend.context_memory_bytes(0) + fg.backend.context_memory_bytes(1);
 
         // Video memory of the adapter: use / budget in the 5 s line, a warning
@@ -3288,7 +3276,7 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
             // frames it did / frames it was wanted; the reason for a miss).
             spdlog::info("[Flat3D][framegen] method={} gen={} real={} idle={} resets={} chain_breaks={} depth={} "
                          "ldepth={} ldepth_n=split:{},pair:{},reproj:{} mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} "
-                         "rmv_from_left={}/{} ({}) disp_ms={:.2f} gpu_wait_ms={:.2f} mem_mb={} vram_mb={}",
+                         "rmv_from_left={}/{} ({}) disp_ms={:.2f} mem_mb={} vram_mb={}",
                          in.method, fg.shown_gen, fg.shown_real, st.idle, st.resets, st.chain_breaks, in.depth_tag,
                          FrameGen::nsf_left_tag(fg.nsf_left),
                          fg.nsf_left_n[(int)framegen::NsfLeftDepth::DSV_SPLIT],
@@ -3297,14 +3285,14 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                          FrameGen::tier_tag(fg.eye_tier[1]), tier_n(framegen::MotionTier::DLSS_INPUTS),
                          tier_n(framegen::MotionTier::UE_VELOCITY), tier_n(framegen::MotionTier::CAMERA_ONLY),
                          fg.borrowed_n, fg.borrowed_n + fg.borrow_miss_n, fg.resolver.borrow_status(), disp_ms,
-                         gpu_wait_ms, mem >> 20, vram_tag);
+                         mem >> 20, vram_tag);
         } else {
             spdlog::info("[Flat3D][framegen] method={} gen={} real={} idle={} resets={} chain_breaks={} depth={} "
-                         "mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} disp_ms={:.2f} gpu_wait_ms={:.2f} mem_mb={} vram_mb={}",
+                         "mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} disp_ms={:.2f} mem_mb={} vram_mb={}",
                          in.method, fg.shown_gen, fg.shown_real, st.idle, st.resets, st.chain_breaks, in.depth_tag,
                          FrameGen::tier_tag(fg.eye_tier[0]), FrameGen::tier_tag(fg.eye_tier[1]),
                          tier_n(framegen::MotionTier::DLSS_INPUTS), tier_n(framegen::MotionTier::UE_VELOCITY),
-                         tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms, gpu_wait_ms, mem >> 20, vram_tag);
+                         tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms, mem >> 20, vram_tag);
         }
 
         if (fg.no_depth != 0 || fg.no_camera != 0 || fg.dispatch_fail != 0 || fg.history_restarts != 0 ||
@@ -3380,8 +3368,6 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         fg.borrow_miss_n = 0;
         fg.disp_ms_sum = 0.0;
         fg.disp_samples = 0;
-        fg.gpu_wait_ms_sum = 0.0;
-        fg.gpu_wait_samples = 0;
         status_dirty = true;
     }
 

@@ -108,7 +108,10 @@ public:
     // input: it is the scene depth. Other depth targets of the same shape (UE's
     // CustomDepth) are then left alone - see depth_shape::SceneDepthPicker. Any
     // thread; identity only, the pointer is never dereferenced.
-    void note_scene_depth_hint(ID3D12Resource* resource);
+    // command_list: the list the upscaler's evaluate is recorded on (the
+    // resource is shader-readable there). With it, a frame the windows gave
+    // no copy for takes its copy here - see the definition.
+    void note_scene_depth_hint(ID3D12Resource* resource, ID3D12GraphicsCommandList* command_list = nullptr);
 
     void on_depth_stencil_view_created(
         ID3D12Resource* resource,
@@ -199,9 +202,12 @@ private:
     // the color by one frame. Prefer opening windows when the title has them,
     // refreshing up to a small budget per consumer re-arm.
     std::atomic<uint32_t> m_capture_opening_budget{};
+    // The resource of this frame's newest copy (0: none since the re-arm).
+    std::atomic<uintptr_t> m_frame_captured_resource{};
     // Paced [DepthObserver][frames] line: what each frame (consumer re-arm) got.
     // The f_ counters are per frame (taken at the re-arm), the others per line.
     std::atomic<uint32_t> m_f_captures{};        // copies made
+    std::atomic<uint32_t> m_f_late{};            // ...of those, taken at the upscaler's evaluate
     std::atomic<uint32_t> m_f_windows{};         // same-frame depth windows of a scene-shaped depth
     std::atomic<uint32_t> m_f_not_upscaler{};    // ...refused: another resource is the upscaler's input
     std::atomic<uint32_t> m_f_fewer_windows{};   // ...refused: fewer windows than the busiest resource
@@ -213,6 +219,7 @@ private:
     uint32_t m_stat_captured{};
     uint32_t m_stat_multi{};
     uint32_t m_stat_copies{};
+    uint32_t m_stat_late{};
     uint32_t m_stat_no_window{};
     uint32_t m_stat_not_upscaler{};
     uint32_t m_stat_fewer_windows{};

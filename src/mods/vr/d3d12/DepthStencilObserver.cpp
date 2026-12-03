@@ -227,6 +227,8 @@ void DepthStencilCaptureObserver::request_ue5_rdg_depth_capture() {
             // A frame with no copy leaves the consumer on the previous frame's
             // depth (the other eye's under Alternating / Synchronized Sequential).
             const auto captures = m_f_captures.exchange(0, std::memory_order_acq_rel);
+            m_stat_late += m_f_late.exchange(0, std::memory_order_acq_rel);
+            m_frame_captured_resource.store(0, std::memory_order_release);
             const auto windows = m_f_windows.exchange(0, std::memory_order_acq_rel);
             const auto not_upscaler = m_f_not_upscaler.exchange(0, std::memory_order_acq_rel);
             const auto fewer = m_f_fewer_windows.exchange(0, std::memory_order_acq_rel);
@@ -251,16 +253,17 @@ void DepthStencilCaptureObserver::request_ue5_rdg_depth_capture() {
             const auto now = std::chrono::steady_clock::now();
             if (now - m_stat_logged >= std::chrono::seconds(5)) {
                 m_stat_logged = now;
-                if (m_stat_captured != 0 && m_stat_captured != m_stat_frames) {
-                    SPDLOG_INFO("[DepthObserver][frames] frames={} with a new depth copy={} (more than one copy={}, copies={}) "
+                if (m_stat_captured != 0 && (m_stat_captured != m_stat_frames || m_stat_late != 0)) {
+                    SPDLOG_INFO("[DepthObserver][frames] frames={} with a new depth copy={} (more than one copy={}, copies={}, "
+                                "taken at the upscaler={}) "
                                 "without={} (no depth window={} refused as not the upscaler's input={} refused for fewer "
                                 "windows={} refused by shape={} over the capture budget={}) resource switches={}",
-                                m_stat_frames, m_stat_captured, m_stat_multi, m_stat_copies,
+                                m_stat_frames, m_stat_captured, m_stat_multi, m_stat_copies, m_stat_late,
                                 m_stat_frames - m_stat_captured, m_stat_no_window, m_stat_not_upscaler,
                                 m_stat_fewer_windows, m_stat_shape, m_stat_budget,
                                 m_stat_switches.load(std::memory_order_relaxed));
                 }
-                m_stat_frames = m_stat_captured = m_stat_multi = m_stat_copies = 0;
+                m_stat_frames = m_stat_captured = m_stat_multi = m_stat_copies = m_stat_late = 0;
                 m_stat_no_window = m_stat_not_upscaler = m_stat_fewer_windows = m_stat_shape = m_stat_budget = 0;
                 m_stat_switches.store(0, std::memory_order_relaxed);
             }
@@ -501,7 +504,8 @@ bool DepthStencilCaptureObserver::pick_scene_depth_locked(uintptr_t resource, ui
     return false;
 }
 
-void DepthStencilCaptureObserver::note_scene_depth_hint(ID3D12Resource* resource) {
+void DepthStencilCaptureObserver::note_scene_depth_hint(ID3D12Resource* resource,
+                                                        ID3D12GraphicsCommandList* command_list) {
     if (resource == nullptr || !m_ue5_rdg_depth_capture_enabled.load(std::memory_order_acquire)) {
         return;
     }
@@ -519,6 +523,48 @@ void DepthStencilCaptureObserver::note_scene_depth_hint(ID3D12Resource* resource
         SPDLOG_INFO("[DepthObserver][scene-depth] the game's upscaler takes depth 0x{:X} as its input: while that "
                     "resource has depth windows, other depth targets of the same shape are ignored",
                     key);
+    }
+
+    // The frame's depth windows gave no copy (the picker refused them: this
+    // resource was not the upscaler's input lately - a game that rotates its
+    // scene depth through a large pool - or the frame had none). The upscaler
+    // is reading the scene depth right now, shader-readable, on this command
+    // list: copy it here, so the consumer never falls back to the previous
+    // frame's depth (the other eye's under Alternating / Synchronized
+    // Sequential, where frame generation then drops the frame).
+    //   Only a frame with NO copy takes this: a title whose windows work keeps
+    //   exactly the copies it had. Same-frame titles only, and not in two-window
+    //   mode (its copies are numbered by window).
+    if (command_list == nullptr || !m_opening_capture_seen.load(std::memory_order_acquire) ||
+        m_two_window.load(std::memory_order_acquire) ||
+        m_frame_captured_resource.load(std::memory_order_acquire) != 0) {
+        return;
+    }
+    const auto desc = resource->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || desc.MipLevels != 1 ||
+        desc.DepthOrArraySize == 0 || depth_srv_format(desc.Format) == DXGI_FORMAT_UNKNOWN) {
+        return;
+    }
+    {
+        std::scoped_lock _{m_trace_mutex};
+        if (classify_locked(desc.Width, desc.Height) == depth_shape::Shape::NONE) {
+            return;
+        }
+    }
+    bool captured{};
+    {
+        std::scoped_lock _{m_capture_mutex};
+        captured = capture_depth_before_restore_locked(command_list, resource,
+                                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0,
+                                                       D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, false);
+    }
+    if (captured) {
+        m_frame_captured_resource.store(key, std::memory_order_release);
+        m_f_captures.fetch_add(1, std::memory_order_relaxed);
+        m_f_late.fetch_add(1, std::memory_order_relaxed);
+        if (m_stat_last_resource.exchange(key, std::memory_order_relaxed) != key) {
+            m_stat_switches.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1157,6 +1203,7 @@ void DepthStencilCaptureObserver::on_resource_barriers(
             }
 
             if (captured && !into_first) {
+                m_frame_captured_resource.store(resource_key, std::memory_order_release);
                 m_f_captures.fetch_add(1, std::memory_order_relaxed);
                 if (m_stat_last_resource.exchange(resource_key, std::memory_order_relaxed) != resource_key) {
                     m_stat_switches.fetch_add(1, std::memory_order_relaxed);
