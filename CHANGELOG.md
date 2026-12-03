@@ -96,6 +96,15 @@ bases depending on which branch produced them.
   the time. The observer now keeps to the scene depth: the buffer the game's
   upscaler reads as its depth input when DLSS is on, otherwise the one the
   game writes and reads most often per frame.
+- **Synchronized Sequential: a world marker under *Depth-Adaptive* HUD jumped
+  between its scene depth and the flat HUD depth while the camera moved.**
+  The HUD pass decides that an icon is a world marker by checking that it
+  moves across the screen the way the camera turned. Under Synchronized
+  Sequential the camera was measured once per pair of frames, while with the
+  *Skip Draw* method the game moves its HUD on every frame, so the expected
+  movement was twice the real one and a small marker kept failing the check
+  during a pan (Hogwarts Legacy waypoints). The camera is now measured once
+  per engine tick in this method. The other rendering methods are unchanged.
 
 ## Nightly 00055
 
