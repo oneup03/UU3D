@@ -1111,9 +1111,25 @@ bool Flat3DCompositorD3D11::composite(ID3D11DeviceContext* context,
             ID3D11ShaderResourceView* null_srvs[3] = {};
 
             // The depth buffer alternates eyes in AFR / Synced Sequential: only
-            // the anchor eye's presents resolve, the other eye's carry the last
-            // final tile depth through the floods (HudDepthEyeAnchor).
-            const bool resolve = m_huddepth_anchor.resolve_now(m_depth_sampled_dir, m_hud_classify_serial);
+            // the anchor eye's presents resolve - and of those only the ones
+            // whose UI matches the depth's world state - the others carry the
+            // last final tile depth through the floods (HudDepthEyeAnchor).
+            const bool resolve = m_huddepth_anchor.resolve_now(m_depth_sampled_dir, m_hud_classify_serial,
+                                                               !params.hud_ui_ahead_of_depth);
+
+            // Paced trace of the choice above, only while it is a choice (a
+            // buffer that is always the same eye and state resolves every time).
+            if (const auto now = std::chrono::steady_clock::now();
+                now - m_huddepth_logged >= std::chrono::seconds(5)) {
+                m_huddepth_logged = now;
+                const auto st = m_huddepth_anchor.take_stats();
+                if (st.carries != 0 || st.inexact != 0) {
+                    spdlog::info("[Flat3D][hud-depth] resolves={} carries={} ui_ahead={} ui_ahead_resolves={} "
+                                 "eye_changes={} anchor={}",
+                                 st.resolves, st.carries, st.inexact, st.inexact_resolves, st.eye_changes,
+                                 m_huddepth_anchor.anchor_is_left() ? "L" : "R");
+                }
+            }
 
             // Iteration 0 (resolve): mask (t0) + scene depth (t1), no prev depth.
             if (resolve) {

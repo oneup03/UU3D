@@ -316,7 +316,8 @@ void test_hud_anchor(Checker& c) {
         c.expect(a.resolve_now(L, s++), "first present resolves");
         c.expect(!a.resolve_now(R, s++), "other eye carries (1)");
         c.expect(!a.resolve_now(R, s++), "other eye carries (2)");
-        c.expect(a.resolve_now(R, s++), "a third present on the other eye makes it the anchor");
+        c.expect(!a.resolve_now(R, s++), "other eye carries (3)");
+        c.expect(a.resolve_now(R, s++), "a fourth present on the other eye makes it the anchor");
         c.expect(a.resolve_now(R, s++), "and it keeps resolving");
         c.expect(!a.resolve_now(L, s++), "the old anchor eye now carries");
     }
@@ -340,6 +341,64 @@ void test_hud_anchor(Checker& c) {
         a.resolve_now(L, 1);
         a.reset();
         c.expect(a.resolve_now(R, 2), "after a reset the next present resolves");
+    }
+
+    // Synchronized Sequential + Skip Draw: the pair's second present has the UI
+    // one world tick ahead of the depth buffer (exact = false there).
+    { // Hogwarts eye order (L R, R L, ...): only the anchor eye's pair-first present resolves.
+        HudDepthEyeAnchor a{};
+        const float eyes[4] = {L, R, R, L};
+        bool ok = true;
+        for (uint32_t s = 0; s < 40; ++s) {
+            const bool first = (s % 2) == 0;
+            ok = ok && a.resolve_now(eyes[s % 4], s + 1, first) == (s % 4 == 0);
+        }
+        c.expect(ok, "swapping eye order resolves on the anchor eye's pair-first present only");
+
+        const auto st = a.take_stats();
+        c.expect(st.resolves == 10 && st.carries == 30 && st.inexact == 20, "the counters follow the cadence");
+        c.expect(st.inexact_resolves == 0 && st.eye_changes == 0, "no resolve that could flip the depth");
+        c.expect(a.take_stats().resolves == 0, "taking the counters clears them");
+    }
+    { // The same cadence joined on a pair's second present: the anchor moves to an exact one.
+        HudDepthEyeAnchor a{};
+        const float eyes[4] = {L, R, R, L};
+        uint32_t resolves_inexact = 0, resolves_right = 0, resolves = 0;
+        for (uint32_t s = 1; s < 41; ++s) { // s = 1: R, the pair's second present
+            const bool first = (s % 2) == 0;
+            if (a.resolve_now(eyes[s % 4], s, first) && s > 1) {
+                ++resolves;
+                resolves_inexact += first ? 0 : 1;
+                resolves_right += eyes[s % 4] == R ? 1 : 0;
+            }
+        }
+        c.expect(resolves == 10, "one resolve per four presents after joining mid-pair");
+        c.expect(resolves_inexact == 0, "no resolve on a present whose UI is ahead of the depth");
+        c.expect(resolves_right == resolves, "and every resolve is the same eye");
+    }
+    { // Fixed eye order (L R, L R, ...): every pair's first present resolves.
+        HudDepthEyeAnchor a{};
+        bool ok = true;
+        for (uint32_t s = 0; s < 40; ++s) {
+            const bool first = (s % 2) == 0;
+            ok = ok && a.resolve_now(first ? L : R, s + 1, first) == first;
+        }
+        c.expect(ok, "fixed eye order resolves on every pair-first present");
+    }
+    { // Fixed eye order joined on the second present: the first exact present takes over.
+        HudDepthEyeAnchor a{};
+        c.expect(a.resolve_now(R, 1, false), "the first present resolves even when inexact");
+        c.expect(a.resolve_now(L, 2, true), "the next exact present becomes the anchor");
+        c.expect(!a.resolve_now(R, 3, false), "the inexact eye carries from then on");
+        c.expect(a.resolve_now(L, 4, true), "and the exact eye resolves");
+    }
+    { // Nothing is ever exact (a cadence we mislabel): the depth still refreshes.
+        HudDepthEyeAnchor a{};
+        uint32_t resolves = 0;
+        for (uint32_t s = 1; s <= 40; ++s) {
+            resolves += a.resolve_now((s % 2) == 1 ? L : R, s, false) ? 1 : 0;
+        }
+        c.expect(resolves == 10, "an all-inexact cadence resolves every fourth present");
     }
 }
 

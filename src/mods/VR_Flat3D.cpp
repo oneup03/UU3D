@@ -3513,6 +3513,15 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
                     ++s_forced_agree;
                 }
 
+                // Skip Draw: the forced draw runs at the start of the next engine
+                // tick and the world ticks after it, so the UI painted for this
+                // present is one tick ahead of the scene depth it sits over. Skip
+                // Tick skips that tick: UI and depth stay the same state. This is
+                // a statement about the draw itself, so it takes the forced-draw
+                // bit, not the camera match (which also fires on a still camera).
+                p.hud_ui_ahead_of_depth = (record & 4u) != 0 &&
+                                          get_synced_sequential_method() == SyncedSequentialMethod::SKIP_DRAW;
+
                 // A published pair whose two draws rendered the SAME eye is the
                 // depth-squish failure mode — count it directly.
                 if (pair_second && s_prev_pop_eye >= 0 && rec_eye == s_prev_pop_eye) {
