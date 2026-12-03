@@ -4949,8 +4949,18 @@ void VR::on_draw_sidebar_flat3d() {
             }
         } else {
             const auto st = m_d3d12.get_flat3d_framegen_status();
-            ImGui::TextDisabled("%s: %u generated, %u real (last 5 s)", st.label.empty() ? "Starting" : st.label.c_str(),
-                                st.generated, st.real);
+            // New images per eye and second over the last 5 s window. The game
+            // renders on half of the presents in every method; a present counted
+            // as generated shows both eyes generated, except under Alternating,
+            // where it shows one eye generated beside the other eye's real frame
+            // (so "N generated, 0 real" presents is the healthy case there and
+            // says nothing: hence frames per eye).
+            const bool afr = m_rendering_method->value() == RenderingMethod::ALTERNATING;
+            const float rendered_fps = (float)(st.generated + st.real) * 0.5f / 5.0f;
+            const float generated_fps = (float)st.generated * (afr ? 0.5f : 1.0f) / 5.0f;
+            ImGui::TextDisabled("%s: %.0f fps per eye (%.0f rendered + %.0f generated)",
+                                st.label.empty() ? "Starting" : st.label.c_str(), rendered_fps + generated_fps,
+                                rendered_fps, generated_fps);
             if (ImGui::IsItemHovered()) {
                 std::string details = "FSR " + (st.provider.empty() ? std::string{"?"} : st.provider) + ", " +
                                       std::to_string(st.memory_per_eye / (1024 * 1024)) + " MB per eye\n" +
