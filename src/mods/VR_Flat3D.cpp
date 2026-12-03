@@ -3290,6 +3290,10 @@ void VR::update_flat3d_params() {
         // the rendering method, or Windows HDR going from off to on.
         static hdr::ForceAttempts s_force{};
         static hdr::ForcedState s_forced{};
+        // Force HDR On, UE4 on D3D11 (hdr::D3D11Route; present thread only), and
+        // its re-arm count for the present path (hdr::pack_chain_request).
+        static hdr::D3D11Route s_route{};
+        static uint32_t s_route_rearms{0};
         {
             const hdr::ForceKey key{flat3d_hdr_policy(), (int32_t)mode, (int32_t)m_rendering_method->value(),
                                     is_native_stereo_fix_enabled(), display_hdr_on};
@@ -3298,10 +3302,35 @@ void VR::update_flat3d_params() {
             s_force_key = key;
 
             if (cause != hdr::RetryCause::None) {
-                if (s_force.refused() && key.policy == hdr::Policy::ForceOn) {
+                if ((s_force.refused() || s_route.refused()) && key.policy == hdr::Policy::ForceOn) {
                     spdlog::info("[Flat3D][hdr] {}: Force HDR On tries again", hdr::retry_text(cause));
                 }
                 s_force.rearm();
+                s_route.rearm();
+                ++s_route_rearms;
+            }
+        }
+
+        DXGI_FORMAT bb_fmt = DXGI_FORMAT_UNKNOWN;
+        bool bb_pq = false;
+        // D3D11: the swap chain's model (the D3D11 route needs a flip-model one).
+        bool bb_blt_model = false;
+
+        if (g_framework->is_dx11()) {
+            if (auto& h11 = g_framework->get_d3d11_hook(); h11 != nullptr && h11->get_swap_chain() != nullptr) {
+                DXGI_SWAP_CHAIN_DESC desc{};
+                if (SUCCEEDED(h11->get_swap_chain()->GetDesc(&desc))) {
+                    bb_fmt = desc.BufferDesc.Format;
+                    bb_blt_model = !hdr::is_flip_model_swap_effect((uint32_t)desc.SwapEffect);
+                }
+            }
+        } else {
+            if (auto& h12 = g_framework->get_d3d12_hook(); h12 != nullptr && h12->get_swap_chain() != nullptr) {
+                DXGI_SWAP_CHAIN_DESC desc{};
+                if (SUCCEEDED(h12->get_swap_chain()->GetDesc(&desc))) {
+                    bb_fmt = desc.BufferDesc.Format;
+                }
+                bb_pq = h12->is_swapchain_pq();
             }
         }
 
@@ -3318,30 +3347,19 @@ void VR::update_flat3d_params() {
         in.leia_hdr_failed = flat3d_leia_hdr_failed();
         in.display_hdr_known = display.valid;
         in.display_hdr_on = display_hdr_on;
-        in.force_refused = s_force.refused();
+
+        // UE4 on D3D11 (as hdr::decide tells it apart): Force HDR On takes the
+        // D3D11 route there, route A (ForceAttempts) everywhere else.
+        const bool d3d11_route = !in.d3d12 && !in.ue5;
+        const auto chain_report = m_flat3d_hdr_d3d11_report.load(std::memory_order_acquire);
+        in.force_refused = d3d11_route ? s_route.refused() : s_force.refused();
+        in.d3d11_blt_model = bb_blt_model;
+        in.d3d11_pq_unsupported = hdr::chain_report_unsupported(chain_report);
+        in.d3d11_route_established =
+            hdr::d3d11_route_established(hdr::chain_report_pq(chain_report), s_route.holds(), in.engine);
 
         const auto decision = hdr::decide(in);
         m_flat3d_hdr_decision.store(decision, std::memory_order_release);
-
-        DXGI_FORMAT bb_fmt = DXGI_FORMAT_UNKNOWN;
-        bool bb_pq = false;
-
-        if (g_framework->is_dx11()) {
-            if (auto& h11 = g_framework->get_d3d11_hook(); h11 != nullptr && h11->get_swap_chain() != nullptr) {
-                DXGI_SWAP_CHAIN_DESC desc{};
-                if (SUCCEEDED(h11->get_swap_chain()->GetDesc(&desc))) {
-                    bb_fmt = desc.BufferDesc.Format;
-                }
-            }
-        } else {
-            if (auto& h12 = g_framework->get_d3d12_hook(); h12 != nullptr && h12->get_swap_chain() != nullptr) {
-                DXGI_SWAP_CHAIN_DESC desc{};
-                if (SUCCEEDED(h12->get_swap_chain()->GetDesc(&desc))) {
-                    bb_fmt = desc.BufferDesc.Format;
-                }
-                bb_pq = h12->is_swapchain_pq();
-            }
-        }
 
         // FP16 is unambiguously HDR (scRGB); 10-bit only counts as HDR when the
         // game set a PQ color space on it - SDR titles commonly run R10G10B10A2
@@ -3515,8 +3533,9 @@ void VR::update_flat3d_params() {
         // Force HDR On: switch the engine's HDR output on (hdr::ForceAttempts;
         // the decision says ForceOnSwitching only when nothing else is in the
         // way and Windows HDR is on for the display). Not while the restore
-        // above is still putting the game's own HDR back.
-        if (in.policy == hdr::Policy::ForceOn) {
+        // above is still putting the game's own HDR back. UE4 on D3D11 takes
+        // the D3D11 route below instead.
+        if (in.policy == hdr::Policy::ForceOn && !d3d11_route) {
             hdr::ForceObservation o{};
             o.switching = decision.reason == hdr::Reason::ForceOnSwitching && !s_hdr_switched_off.pending;
             o.engine = in.engine;
@@ -3577,12 +3596,133 @@ void VR::update_flat3d_params() {
             }
         }
 
+        // Force HDR On, UE4 on D3D11 (hdr::D3D11Route): r.HDR.EnableHDROutput
+        // stays 0. The decision requests the 10-bit stereo target and
+        // r.DefaultBackBufferPixelFormat 4 (ForceOnD3D11Switching); once the
+        // game's swap chain is 10-bit the present path sets the HDR10 color
+        // space (hdr::ChainColorSpace, asked for through
+        // m_flat3d_hdr_d3d11_request); once that is set, the tonemapper's device
+        // and gamut are written here (game thread). Anything else gives the
+        // tonemapper back, and the present path puts the SDR color space back.
+        // Stepped on every D3D11 present, so a tonemapper UU3D holds is given
+        // back whatever the policy or the engine version became.
+        if (!in.d3d12) {
+            hdr::D3D11RouteObservation o{};
+            o.engaged = d3d11_route && in.policy == hdr::Policy::ForceOn && decision.hdr();
+            o.backbuffer_10bit = vrmod::flat3d::backbuffer_kind_of(bb_fmt) == hdr::BackBufferKind::TenBit;
+            o.chain_pq = hdr::chain_report_pq(chain_report);
+            o.engine = in.engine;
+            o.device = hdr::forced_output_device(m_flat3d_hdr_use_windows_calibration->value(), display.valid,
+                                                 display.max_nits);
+            o.now_ms = now_ms;
+
+            const auto give_back = [&](const char* why) {
+                const auto r = s_route.restore();
+                spdlog::info("[Flat3D][hdr] Force HDR On (DX11): giving the tonemapper back ({}) - output device {} "
+                             "gamut {}",
+                             why, r.output_device, r.color_gamut);
+
+                GameThreadWorker::get().enqueue([this, r]() {
+                    if (auto* engine = sdk::UEngine::get(); engine != nullptr) {
+                        engine->exec(L"r.HDR.Display.OutputDevice " + std::to_wstring(r.output_device));
+                        engine->exec(L"r.HDR.Display.ColorGamut " + std::to_wstring(r.color_gamut));
+                    }
+                    m_flat3d_hdr_poll_now.store(true, std::memory_order_release);
+                });
+            };
+
+            switch (s_route.step(o)) {
+            case hdr::D3D11RouteAction::SetTonemapper: {
+                const int32_t device = s_route.device();
+                spdlog::info("[Flat3D][hdr] Force HDR On (DX11): HDR10 color space is set - tonemapper to output "
+                             "device {}, gamut Rec2020 (was {} / {}; attempt {} of {})",
+                             device, in.engine.output_device, in.engine.color_gamut, s_route.writes(),
+                             hdr::kForceMaxAttempts);
+
+                GameThreadWorker::get().enqueue([this, device]() {
+                    if (auto* engine = sdk::UEngine::get(); engine != nullptr) {
+                        engine->exec(L"r.HDR.Display.OutputDevice " + std::to_wstring(device));
+                        engine->exec(L"r.HDR.Display.ColorGamut " +
+                                     std::to_wstring((int32_t)hdr::ColorGamut::Rec2020));
+                    }
+                    m_flat3d_hdr_poll_now.store(true, std::memory_order_release);
+                });
+                break;
+            }
+
+            case hdr::D3D11RouteAction::Release:
+                give_back(s_route.refused()                  ? "the game refused HDR"
+                          : in.policy != hdr::Policy::ForceOn ? "HDR Output changed"
+                                                              : hdr::tag(decision.reason));
+                break;
+
+            case hdr::D3D11RouteAction::GiveUp:
+                if (s_route.give_up_cause() == hdr::D3D11GiveUp::Backbuffer) {
+                    spdlog::warn("[Flat3D][hdr] Force HDR On (DX11): the game's swap chain stayed DXGI {} for {} s "
+                                 "after asking for a 10-bit backbuffer (r.DefaultBackBufferPixelFormat 4) - staying "
+                                 "SDR",
+                                 (uint32_t)bb_fmt, hdr::D3D11Route::kBackbufferWaitMs / 1000);
+                } else {
+                    spdlog::warn("[Flat3D][hdr] Force HDR On (DX11): the game kept resetting the tonemapper (output "
+                                 "device {} gamut {} after {} writes) - staying SDR",
+                                 in.engine.output_device, in.engine.color_gamut, s_route.writes());
+                }
+                break;
+
+            default:
+                break;
+            }
+
+            m_flat3d_hdr_d3d11_request.store(hdr::pack_chain_request(s_route.color_space_wanted(), s_route_rearms),
+                                             std::memory_order_release);
+            m_flat3d_hdr_d3d11_tonemapper.store(s_route.tonemapper_ours(in.engine, now_ms), std::memory_order_release);
+
+            // One line per change of the route's state (at most one a second).
+            if (d3d11_route && (in.policy == hdr::Policy::ForceOn || s_route.holds() || s_route.color_space_wanted() ||
+                                chain_report != 0)) {
+                struct RouteLogKey {
+                    bool engaged;
+                    DXGI_FORMAT bb_fmt;
+                    bool blt;
+                    uint8_t chain;
+                    bool want_pq;
+                    bool holds;
+                    bool refused;
+                    uint32_t writes;
+                    bool operator==(const RouteLogKey&) const = default;
+                };
+                static std::optional<RouteLogKey> s_route_logged{};
+                static std::chrono::steady_clock::time_point s_route_logged_at{};
+                const RouteLogKey rkey{o.engaged,          bb_fmt,           bb_blt_model,       chain_report,
+                                       s_route.color_space_wanted(), s_route.holds(), s_route.refused(),
+                                       s_route.writes()};
+                const auto rnow = std::chrono::steady_clock::now();
+
+                if ((!s_route_logged.has_value() || !(*s_route_logged == rkey)) &&
+                    rnow - s_route_logged_at >= std::chrono::seconds(1)) {
+                    s_route_logged = rkey;
+                    s_route_logged_at = rnow;
+                    spdlog::info("[Flat3D][hdr] Force HDR On (DX11): engaged={} | swap chain DXGI {} {} | HDR10 color "
+                                 "space wanted={} set={} unsupported={} | tonemapper held={} writes={} | refused={} "
+                                 "({})",
+                                 o.engaged ? 1 : 0, (uint32_t)bb_fmt, bb_blt_model ? "blt-model" : "flip-model",
+                                 s_route.color_space_wanted() ? 1 : 0, hdr::chain_report_pq(chain_report) ? 1 : 0,
+                                 hdr::chain_report_unsupported(chain_report) ? 1 : 0, s_route.holds() ? 1 : 0,
+                                 s_route.writes(), s_route.refused() ? 1 : 0, hdr::tag(s_route.give_up_cause()));
+                }
+            }
+        }
+
         // One line per change of any input or of the decision (at most one a
         // second, so a flapping input cannot flood the log; the settled state
         // is still logged once the second has passed).
-        //   force: none / forced (UU3D holds the engine's HDR on) / refused,
-        //   and the attempts of the current Force HDR On round.
-        const uint8_t force_state = s_force.refused() ? 2 : s_forced.active() ? 1 : 0;
+        //   force: none / forced (UU3D holds the engine's HDR on - UE4 on D3D11:
+        //   the tonemapper) / refused, and the attempts of the current Force
+        //   HDR On round.
+        const uint8_t force_state = d3d11_route ? (s_route.refused() ? 2 : s_route.holds() ? 1 : 0)
+                                    : s_force.refused() ? 2
+                                    : s_forced.active() ? 1
+                                                        : 0;
         struct HdrLogKey {
             hdr::Policy policy;
             uint64_t engine;
@@ -3595,7 +3735,8 @@ void VR::update_flat3d_params() {
         };
         static std::optional<HdrLogKey> s_logged{};
         static std::chrono::steady_clock::time_point s_logged_at{};
-        const HdrLogKey key{in.policy, hdr::pack(in.engine), bb_fmt, bb_pq, decision, force_state, s_force.attempts()};
+        const uint32_t force_attempts = d3d11_route ? s_route.writes() : s_force.attempts();
+        const HdrLogKey key{in.policy, hdr::pack(in.engine), bb_fmt, bb_pq, decision, force_state, force_attempts};
         const auto now = std::chrono::steady_clock::now();
 
         if ((!s_logged.has_value() || !(*s_logged == key)) && now - s_logged_at >= std::chrono::seconds(1)) {
@@ -3618,7 +3759,7 @@ void VR::update_flat3d_params() {
                          hdr::tag(in.policy), engine_text, hdr::name(hdr::encoding_of(in.engine)), (uint32_t)bb_fmt,
                          bb_pq ? 1 : 0, hdr::name(decision.target), hdr::pixel_format_name(decision.eye_pixel_format),
                          decision.force_engine_sdr ? 1 : 0, hdr::tag(decision.reason), kForceStateText[force_state],
-                         s_force.attempts());
+                         force_attempts);
         }
     }
 
@@ -5223,7 +5364,11 @@ void VR::flat3d_hdr_poll_engine() {
     static auto s_last_poll = std::chrono::steady_clock::time_point{};
     const auto now = std::chrono::steady_clock::now();
 
-    if (now - s_last_poll < std::chrono::seconds(1)) {
+    // Force HDR On's D3D11 route wrote the tonemapper's console variables: read
+    // them at once, so the eye encoding follows the tonemapper within a tick.
+    const bool poll_now = m_flat3d_hdr_poll_now.exchange(false, std::memory_order_acq_rel);
+
+    if (!poll_now && now - s_last_poll < std::chrono::seconds(1)) {
         return;
     }
 
@@ -5615,7 +5760,8 @@ void VR::on_draw_sidebar_flat3d() {
             ImGui::SetTooltip("Force SDR: switches the game's HDR output off.\n"
                               "Follow the Game: the game's own HDR reaches the 3D output\n"
                               "(not with Anaglyph or Katanga; LeiaSR: its HDR option).\n"
-                              "Force HDR On: switches the game's HDR on too (DX12 or UE5, Windows HDR on).");
+                              "Force HDR On: switches the game's HDR on too (Windows HDR on).\n"
+                              "DX12 or UE5; UE4 on DX11 through an experimental route of UU3D's own.");
         }
         // Mirror the combo into the old toggle (also after the context menu's
         // "Reset to default", which draw() does not report), so an older build
@@ -5626,8 +5772,11 @@ void VR::on_draw_sidebar_flat3d() {
 
         const auto decision = flat3d_hdr_decision();
         const auto display = vrmod::flat3d::Flat3DDisplayHdr::get().info();
-        const char* forced = decision.hdr() && m_flat3d_hdr_forced_on.load(std::memory_order_acquire) ? " (forced)" : "";
-        if (decision.hdr() && display.valid && display.max_nits > 0.0f) {
+        const char* forced = decision.passes_hdr() && (m_flat3d_hdr_forced_on.load(std::memory_order_acquire) ||
+                                                       flat3d_hdr_d3d11_tonemapper())
+                                 ? " (forced)"
+                                 : "";
+        if (decision.passes_hdr() && display.valid && display.max_nits > 0.0f) {
             ImGui::TextDisabled("%s%s, display peak %.0f nits", hdr::status_text(decision), forced, display.max_nits);
         } else {
             ImGui::TextDisabled("%s%s", hdr::status_text(decision), forced);

@@ -47,8 +47,14 @@ bases depending on which branch produced them.
     scaled into the range the weaver is built for, woven, and scaled back up
     to the display's peak. Not yet tried on a panel. If the weave cannot be
     set up, LeiaSR goes back to SDR and the status line says so.
-  - Not yet: *Native Stereo Fix* on Unreal Engine 5, and Unreal Engine 4 on
-    DX11. Windows Auto HDR is neither switched on nor blocked by UU3D.
+  - *Force HDR On* on Unreal Engine 4 with DX11 (even more experimental):
+    the engine's own HDR switch only works in exclusive fullscreen there, so
+    UU3D sets HDR10 up itself - a 10-bit picture, the game's tone mapper in
+    HDR10 and the HDR10 color space on the game's swap chain. It needs a game
+    that recreates its swap chain in 10 bits and supports HDR on it; if not,
+    the status line says so and it stays SDR.
+  - Not yet: *Native Stereo Fix* on Unreal Engine 5. Windows Auto HDR is
+    neither switched on nor blocked by UU3D.
 
 ## Nightly 00056
 

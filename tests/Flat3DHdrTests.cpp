@@ -271,12 +271,12 @@ void test_force_on_decision(Checker& c) {
                             continue;
                         }
 
-                        // The game in SDR: the first obstacle, else the attempts.
+                        // The game in SDR: the first obstacle, else the attempts
+                        // (UE4 on D3D11: its own route, under way; test_d3d11_route_decision).
                         // Nothing is forced off (the game is in SDR already).
-                        Reason want = Reason::ForceOnSwitching;
-                        if (!d3d12 && !ue5) {
-                            want = Reason::ForceOnApiUnsupported;
-                        } else if (capture8) {
+                        const bool d3d11_route = !d3d12 && !ue5;
+                        Reason want = d3d11_route ? Reason::ForceOnD3D11Switching : Reason::ForceOnSwitching;
+                        if (capture8) {
                             want = Reason::Capture8Bit;
                         } else if (eye_failed) {
                             want = Reason::EyeFormatFailed;
@@ -287,7 +287,14 @@ void test_force_on_decision(Checker& c) {
                         } else if (refused) {
                             want = Reason::ForceOnRefused;
                         }
-                        c.expect(is_sdr_with(d, want, false), "game in SDR: " + ctx);
+                        if (want == Reason::ForceOnD3D11Switching) {
+                            c.expect(d.target == Encoding::PQ && d.reason == want && !d.force_engine_sdr &&
+                                         d.eye_pixel_format == hdr::kPF_A2B10G10R10 &&
+                                         d.back_buffer_format == hdr::kBackBuffer10Bit && d.hdr() && !d.passes_hdr(),
+                                     "UE4 D3D11, nothing in the way: the 10-bit formats, the picture still SDR: " + ctx);
+                        } else {
+                            c.expect(is_sdr_with(d, want, false), "game in SDR: " + ctx);
+                        }
                         c.expect(is_sdr_with(f, Reason::EngineSDR, false), "Follow the Game in the same state: " + ctx);
                     }
                 }
@@ -301,11 +308,14 @@ void test_force_on_decision(Checker& c) {
             for (auto out : kOutputs) {
                 for (int api = 0; api < 4; ++api) {
                     const auto base = hdr::decide(inputs(p, e, out, (api & 1) != 0, (api & 2) != 0));
-                    for (int v = 0; v < 8; ++v) {
+                    for (int v = 0; v < 64; ++v) {
                         auto in = inputs(p, e, out, (api & 1) != 0, (api & 2) != 0);
                         in.display_hdr_known = (v & 1) != 0;
                         in.display_hdr_on = (v & 2) != 0;
                         in.force_refused = (v & 4) != 0;
+                        in.d3d11_blt_model = (v & 8) != 0;
+                        in.d3d11_pq_unsupported = (v & 16) != 0;
+                        in.d3d11_route_established = (v & 32) != 0;
                         c.expect(hdr::decide(in) == base, std::string("Force HDR On inputs ignored by ") + hdr::tag(p));
                     }
                 }
@@ -367,7 +377,7 @@ void test_leia_hdr(Checker& c) {
                     }
                     const auto d = hdr::decide(on);
                     c.expect(d == want, "LeiaSR HDR on decides like a pass-through layout: " + ctx);
-                    c.expect(d.hdr() == (d.reason == Reason::LeiaSRWeave), "only the weave reason is HDR: " + ctx);
+                    c.expect(d.passes_hdr() == (d.reason == Reason::LeiaSRWeave), "only the weave reason is HDR: " + ctx);
 
                     // On, but the compositor could not set it up: SDR, forced, for the session.
                     on.leia_hdr_failed = true;
@@ -647,6 +657,371 @@ void test_force_device_and_luminance(Checker& c) {
     c.expect(std::abs(hdr::engine_min_luminance_log10(5.0f)) < 0.001f, "log10: clamped to 0");
 }
 
+// --- Force HDR On, UE4 on D3D11 (the D3D11 route) ---------------------------------
+
+// What the route leaves the engine at: HDR output off, a stock PQ device, Rec2020.
+const hdr::EngineHdr kRouteTonemapper = engine(false, 3, 2);
+
+hdr::Inputs d3d11_route_inputs(const hdr::EngineHdr& e = kOff) {
+    auto in = inputs(Policy::ForceOn, e, OutputKind::PassThroughLayout, false, false);
+    in.display_hdr_known = true;
+    in.display_hdr_on = true;
+    return in;
+}
+
+void test_d3d11_route_decision(Checker& c) {
+    // Under way: the 10-bit formats for PQ, the picture (and the status) still SDR.
+    const auto switching = hdr::decide(d3d11_route_inputs());
+    c.expect(switching.reason == Reason::ForceOnD3D11Switching && switching.target == Encoding::PQ &&
+                 switching.eye_pixel_format == hdr::kPF_A2B10G10R10 &&
+                 switching.back_buffer_format == hdr::kBackBuffer10Bit && !switching.force_engine_sdr,
+             "D3D11 route under way: the 10-bit formats");
+    c.expect(switching.hdr() && !switching.passes_hdr(), "under way: formats for HDR, no HDR on screen yet");
+    c.expect(std::strncmp(hdr::status_text(switching), "SDR", 3) == 0, "under way: the status says SDR");
+    c.expect(std::strcmp(hdr::status_text(switching), hdr::status_text(hdr::detail::sdr(Reason::ForceOnSwitching,
+                                                                                         false))) == 0,
+             "under way: the same line as route A's switching");
+    // With the route's own tonemapper in the engine but not yet established: still under way.
+    c.expect(hdr::decide(d3d11_route_inputs(kRouteTonemapper)) == switching, "the tonemapper alone is not established");
+
+    // Established: HDR10 passes through, as on D3D12.
+    auto in = d3d11_route_inputs(kRouteTonemapper);
+    in.d3d11_route_established = true;
+    const auto established = hdr::decide(in);
+    c.expect(established.reason == Reason::PassThrough && established.target == Encoding::PQ &&
+                 established.eye_pixel_format == hdr::kPF_A2B10G10R10 &&
+                 established.back_buffer_format == hdr::kBackBuffer10Bit && !established.force_engine_sdr &&
+                 established.passes_hdr(),
+             "D3D11 route established: HDR10 pass-through");
+    c.expect(std::strcmp(hdr::status_text(established), "HDR10 pass-through") == 0, "established: the status line");
+
+    // The obstacles, in order; each one SDR with nothing forced off.
+    struct Row {
+        void (*set)(hdr::Inputs&);
+        Reason want;
+        const char* what;
+    };
+    const Row rows[]{
+        {[](hdr::Inputs& i) { i.extreme_compat = true; }, Reason::ForceOnApiUnsupported, "extreme compatibility"},
+        {[](hdr::Inputs& i) { i.capture_must_stay_8bit = true; }, Reason::Capture8Bit, "8-bit capture"},
+        {[](hdr::Inputs& i) { i.eye_format_failed = true; }, Reason::EyeFormatFailed, "failed stereo target"},
+        {[](hdr::Inputs& i) { i.display_hdr_known = false; }, Reason::ForceOnDisplayUnknown, "display unknown"},
+        {[](hdr::Inputs& i) { i.display_hdr_on = false; }, Reason::ForceOnWindowsHdrOff, "Windows HDR off"},
+        {[](hdr::Inputs& i) { i.d3d11_blt_model = true; }, Reason::ForceOnBltModel, "blt-model swap chain"},
+        {[](hdr::Inputs& i) { i.d3d11_pq_unsupported = true; }, Reason::ForceOnNoHdr10, "no HDR10 support"},
+        {[](hdr::Inputs& i) { i.force_refused = true; }, Reason::ForceOnRefused, "refused"},
+    };
+    constexpr size_t kRows = sizeof(rows) / sizeof(rows[0]);
+    for (size_t first = 0; first < kRows; ++first) {
+        for (bool established_flag : {false, true}) {
+            auto blocked = d3d11_route_inputs(kRouteTonemapper);
+            blocked.d3d11_route_established = established_flag;
+            for (size_t i = first; i < kRows; ++i) {
+                rows[i].set(blocked);
+            }
+            c.expect(is_sdr_with(hdr::decide(blocked), rows[first].want, false),
+                     std::string("D3D11 route blocked first by ") + rows[first].what);
+        }
+    }
+    c.expect(std::strcmp(hdr::status_text(hdr::detail::sdr(Reason::ForceOnBltModel, false)),
+                         "SDR (Force HDR On is not available in this game)") == 0,
+             "blt-model: not available in this game");
+
+    // D3D12 and UE5 never read the route's inputs.
+    for (int api = 1; api < 4; ++api) {
+        for (const auto& e : kForceEngines) {
+            auto a = inputs(Policy::ForceOn, e, OutputKind::PassThroughLayout, (api & 1) != 0, (api & 2) != 0);
+            a.display_hdr_known = true;
+            a.display_hdr_on = true;
+            const auto base = hdr::decide(a);
+            for (int v = 1; v < 8; ++v) {
+                auto b = a;
+                b.d3d11_blt_model = (v & 1) != 0;
+                b.d3d11_pq_unsupported = (v & 2) != 0;
+                b.d3d11_route_established = (v & 4) != 0;
+                c.expect(hdr::decide(b) == base, "the D3D11 route's inputs are ignored on api " + std::to_string(api));
+            }
+        }
+    }
+
+    // The route's tonemapper with Follow the Game: the game's SDR, as before.
+    c.expect(is_sdr_with(hdr::decide(inputs(Policy::FollowGame, kRouteTonemapper, OutputKind::PassThroughLayout,
+                                            false, false)),
+                         Reason::EngineSDR, false),
+             "HDR output off counts as SDR outside the route");
+    // The game's own HDR on UE4 D3D11 is still switched off (then the route can start).
+    auto own = d3d11_route_inputs(kPQ);
+    c.expect(is_sdr_with(hdr::decide(own), Reason::ApiUnsupported, true), "the game's own D3D11 HDR is switched off");
+    // Outputs that cannot carry HDR decide as before.
+    for (auto out : {OutputKind::Anaglyph, OutputKind::External}) {
+        auto o = d3d11_route_inputs();
+        o.output = out;
+        o.d3d11_route_established = true;
+        c.expect(!hdr::decide(o).hdr() && hdr::decide(o).force_engine_sdr, "an SDR-only output: forced SDR");
+    }
+
+    c.expect(hdr::d3d11_route_established(true, true, kRouteTonemapper), "established: color space, held, HDR10");
+    c.expect(hdr::d3d11_route_established(true, true, engine(false, 4, 2)), "the 2000 nit device too");
+    c.expect(!hdr::d3d11_route_established(false, true, kRouteTonemapper), "not without the color space");
+    c.expect(!hdr::d3d11_route_established(true, false, kRouteTonemapper), "not with a tonemapper UU3D does not hold");
+    c.expect(!hdr::d3d11_route_established(true, true, engine(false, 3, 0)), "not with the Rec709 gamut");
+    c.expect(!hdr::d3d11_route_established(true, true, engine(false, 0, 2)), "not with an SDR device");
+    c.expect(!hdr::d3d11_route_established(true, true, engine(false, 10, 2)), "not with a game's own device");
+    c.expect(!hdr::d3d11_route_established(true, true, hdr::EngineHdr{}), "not with an unknown engine");
+
+    c.expect(!hdr::is_flip_model_swap_effect(0) && !hdr::is_flip_model_swap_effect(1) &&
+                 !hdr::is_flip_model_swap_effect(2),
+             "DISCARD / SEQUENTIAL are blt-model");
+    c.expect(hdr::is_flip_model_swap_effect(3) && hdr::is_flip_model_swap_effect(4), "FLIP_SEQUENTIAL / FLIP_DISCARD");
+}
+
+hdr::D3D11RouteObservation route_obs(bool engaged, bool ten_bit, bool chain_pq, const hdr::EngineHdr& e, int64_t t,
+                                     int32_t device = 3) {
+    hdr::D3D11RouteObservation o{};
+    o.engaged = engaged;
+    o.backbuffer_10bit = ten_bit;
+    o.chain_pq = chain_pq;
+    o.engine = e;
+    o.device = device;
+    o.now_ms = t;
+    return o;
+}
+
+void test_d3d11_route(Checker& c) {
+    using A = hdr::D3D11RouteAction;
+    const int64_t i = hdr::kForceAttemptIntervalMs;
+    const auto game_sdr = engine(false, 0, 0);
+    const auto ours = kRouteTonemapper;
+
+    // Not engaged: nothing, ever.
+    {
+        hdr::D3D11Route r{};
+        for (int64_t t = 0; t < 200000; t += 1000) {
+            c.expect(r.step(route_obs(false, (t / 1000) % 2 == 0, false, game_sdr, t)) == A::None,
+                     "not engaged: nothing");
+        }
+        c.expect(!r.color_space_wanted() && !r.holds() && !r.refused() && r.writes() == 0, "not engaged: no state");
+    }
+
+    // The whole way in: 8-bit, then 10-bit, the color space, the tonemapper.
+    {
+        hdr::D3D11Route r{};
+        c.expect(r.step(route_obs(true, false, false, game_sdr, 0)) == A::None && !r.color_space_wanted(),
+                 "8-bit chain: no color space");
+        c.expect(r.step(route_obs(true, false, false, game_sdr, hdr::D3D11Route::kBackbufferWaitMs - 1)) == A::None,
+                 "8-bit chain: waited for");
+        c.expect(r.step(route_obs(true, true, false, game_sdr, 31000)) == A::None && r.color_space_wanted(),
+                 "10-bit chain: the color space is wanted");
+        c.expect(!r.holds() && r.writes() == 0, "no tonemapper before the color space is set");
+        c.expect(r.step(route_obs(true, true, true, game_sdr, 31100)) == A::SetTonemapper && r.writes() == 1 &&
+                     r.holds() && r.device() == 3,
+                 "the color space is set: the tonemapper, at once");
+        c.expect(r.restore() == hdr::D3D11Restore{0, 0}, "what goes back: the game's device and gamut");
+        c.expect(r.step(route_obs(true, true, true, game_sdr, 31200)) == A::None, "waits for the poll");
+        c.expect(r.step(route_obs(true, true, true, ours, 31300)) == A::None && r.holds(), "established");
+        c.expect(r.tonemapper_ours(ours, 31300), "the device is UU3D's");
+
+        // The game resets it: a write an interval after the last, three in all, then refused.
+        c.expect(r.step(route_obs(true, true, true, game_sdr, 31100 + i - 1)) == A::None, "an interval apart");
+        c.expect(r.step(route_obs(true, true, true, game_sdr, 31100 + i)) == A::SetTonemapper && r.writes() == 2,
+                 "written again");
+        c.expect(r.step(route_obs(true, true, true, game_sdr, 31100 + 2 * i)) == A::SetTonemapper && r.writes() == 3,
+                 "the third write");
+        c.expect(r.step(route_obs(true, true, true, game_sdr, 31100 + 3 * i)) == A::GiveUp && r.refused() &&
+                     r.give_up_cause() == hdr::D3D11GiveUp::Tonemapper && !r.color_space_wanted(),
+                 "refused: the game kept resetting it");
+        c.expect(r.restore() == hdr::D3D11Restore{0, 0}, "the state from before the first write");
+        c.expect(r.step(route_obs(true, true, true, game_sdr, 31100 + 3 * i + 1)) == A::Release && !r.holds(),
+                 "refused: the tonemapper goes back on the next step");
+        c.expect(r.step(route_obs(true, true, true, game_sdr, 31100 + 4 * i)) == A::None, "refused: nothing more");
+        r.rearm();
+        c.expect(!r.refused() && r.writes() == 0, "re-armed");
+        c.expect(r.step(route_obs(true, true, true, game_sdr, 31100 + 5 * i)) == A::SetTonemapper, "and again");
+    }
+
+    // The 10-bit swap chain never comes: refused after the wait, nothing was held.
+    {
+        hdr::D3D11Route r{};
+        c.expect(r.step(route_obs(true, false, false, game_sdr, 1000)) == A::None, "waiting");
+        c.expect(r.step(route_obs(true, false, false, game_sdr, 1000 + hdr::D3D11Route::kBackbufferWaitMs)) ==
+                         A::GiveUp &&
+                     r.give_up_cause() == hdr::D3D11GiveUp::Backbuffer,
+                 "the swap chain stayed 8-bit: refused");
+        c.expect(r.step(route_obs(true, true, true, game_sdr, 500000)) == A::None && !r.color_space_wanted(),
+                 "refused: nothing, even with a 10-bit chain later");
+        // A wait that is interrupted starts over.
+        hdr::D3D11Route s{};
+        s.step(route_obs(true, false, false, game_sdr, 0));
+        s.step(route_obs(false, false, false, game_sdr, 20000));
+        c.expect(s.step(route_obs(true, false, false, game_sdr, 25000)) == A::None &&
+                     s.step(route_obs(true, false, false, game_sdr, 25000 + hdr::D3D11Route::kBackbufferWaitMs - 1)) ==
+                         A::None,
+                 "not engaged in between: the wait starts over");
+    }
+
+    // Established, then the chain goes 8-bit (the engine recreated it): no
+    // color space at once; refused after the wait; the tonemapper goes back.
+    {
+        hdr::D3D11Route r{};
+        r.step(route_obs(true, true, true, game_sdr, 0));
+        r.step(route_obs(true, true, true, ours, 100));
+        c.expect(r.step(route_obs(true, false, false, ours, 200)) == A::None && !r.color_space_wanted() && r.holds(),
+                 "8-bit again: the color space is not wanted, the tonemapper still held");
+        c.expect(r.step(route_obs(true, false, false, ours, 200 + hdr::D3D11Route::kBackbufferWaitMs)) == A::GiveUp,
+                 "it stays 8-bit: refused");
+        c.expect(r.step(route_obs(true, false, false, ours, 200 + hdr::D3D11Route::kBackbufferWaitMs + 1)) ==
+                     A::Release,
+                 "the tonemapper goes back");
+    }
+
+    // Leaving: the tonemapper goes back; it counts as UU3D's while the poll
+    // still shows a PQ device, within the lag.
+    {
+        hdr::D3D11Route r{};
+        r.step(route_obs(true, true, true, game_sdr, 0));
+        r.step(route_obs(true, true, true, ours, 100));
+        c.expect(r.step(route_obs(false, true, true, ours, 1000)) == A::Release && !r.holds() &&
+                     !r.color_space_wanted(),
+                 "not engaged any more: released, no color space");
+        c.expect(r.step(route_obs(false, true, true, ours, 1100)) == A::None, "released once");
+        c.expect(r.tonemapper_ours(ours, 1100), "the poll still shows UU3D's device");
+        c.expect(!r.tonemapper_ours(game_sdr, 1200), "the restore landed: the game's");
+        c.expect(!r.tonemapper_ours(ours, 1000 + hdr::D3D11Route::kReleaseLagMs), "after the lag: the game's");
+
+        // Taken again while the restore may not show yet: the game's state from
+        // before stays the record. A release does not reset the attempts (a
+        // flapping input cannot turn into unbounded writes).
+        hdr::D3D11Route s{};
+        s.step(route_obs(true, true, true, game_sdr, 0));
+        s.step(route_obs(false, true, true, ours, 100));
+        c.expect(s.step(route_obs(true, true, true, ours, 200, 4)) == A::None && !s.holds(),
+                 "engaged again within the interval: no write yet");
+        c.expect(s.step(route_obs(true, true, true, ours, i, 4)) == A::SetTonemapper && s.device() == 4 &&
+                     s.writes() == 2,
+                 "taken again (another device), counted");
+        c.expect(s.restore() == hdr::D3D11Restore{0, 0}, "the record from before the first force");
+        // After the lag a new force records the state it finds.
+        hdr::D3D11Route u{};
+        u.step(route_obs(true, true, true, engine(false, 1, 1), 0));
+        u.step(route_obs(false, true, true, ours, 100));
+        u.step(route_obs(true, true, true, engine(false, 2, 0), 100 + hdr::D3D11Route::kReleaseLagMs));
+        c.expect(u.restore() == hdr::D3D11Restore{2, 0}, "a later force records what it finds");
+    }
+
+    // UU3D's own device change (calibration toggle, display peak) is no attempt;
+    // held long enough, the attempts start over.
+    {
+        hdr::D3D11Route r{};
+        r.step(route_obs(true, true, true, game_sdr, 0));
+        r.step(route_obs(true, true, true, ours, 100));
+        c.expect(r.step(route_obs(true, true, true, ours, 200, 4)) == A::SetTonemapper && r.writes() == 1 &&
+                     r.device() == 4,
+                 "a device change of UU3D's own: written at once, not counted");
+        c.expect(r.step(route_obs(true, true, true, engine(false, 4, 2), 300, 4)) == A::None, "kept");
+        c.expect(r.step(route_obs(true, true, true, engine(false, 4, 2), 300 + hdr::kForceHoldMs, 4)) == A::None &&
+                     r.writes() == 0,
+                 "held: the attempts start over");
+    }
+
+    // A re-arm keeps what is held: the next step gives it back if not engaged.
+    {
+        hdr::D3D11Route r{};
+        r.step(route_obs(true, true, true, game_sdr, 0));
+        r.rearm();
+        c.expect(r.holds(), "a re-arm keeps the tonemapper held");
+        c.expect(r.step(route_obs(false, true, true, ours, 100)) == A::Release, "and it goes back");
+    }
+
+    for (auto a : {A::None, A::SetTonemapper, A::Release, A::GiveUp}) {
+        c.expect(ascii_non_empty(hdr::tag(a)), "route action tag");
+    }
+    for (auto g : {hdr::D3D11GiveUp::None, hdr::D3D11GiveUp::Backbuffer, hdr::D3D11GiveUp::Tonemapper}) {
+        c.expect(ascii_non_empty(hdr::tag(g)), "give-up cause tag");
+    }
+}
+
+void test_chain_color_space(Checker& c) {
+    using A = hdr::ChainAction;
+    const hdr::ChainKey k10{0x1000, 0x2000, 28 /* R10G10B10A2_UNORM */, 3840, 2160, 0};
+
+    // Nothing wanted: nothing.
+    {
+        hdr::ChainColorSpace s{};
+        c.expect(s.step(k10, true, false, 0) == A::None && !s.pq() && !s.set_on_chain(), "nothing wanted");
+        c.expect(s.step(k10, false, true, 0) == A::None, "wanted on a chain that cannot: nothing");
+    }
+
+    // Set, kept, put back.
+    {
+        hdr::ChainColorSpace s{};
+        c.expect(s.step(k10, true, true, 0) == A::SetPQ, "wanted: set");
+        s.on_set_pq(true);
+        c.expect(s.pq() && s.set_on_chain(), "set");
+        c.expect(s.step(k10, true, true, 0) == A::None, "not every present");
+        c.expect(s.step(k10, true, false, 0) == A::SetSDR, "not wanted any more: put back");
+        s.on_set_sdr();
+        c.expect(!s.pq() && !s.set_on_chain() && s.step(k10, true, false, 0) == A::None, "put back once");
+    }
+
+    // New buffers on the same swap chain: set again; gone 8-bit: put back.
+    {
+        hdr::ChainColorSpace s{};
+        s.step(k10, true, true, 0);
+        s.on_set_pq(true);
+        auto resized = k10;
+        resized.buffers_generation = 1; // ResizeBuffers, same size and buffer address
+        c.expect(s.step(resized, true, true, 0) == A::SetPQ && !s.pq(), "new buffers: set again");
+        s.on_set_pq(true);
+        auto eight = resized;
+        eight.format = 87; // B8G8R8A8_UNORM
+        eight.buffers_generation = 2;
+        c.expect(s.step(eight, false, true, 0) == A::SetSDR, "the same chain gone 8-bit: SDR back, never HDR10 there");
+        s.on_set_sdr();
+        c.expect(s.step(eight, false, true, 0) == A::None, "and nothing more");
+    }
+
+    // A new swap chain: UU3D's color space was on the old one only.
+    {
+        hdr::ChainColorSpace s{};
+        s.step(k10, true, true, 0);
+        s.on_set_pq(true);
+        auto other = k10;
+        other.swapchain = 0x5000;
+        c.expect(s.step(other, true, false, 0) == A::None && !s.set_on_chain(), "a new swap chain: nothing to put back");
+    }
+
+    // Cannot: not retried every present; another chain or a re-arm tries again.
+    {
+        hdr::ChainColorSpace s{};
+        c.expect(s.step(k10, true, true, 0) == A::SetPQ, "first try");
+        s.on_set_pq(false);
+        c.expect(s.unsupported() && !s.pq() && !s.set_on_chain(), "cannot");
+        c.expect(s.step(k10, true, true, 0) == A::None && s.unsupported(), "not retried");
+        c.expect(s.step(k10, true, false, 0) == A::None && s.unsupported(), "the verdict stays while not wanted");
+        c.expect(s.step(k10, true, true, 1) == A::SetPQ && !s.unsupported(), "a re-arm tries again");
+        s.on_set_pq(false);
+        auto resized = k10;
+        resized.width = 2560;
+        c.expect(s.step(resized, true, true, 1) == A::SetPQ, "another chain tries again");
+    }
+
+    // The present path's words.
+    for (bool want : {false, true}) {
+        for (uint32_t rearm : {0u, 1u, 7u, 0x3FFFFFFFu}) {
+            const auto v = hdr::pack_chain_request(want, rearm);
+            c.expect(hdr::chain_request_wants_pq(v) == want && hdr::chain_request_rearm(v) == rearm,
+                     "chain request round trip");
+        }
+        for (bool unsupported : {false, true}) {
+            const auto r = hdr::pack_chain_report(want, unsupported);
+            c.expect(hdr::chain_report_pq(r) == want && hdr::chain_report_unsupported(r) == unsupported,
+                     "chain report round trip");
+        }
+    }
+    c.expect(hdr::pack_chain_request(false, 0) == 0 && hdr::pack_chain_report(false, false) == 0,
+             "the atomics' initial values are nothing asked, nothing found");
+}
+
 void test_pack(Checker& c) {
     for (const auto& e : {kUnknown, kOff, kPQ, kPQ2000, kScRGB, kScRGB2000, kLinear}) {
         c.expect(hdr::unpack_engine_hdr(hdr::pack(e)) == e, "pack round trip dev=" + std::to_string(e.output_device));
@@ -707,7 +1082,26 @@ void test_compositor_encodings(Checker& c) {
         c.expect(hdr::eye_encoding(kScRGB, false, out) == Encoding::SCRGB, "eyes: engine scRGB");
         c.expect(hdr::eye_encoding(kLinear, false, out) == Encoding::SDR, "eyes: linear device is SDR");
         c.expect(hdr::eye_encoding(kPQ, true, out) == out, "eyes are the backbuffer: the output's encoding");
+
+        // Force HDR On's D3D11 route: HDR output off, the tonemapper's device set
+        // by UU3D - what the device encodes. Without the flag, as before.
+        c.expect(hdr::eye_encoding(engine(false, 3, 2), false, out) == Encoding::SDR, "device 3, HDR off: SDR");
+        c.expect(hdr::eye_encoding(engine(false, 3, 2), false, out, true) == Encoding::PQ, "route device 3: PQ");
+        c.expect(hdr::eye_encoding(engine(false, 4, 2), false, out, true) == Encoding::PQ, "route device 4: PQ");
+        c.expect(hdr::eye_encoding(engine(false, 3, 0), false, out, true) == Encoding::PQ,
+                 "route: PQ is the device's, whatever the gamut");
+        c.expect(hdr::eye_encoding(engine(false, 0, 0), false, out, true) == Encoding::SDR, "route, SDR device: SDR");
+        c.expect(hdr::eye_encoding(engine(false, 10, 2), false, out, true) == Encoding::SDR,
+                 "route: a game's own device with HDR off is not taken for PQ");
+        c.expect(hdr::eye_encoding(hdr::EngineHdr{}, false, out, true) == Encoding::SDR, "route, unknown engine: SDR");
+        c.expect(hdr::eye_encoding(engine(false, 3, 2), true, out, true) == out, "route, eyes are the backbuffer");
+        c.expect(hdr::eye_encoding(kScRGB, false, out, true) == Encoding::SCRGB, "route flag, the engine's own HDR");
     }
+    // The route's output: a 10-bit chain with UU3D's HDR10 color space is PQ.
+    c.expect(hdr::output_encoding(K::TenBit, true, engine(false, 3, 2)) == Encoding::PQ, "route output: PQ");
+    c.expect(hdr::output_encoding(K::TenBit, false, engine(false, 3, 2)) == Encoding::SDR,
+             "route output before the color space: SDR");
+    c.expect(hdr::output_encoding(K::Other, true, engine(false, 3, 2)) == Encoding::SDR, "never PQ on 8 bits");
 
     // The default: SDR eyes and an 8-bit backbuffer convert nothing.
     const auto out_default = hdr::output_encoding(K::Other, false, kOff);
@@ -901,6 +1295,9 @@ int test_flat3d_hdr() {
     test_forced_state(c);
     test_force_rearm(c);
     test_force_device_and_luminance(c);
+    test_d3d11_route_decision(c);
+    test_d3d11_route(c);
+    test_chain_color_space(c);
     test_pack(c);
     test_migration(c);
     test_names(c);

@@ -27,7 +27,8 @@ enum class Policy : int32_t {
     ForceSDR = 0,   // switch the engine's HDR output off (the default, and the behaviour before this option)
     FollowGame = 1, // pass the game's own HDR through where the output can carry it
     ForceOn = 2,    // FollowGame, and switch Unreal's own HDR output on where the game left it off
-                    // (D3D12, and UE5 on D3D11; ForceAttempts, ForcedState)
+                    // (D3D12, and UE5 on D3D11; ForceAttempts, ForcedState); UE4 on D3D11 has
+                    // a route of its own (D3D11Route, ChainColorSpace)
 };
 
 // How the picture's values are encoded (the engine's tonemapper output).
@@ -97,6 +98,11 @@ constexpr bool is_sdr_output_device(int32_t device) {
 // (Hogwarts Legacy: 10, its HDR10 path with the in-game calibration).
 constexpr bool is_custom_output_device(int32_t device) {
     return device > (int32_t)OutputDevice::HDR_LinearWithToneCurve;
+}
+
+constexpr bool is_stock_pq_device(int32_t device) {
+    return device == (int32_t)OutputDevice::HDR_ACES_1000nit_ST2084 ||
+           device == (int32_t)OutputDevice::HDR_ACES_2000nit_ST2084;
 }
 
 // The encoding of the engine's tonemapper output. The linear devices (7..9) are
@@ -230,7 +236,12 @@ struct Inputs {
     // Force HDR On only (the other policies never read these):
     bool display_hdr_known{false}; // the game window's display was read (Flat3DDisplayHdr)
     bool display_hdr_on{false};    // Windows HDR is on for that display
-    bool force_refused{false};     // ForceAttempts gave up on this setup
+    bool force_refused{false};     // ForceAttempts gave up on this setup (UE4 on D3D11: D3D11Route)
+    // Force HDR On, UE4 on D3D11 only (the D3D11 route; D3D12 and UE5 never read these):
+    bool d3d11_blt_model{false};         // the game's swap chain is blt-model: no HDR10 on it
+    bool d3d11_pq_unsupported{false};    // CheckColorSpaceSupport: that 10-bit chain cannot present HDR10
+    bool d3d11_route_established{false}; // UU3D's HDR10 color space is on the 10-bit chain and the
+                                         // tonemapper UU3D set writes HDR10 (d3d11_route_established())
 };
 
 // Why the target is what it is. Every value has a status line (status_text).
@@ -251,10 +262,16 @@ enum class Reason : uint8_t {
     ForceOnRefused,          // ForceAttempts gave up: the engine stayed SDR
     ForceOnWindowsHdrOff,    // Windows HDR is off for the game window's display
     ForceOnDisplayUnknown,   // the display has not been read yet
-    ForceOnApiUnsupported,   // D3D11 before UE5 (its HDR needs exclusive fullscreen; a later route)
+    ForceOnApiUnsupported,   // D3D11 before UE5 with Extreme Compatibility (no stereo target of ours
+                             // to make 10-bit; the D3D11 route needs one)
     // LeiaSR with the experimental HDR weave (Inputs::leia_hdr):
     LeiaSRWeave,             // HDR: the engine's encoding through the weave (scaled down, woven, scaled back up)
     LeiaHdrFailed,           // the compositor could not set the HDR weave up: SDR for the session
+    // Force HDR On, UE4 on D3D11 (D3D11Route):
+    ForceOnD3D11Switching,   // the route is under way: the 10-bit formats are requested (target PQ), the
+                             // picture is SDR until the route is established
+    ForceOnBltModel,         // the game's swap chain is blt-model: HDR10 needs a flip-model one
+    ForceOnNoHdr10,          // CheckColorSpaceSupport: the 10-bit swap chain cannot present HDR10
     Count,
 };
 
@@ -268,7 +285,13 @@ struct Decision {
     Reason reason{Reason::EngineUnknown};
     int32_t back_buffer_format{kBackBuffer8Bit}; // kBackBuffer*: r.DefaultBackBufferPixelFormat
 
+    // The target is HDR: the stereo target and back buffer formats are requested
+    // for it (the render target hooks read only this and the formats).
     constexpr bool hdr() const { return target != Encoding::SDR; }
+    // HDR reaches the screen - not only prepared for: Force HDR On's D3D11 route
+    // requests its 10-bit formats while the picture is still SDR
+    // (Reason::ForceOnD3D11Switching).
+    constexpr bool passes_hdr() const { return hdr() && reason != Reason::ForceOnD3D11Switching; }
     constexpr bool operator==(const Decision&) const = default;
 };
 // Published through std::atomic<Decision>: keep it one lock-free word.
@@ -282,14 +305,61 @@ constexpr Decision sdr(Reason reason, bool force_engine_sdr) {
     return d;
 }
 
+// Force HDR On, UE4 on D3D11 (D3D11Route), the game in SDR: the first thing in
+// the way, else the route. Under way, the target is PQ with the 10-bit formats
+// - the stereo target and r.DefaultBackBufferPixelFormat are made 10-bit first,
+// which the engine's swap chain follows - while the status stays SDR until the
+// route is established (the compositor's encodings follow what really is in
+// the eyes and in the backbuffer, not this target). Nothing is ever forced off
+// (the game is in SDR; r.HDR.EnableHDROutput stays 0 throughout).
+constexpr Decision force_on_d3d11(const Inputs& in) {
+    // The eyes are the engine's real backbuffer: no stereo target of ours to
+    // make 10-bit, and with it no r.DefaultBackBufferPixelFormat request.
+    if (in.extreme_compat) {
+        return sdr(Reason::ForceOnApiUnsupported, false);
+    }
+    if (in.capture_must_stay_8bit) {
+        return sdr(Reason::Capture8Bit, false);
+    }
+    if (in.eye_format_failed) {
+        return sdr(Reason::EyeFormatFailed, false);
+    }
+    if (!in.display_hdr_known) {
+        return sdr(Reason::ForceOnDisplayUnknown, false);
+    }
+    if (!in.display_hdr_on) {
+        return sdr(Reason::ForceOnWindowsHdrOff, false);
+    }
+    if (in.d3d11_blt_model) {
+        return sdr(Reason::ForceOnBltModel, false);
+    }
+    if (in.d3d11_pq_unsupported) {
+        return sdr(Reason::ForceOnNoHdr10, false);
+    }
+    if (in.force_refused) {
+        return sdr(Reason::ForceOnRefused, false);
+    }
+
+    Decision d{};
+    d.target = Encoding::PQ;
+    d.force_engine_sdr = false;
+    d.eye_pixel_format = kPF_A2B10G10R10;
+    d.back_buffer_format = kBackBuffer10Bit;
+    d.reason = !in.d3d11_route_established         ? Reason::ForceOnD3D11Switching
+               : in.output == OutputKind::LeiaSR ? Reason::LeiaSRWeave
+                                                 : Reason::PassThrough;
+    return d;
+}
+
 // Force HDR On with the game in SDR: the first thing in the way of switching
 // the engine's HDR on, else the state of the attempts. The game is in SDR, so
 // nothing is forced off; and nothing is forced on where FollowGame would not
-// carry the result (the API, an 8-bit-only capture, a failed HDR stereo target)
-// or where the engine cannot engage (Windows HDR off for the display).
+// carry the result (an 8-bit-only capture, a failed HDR stereo target) or where
+// the engine cannot engage (Windows HDR off for the display). UE4 on D3D11 has
+// its own route (force_on_d3d11).
 constexpr Decision force_on_while_sdr(const Inputs& in) {
     if (!in.d3d12 && !in.ue5) {
-        return sdr(Reason::ForceOnApiUnsupported, false);
+        return force_on_d3d11(in);
     }
     if (in.capture_must_stay_8bit) {
         return sdr(Reason::Capture8Bit, false);
@@ -424,8 +494,19 @@ constexpr Encoding output_encoding(BackBufferKind backbuffer, bool swapchain_pq,
 // before it is reallocated - so the eyes carry the engine's encoding whenever
 // its HDR output is on. Extreme compatibility reads the eyes from the real
 // backbuffer, which holds the output's encoding by construction.
-constexpr Encoding eye_encoding(const EngineHdr& engine, bool eyes_are_backbuffer, Encoding output) {
-    return eyes_are_backbuffer ? output : encoding_of(engine);
+// d3d11_tonemapper: Force HDR On's D3D11 route set the tonemapper's device
+// itself (D3D11Route::tonemapper_ours) with r.HDR.EnableHDROutput left at 0 -
+// UE4's tonemapper writes what the device encodes, enabled or not, so a stock
+// PQ device is PQ there.
+constexpr Encoding eye_encoding(const EngineHdr& engine, bool eyes_are_backbuffer, Encoding output,
+                                bool d3d11_tonemapper = false) {
+    if (eyes_are_backbuffer) {
+        return output;
+    }
+    if (d3d11_tonemapper && engine.known && is_stock_pq_device(engine.output_device)) {
+        return Encoding::PQ;
+    }
+    return encoding_of(engine);
 }
 
 // The one conversion the compositors had before the eye encoding was explicit:
@@ -823,6 +904,320 @@ inline float engine_min_luminance_log10(float display_min_nits) {
     return std::log10(engine_min_luminance_nits(display_min_nits));
 }
 
+// --- Force HDR On, UE4 on D3D11 (the D3D11 route) ------------------------------------
+// UE4's own D3D11 HDR switch works only in exclusive fullscreen (vendor calls),
+// and Flat3D runs borderless. Here r.HDR.EnableHDROutput stays 0 and UU3D
+// drives the pieces itself, each only once the one before holds:
+//   1. the decision asks for the 10-bit stereo target (ForceOnD3D11Switching),
+//      which writes r.DefaultBackBufferPixelFormat 4; the engine recreates its
+//      swap chain in that format on its own (at its next viewport resize),
+//   2. on that 10-bit flip-model chain the D3D11 present path sets the HDR10
+//      color space, after CheckColorSpaceSupport (ChainColorSpace),
+//   3. then the tonemapper: r.HDR.Display.OutputDevice 3 / 4 and ColorGamut
+//      Rec2020 (UE4's tonemapper reads them whatever EnableHDROutput says).
+// The compositor's encodings follow what really is in the eyes (the polled
+// device, eye_encoding's d3d11_tonemapper) and in the backbuffer (the color
+// space UU3D set), so every state in between is a correct picture. Leaving
+// gives everything back in the same terms: the color space on the chain it was
+// set on, the two console variables to what they were, the formats through the
+// decision. VR::update_flat3d_params steps it once per decision; the game
+// thread writes the console variables.
+
+// The swap effects a swap chain can present HDR10 with (DXGI_SWAP_EFFECT).
+constexpr uint32_t kSwapEffectFlipSequential = 3;
+constexpr uint32_t kSwapEffectFlipDiscard = 4;
+
+constexpr bool is_flip_model_swap_effect(uint32_t swap_effect) {
+    return swap_effect == kSwapEffectFlipSequential || swap_effect == kSwapEffectFlipDiscard;
+}
+
+// The tonemapper writes HDR10 the way the D3D11 route set it.
+constexpr bool tonemapper_hdr10(const EngineHdr& e) {
+    return e.known && is_stock_pq_device(e.output_device) && e.color_gamut == (int32_t)ColorGamut::Rec2020;
+}
+
+// The route is established: UU3D's HDR10 color space is on the chain and the
+// tonemapper UU3D holds writes HDR10 (Inputs::d3d11_route_established).
+constexpr bool d3d11_route_established(bool chain_pq, bool tonemapper_held, const EngineHdr& e) {
+    return chain_pq && tonemapper_held && tonemapper_hdr10(e);
+}
+
+struct D3D11RouteObservation {
+    bool engaged{false};          // the decision is the route's (ForceOnD3D11Switching or its HDR10)
+    bool backbuffer_10bit{false}; // the game's swap chain is R10G10B10A2
+    bool chain_pq{false};         // UU3D's HDR10 color space is set on it (ChainColorSpace::pq)
+    EngineHdr engine{};           // the poll
+    int32_t device{(int32_t)OutputDevice::HDR_ACES_1000nit_ST2084}; // what UU3D sets (forced_output_device)
+    int64_t now_ms{0};
+};
+
+enum class D3D11RouteAction : uint8_t {
+    None,
+    SetTonemapper, // r.HDR.Display.OutputDevice device() + ColorGamut Rec2020 (attempt writes() of kForceMaxAttempts)
+    Release,       // give the tonemapper back: restore()
+    GiveUp,        // refused until rearm(); a held tonemapper is given back on the next step (Release)
+};
+
+enum class D3D11GiveUp : uint8_t {
+    None,
+    Backbuffer, // the engine kept its swap chain out of 10 bits for kBackbufferWaitMs
+    Tonemapper, // the game kept resetting the tonemapper (kForceMaxAttempts writes)
+};
+
+// The tonemapper state UU3D gives back.
+struct D3D11Restore {
+    int32_t output_device{0};
+    int32_t color_gamut{0};
+
+    constexpr bool operator==(const D3D11Restore&) const = default;
+};
+
+class D3D11Route {
+public:
+    static constexpr int64_t kBackbufferWaitMs = (int64_t)kForceMaxAttempts * kForceAttemptIntervalMs;
+    static constexpr int64_t kReleaseLagMs = ForcedState::kReleaseLagMs;
+
+    // Once per decision.
+    // - not engaged (another decision, policy or API) or refused: no color space,
+    //   and a held tonemapper is given back.
+    // - engaged, the swap chain not 10-bit: no color space (never HDR10 on an
+    //   8-bit chain); waited for kBackbufferWaitMs, then GiveUp.
+    // - 10-bit: the color space is wanted; once it is set, the tonemapper is
+    //   written - an attempt at once, then at most one every
+    //   kForceAttemptIntervalMs while the game does not keep it, kForceMaxAttempts
+    //   in all, then GiveUp. A device change of UU3D's own (Use Windows HDR
+    //   Calibration, the display's peak) is written at once and is no attempt.
+    //   Held for kForceHoldMs, the attempts start over.
+    constexpr D3D11RouteAction step(const D3D11RouteObservation& o) {
+        if (m_refused || !o.engaged) {
+            m_color_space = false;
+            m_waiting_since_ms = -1;
+            m_held_since_ms = -1;
+            return m_holds ? release(o.now_ms) : D3D11RouteAction::None;
+        }
+
+        if (!o.backbuffer_10bit) {
+            m_color_space = false;
+            m_held_since_ms = -1;
+            if (m_waiting_since_ms < 0) {
+                m_waiting_since_ms = o.now_ms;
+            } else if (o.now_ms - m_waiting_since_ms >= kBackbufferWaitMs) {
+                return give_up(D3D11GiveUp::Backbuffer);
+            }
+            return D3D11RouteAction::None;
+        }
+
+        m_waiting_since_ms = -1;
+        m_color_space = true;
+
+        // The present path sets it (or finds the chain cannot: the decision then blocks).
+        if (!o.chain_pq) {
+            m_held_since_ms = -1;
+            return D3D11RouteAction::None;
+        }
+
+        if (tonemapper_is(o.engine, o.device)) {
+            if (m_writes > 0) {
+                if (m_held_since_ms < 0) {
+                    m_held_since_ms = o.now_ms;
+                } else if (o.now_ms - m_held_since_ms >= kForceHoldMs) {
+                    m_writes = 0;
+                    m_held_since_ms = -1;
+                }
+            }
+            return D3D11RouteAction::None;
+        }
+        m_held_since_ms = -1;
+
+        if (m_holds && o.device != m_device && tonemapper_is(o.engine, m_device)) {
+            m_device = o.device;
+            return D3D11RouteAction::SetTonemapper;
+        }
+        if (m_writes > 0 && o.now_ms - m_last_write_ms < kForceAttemptIntervalMs) {
+            return D3D11RouteAction::None;
+        }
+        if (m_writes >= kForceMaxAttempts) {
+            return give_up(D3D11GiveUp::Tonemapper);
+        }
+
+        // The state before the first write is what goes back - also when this
+        // write follows a release whose restore the poll may not show yet.
+        if (!m_holds) {
+            const bool settling = m_released_ms >= 0 && o.now_ms - m_released_ms < kReleaseLagMs;
+            if (!settling) {
+                m_restore = D3D11Restore{o.engine.output_device, o.engine.color_gamut};
+            }
+            m_holds = true;
+            m_released_ms = -1;
+        }
+        ++m_writes;
+        m_last_write_ms = o.now_ms;
+        m_device = o.device;
+        return D3D11RouteAction::SetTonemapper;
+    }
+
+    // A refusal is re-armed (VR: the policy, the output mode or the rendering
+    // method changed, or Windows HDR went from off to on). A held tonemapper
+    // stays held - the next step gives it back if the route is no longer engaged.
+    constexpr void rearm() {
+        m_refused = false;
+        m_cause = D3D11GiveUp::None;
+        m_writes = 0;
+        m_last_write_ms = 0;
+        m_waiting_since_ms = -1;
+        m_held_since_ms = -1;
+    }
+
+    // The present path sets the HDR10 color space (ChainColorSpace).
+    constexpr bool color_space_wanted() const { return m_color_space; }
+    // UU3D holds the tonemapper (wrote it and has not given it back).
+    constexpr bool holds() const { return m_holds; }
+    // The tonemapper's device is UU3D's: held, or given back while the poll
+    // still shows a PQ device (the restore not landed yet). The eyes carry what
+    // the device encodes then (eye_encoding's d3d11_tonemapper).
+    constexpr bool tonemapper_ours(const EngineHdr& e, int64_t now_ms) const {
+        return m_holds || (m_released_ms >= 0 && now_ms - m_released_ms < kReleaseLagMs && e.known &&
+                           is_stock_pq_device(e.output_device));
+    }
+    constexpr bool refused() const { return m_refused; }
+    constexpr D3D11GiveUp give_up_cause() const { return m_cause; }
+    constexpr uint32_t writes() const { return m_writes; }
+    constexpr int32_t device() const { return m_device; }
+    constexpr D3D11Restore restore() const { return m_restore; }
+
+private:
+    static constexpr bool tonemapper_is(const EngineHdr& e, int32_t device) {
+        return e.known && e.output_device == device && e.color_gamut == (int32_t)ColorGamut::Rec2020;
+    }
+
+    constexpr D3D11RouteAction release(int64_t now_ms) {
+        m_holds = false;
+        m_released_ms = now_ms;
+        return D3D11RouteAction::Release;
+    }
+
+    constexpr D3D11RouteAction give_up(D3D11GiveUp cause) {
+        m_refused = true;
+        m_cause = cause;
+        m_color_space = false;
+        m_waiting_since_ms = -1;
+        m_held_since_ms = -1;
+        return D3D11RouteAction::GiveUp;
+    }
+
+    bool m_refused{false};
+    D3D11GiveUp m_cause{D3D11GiveUp::None};
+    bool m_color_space{false};
+    bool m_holds{false};
+    D3D11Restore m_restore{};
+    int32_t m_device{(int32_t)OutputDevice::HDR_ACES_1000nit_ST2084}; // the last device written
+    uint32_t m_writes{0};
+    int64_t m_last_write_ms{0};
+    int64_t m_waiting_since_ms{-1}; // engaged with an 8-bit swap chain since
+    int64_t m_held_since_ms{-1};    // the tonemapper kept since (after a write)
+    int64_t m_released_ms{-1};      // the last release (its restore may not show in the poll yet)
+};
+
+// The color space UU3D sets on the game's D3D11 swap chain (the D3D11 present
+// path, once per present). A chain is its swap chain, its buffer 0, the
+// buffers' size and format and the present path's count of buffer recreations
+// (ResizeBuffers): on new buffers or a new swap chain nothing is assumed about
+// the color space, and HDR10 is set again where it is wanted. A color space
+// survives ResizeBuffers, so HDR10 UU3D set counts as set on that swap chain
+// until UU3D puts SDR back - also when the buffers went 8-bit meanwhile. Only
+// what UU3D set is ever put back, and only on the swap chain it was set on.
+struct ChainKey {
+    uintptr_t swapchain{0};
+    uintptr_t buffer{0};
+    uint32_t format{0}; // DXGI_FORMAT
+    uint32_t width{0};
+    uint32_t height{0};
+    uint32_t buffers_generation{0};
+
+    constexpr bool operator==(const ChainKey&) const = default;
+};
+
+enum class ChainAction : uint8_t {
+    None,
+    SetPQ,  // CheckColorSpaceSupport, then SetColorSpace1(RGB_FULL_G2084_NONE_P2020); on_set_pq(succeeded)
+    SetSDR, // SetColorSpace1(RGB_FULL_G22_NONE_P709); on_set_sdr()
+};
+
+class ChainColorSpace {
+public:
+    // pq_possible: the chain is 10-bit and flip-model. want_pq:
+    // D3D11Route::color_space_wanted. rearm: the route's re-arm count - a
+    // "cannot" verdict does not outlive it (nor the chain).
+    constexpr ChainAction step(const ChainKey& key, bool pq_possible, bool want_pq, uint32_t rearm) {
+        if (!(key == m_key)) {
+            m_set_on_chain = m_set_on_chain && key.swapchain == m_key.swapchain;
+            m_key = key;
+            m_pq = false;
+            m_unsupported = false;
+        }
+        if (rearm != m_rearm) {
+            m_rearm = rearm;
+            m_unsupported = false;
+        }
+        if (want_pq && pq_possible) {
+            return m_pq || m_unsupported ? ChainAction::None : ChainAction::SetPQ;
+        }
+        return m_set_on_chain ? ChainAction::SetSDR : ChainAction::None;
+    }
+
+    constexpr void on_set_pq(bool succeeded) {
+        if (succeeded) {
+            m_pq = true;
+            m_set_on_chain = true;
+        } else {
+            m_unsupported = true;
+        }
+    }
+
+    // Also after a failed call: never retried every present.
+    constexpr void on_set_sdr() {
+        m_pq = false;
+        m_set_on_chain = false;
+    }
+
+    // UU3D's HDR10 is set on the current chain: the output is PQ.
+    constexpr bool pq() const { return m_pq; }
+    // The current chain cannot present HDR10 (until the chain or the re-arm count changes).
+    constexpr bool unsupported() const { return m_unsupported; }
+    // HDR10 UU3D set may still be on the current swap chain.
+    constexpr bool set_on_chain() const { return m_set_on_chain; }
+
+private:
+    ChainKey m_key{};
+    uint32_t m_rearm{0};
+    bool m_pq{false};
+    bool m_unsupported{false};
+    bool m_set_on_chain{false};
+};
+
+// The route's word to the present path: bit 0 = the HDR10 color space is
+// wanted, bits 1.. = the re-arm count.
+constexpr uint32_t pack_chain_request(bool want_pq, uint32_t rearm) {
+    return (want_pq ? 1u : 0u) | (rearm << 1);
+}
+constexpr bool chain_request_wants_pq(uint32_t v) {
+    return (v & 1u) != 0;
+}
+constexpr uint32_t chain_request_rearm(uint32_t v) {
+    return v >> 1;
+}
+
+// And back: bit 0 = ChainColorSpace::pq, bit 1 = ChainColorSpace::unsupported.
+constexpr uint8_t pack_chain_report(bool pq, bool unsupported) {
+    return (uint8_t)((pq ? 1u : 0u) | (unsupported ? 2u : 0u));
+}
+constexpr bool chain_report_pq(uint8_t v) {
+    return (v & 1u) != 0;
+}
+constexpr bool chain_report_unsupported(uint8_t v) {
+    return (v & 2u) != 0;
+}
+
 // --- Config migration -------------------------------------------------------------
 
 constexpr Policy policy_from_value(int32_t v) {
@@ -885,6 +1280,9 @@ constexpr const char* tag(Reason r) {
     case Reason::ForceOnApiUnsupported: return "force-on-api";
     case Reason::LeiaSRWeave: return "leiasr-weave";
     case Reason::LeiaHdrFailed: return "leiasr-hdr-failed";
+    case Reason::ForceOnD3D11Switching: return "force-on-d3d11-switching";
+    case Reason::ForceOnBltModel: return "blt-model-swapchain";
+    case Reason::ForceOnNoHdr10: return "no-hdr10-support";
     default: return "?";
     }
 }
@@ -894,6 +1292,23 @@ constexpr const char* tag(ForceAction a) {
     case ForceAction::SwitchOn: return "switch-on";
     case ForceAction::SetDevice: return "set-device";
     case ForceAction::GiveUp: return "give-up";
+    default: return "none";
+    }
+}
+
+constexpr const char* tag(D3D11RouteAction a) {
+    switch (a) {
+    case D3D11RouteAction::SetTonemapper: return "set-tonemapper";
+    case D3D11RouteAction::Release: return "release";
+    case D3D11RouteAction::GiveUp: return "give-up";
+    default: return "none";
+    }
+}
+
+constexpr const char* tag(D3D11GiveUp c) {
+    switch (c) {
+    case D3D11GiveUp::Backbuffer: return "backbuffer-not-10bit";
+    case D3D11GiveUp::Tonemapper: return "tonemapper-reset";
     default: return "none";
     }
 }
@@ -929,12 +1344,15 @@ constexpr const char* status_text(const Decision& d) {
     case Reason::ForceOnRefused: return "SDR (the game refused HDR)";
     case Reason::ForceOnWindowsHdrOff: return "SDR (Windows HDR is off for this display)";
     case Reason::ForceOnDisplayUnknown: return "SDR (the display's HDR state is not known yet)";
-    case Reason::ForceOnApiUnsupported: return "SDR (Force HDR On needs DX12 in this engine version)";
+    case Reason::ForceOnApiUnsupported: return "SDR (Force HDR On needs DX12 with Extreme Compatibility)";
     case Reason::LeiaSRWeave:
         return d.target == Encoding::PQ      ? "HDR10 through the LeiaSR weave (experimental)"
                : d.target == Encoding::SCRGB ? "scRGB through the LeiaSR weave (experimental)"
                                              : "SDR";
     case Reason::LeiaHdrFailed: return "SDR (the LeiaSR HDR weave could not be set up)";
+    case Reason::ForceOnD3D11Switching: return "SDR (switching the game's HDR on...)";
+    case Reason::ForceOnBltModel: return "SDR (Force HDR On is not available in this game)";
+    case Reason::ForceOnNoHdr10: return "SDR (the game's swap chain does not support HDR10)";
     default: return "SDR";
     }
 }
