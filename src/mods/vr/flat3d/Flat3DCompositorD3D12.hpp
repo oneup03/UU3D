@@ -239,7 +239,7 @@ public:
         return true;
     }
 
-    // The LeiaSR HDR weave (Flat3D_LeiaSRHDR) failed - its textures or
+    // The LeiaSR HDR weave failed - its textures or
     // pipelines could not be created, or the weaver threw on it - and this
     // compositor weaves SDR from now on. True once; the caller tells the
     // decision (VR::set_flat3d_leia_hdr_failed).
@@ -395,9 +395,9 @@ private:
     bool weave_leiasr(ID3D12GraphicsCommandList* cmd, ID3D12Resource* backbuffer,
                       uint32_t out_w, uint32_t out_h, HWND hwnd, const Flat3DFrameParams& params, bool hdr);
 
-    // --- LeiaSR HDR weave (Flat3D_LeiaSRHDR, experimental) ------------------
-    // Wanted: the option, HDR eyes, an HDR backbuffer, and no earlier failure.
-    bool leia_hdr_wanted(const Flat3DFrameParams& params) const;
+    // --- LeiaSR HDR weave (experimental) ------------------
+    // Wanted: HDR eyes, an HDR backbuffer, and no earlier failure.
+    bool leia_hdr_wanted() const;
     // Creates (once) the two pipelines and (per output size) the FP16 input and
     // intermediate. Any failure: fail_leia_hdr, false.
     bool ensure_leia_hdr(uint32_t out_w, uint32_t out_h);
@@ -590,7 +590,7 @@ private:
     uint32_t m_sbs_w{0};
     uint32_t m_sbs_h{0};
 
-    // LeiaSR HDR weave (Flat3D_LeiaSRHDR, experimental). Nothing here exists
+    // LeiaSR HDR weave (experimental). Nothing here exists
     // until it is first wanted (leia_hdr_wanted); released with the weaver in
     // destroy_leiasr. Both textures R16G16B16A16_FLOAT, PSR at rest:
     // m_leia_hdr_in the weaver input (2W x H), m_leia_hdr_out the weave's target

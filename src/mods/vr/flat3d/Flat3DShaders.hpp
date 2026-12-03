@@ -415,11 +415,10 @@ struct Flat3DFrameParams {
     int32_t leia_act_mode{-1};
     float leia_act_strength{1.0f};
     float leia_act_contrast{1.0f};
-    // LeiaSR HDR weave (Flat3D_LeiaSRHDR, experimental). Only with HDR eyes and
-    // an HDR backbuffer: the weaver input is the pair in linear light divided by
+    // LeiaSR HDR weave (experimental), only with HDR eyes and an HDR
+    // backbuffer: the weaver input is the pair in linear light divided by
     // leia_hdr_peak_nits (hdr::leia_weave_peak_nits), woven into an FP16
-    // intermediate and multiplied back into the backbuffer. Off: the SDR weave.
-    bool leia_hdr{false};
+    // intermediate and multiplied back into the backbuffer.
     float leia_hdr_peak_nits{1000.0f};
 
     // Symmetric-projection mode: per-eye matrices identical (no shear);
@@ -580,7 +579,7 @@ static_assert(sizeof(RepackConstants) == 12 * sizeof(uint32_t), "repack constant
 static_assert(sizeof(RepackConstants) % 16 == 0, "repack constants: a D3D11 constant buffer is a 16-byte multiple");
 
 // RepackConstants::colorspace for the LeiaSR HDR weave input
-// (Flat3D_LeiaSRHDR) - never a backbuffer: HDR eyes in linear light, BT.709
+// - never a backbuffer: HDR eyes in linear light, BT.709
 // primaries, divided by weave_peak_nits and clamped to 0..1 (the range the
 // weaver is built for; colours outside BT.709 are clipped to it per view).
 // Not a Flat3DColorSpace: nothing else is ever in this space.
@@ -1227,7 +1226,7 @@ float4 ps_main(VSOut input) : SV_Target {
 }
 )";
 
-// LeiaSR HDR weave (Flat3D_LeiaSRHDR), the last pass: the woven intermediate
+// LeiaSR HDR weave, the last pass: the woven intermediate
 // (linear light, BT.709, 1.0 = peak_nits; see kRepackWeaveLinear) multiplied
 // back up and encoded into the backbuffer - HDR10: nits -> BT.2020 -> PQ;
 // scRGB: nits / 80. Strictly 1:1: the intermediate is the backbuffer's size and

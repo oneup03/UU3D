@@ -188,8 +188,8 @@ beat against.
 
 **HDR Output** — *Force SDR* (the default) switches the game's HDR output off.
 *Follow the Game* lets the game's own HDR through to the 3D output (not with
-Anaglyph or Katanga; with LeiaSR only when **LeiaSR HDR (experimental)** under
-the output mode is on); the line under it shows what is in effect. The
+Anaglyph or Katanga; experimental with LeiaSR, where ghosting is stronger than
+in SDR); the line under it shows what is in effect. The
 brightness of the HUD, the UU3D menu and the cursor on an HDR picture follows the
 Windows SDR content brightness (**HUD Brightness: Auto**, on by default); with it
 off, **HDR Paper White (nits)** sets it. A config that had **Force SDR Output**

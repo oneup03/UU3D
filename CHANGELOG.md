@@ -17,9 +17,9 @@ bases depending on which branch produced them.
   Display page is now **HDR Output**: *Force SDR* (the default, as before) or
   *Follow the Game*. With *Follow the Game*, a game that outputs HDR keeps
   its own HDR picture in Side-by-Side, Top-and-Bottom, interlaced,
-  checkerboard, Dual Display and Frame Packed output. Anaglyph and Katanga
-  still switch the game to SDR, and so does LeiaSR unless its own HDR option
-  is on (below). A line under the setting says what is in effect and why.
+  checkerboard, Dual Display and Frame Packed output, and through the
+  LeiaSR weave (below). Anaglyph and Katanga still switch the game to SDR.
+  A line under the setting says what is in effect and why.
   - Why HDR looked washed out before: UU3D made the game render its eyes in
     8 bits and then encoded them to HDR a second time. The eyes now keep the
     game's 10-bit or floating-point HDR format, including the right eye under
@@ -42,11 +42,12 @@ bases depending on which branch produced them.
   - Hogwarts Legacy uses its own HDR output type; it is recognised.
   - After *Force SDR* (or an SDR-only output) switched a game's HDR off,
     choosing *Follow the Game* switches it back on without restarting the game.
-  - *LeiaSR HDR (experimental)*, a checkbox under the LeiaSR output mode, off
-    by default: lets the game's HDR through the LeiaSR weave. The picture is
-    scaled into the range the weaver is built for, woven, and scaled back up
-    to the display's peak. Not yet tried on a panel. If the weave cannot be
-    set up, LeiaSR goes back to SDR and the status line says so.
+  - LeiaSR (experimental): the game's HDR goes through the LeiaSR weave. The
+    picture is scaled into the range the weaver is built for, woven, and
+    scaled back up to the display's peak. Ghosting is stronger than in SDR
+    and the weaver's crosstalk sliders help less; *Force SDR* avoids it. If
+    the weave cannot be set up, LeiaSR goes back to SDR and the status line
+    says so.
   - *Force HDR On* on Unreal Engine 4 with DX11 (even more experimental):
     the engine's own HDR switch only works in exclusive fullscreen there, so
     UU3D sets HDR10 up itself - a 10-bit picture, the game's tone mapper in

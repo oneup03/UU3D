@@ -156,7 +156,12 @@ void test_decision_table(Checker& c) {
                     if (out == OutputKind::Anaglyph) {
                         c.expect(is_sdr_with(d, Reason::OutputAnaglyph, true), "anaglyph forces SDR: " + pctx);
                     } else if (out == OutputKind::LeiaSR) {
-                        c.expect(is_sdr_with(d, Reason::OutputLeiaSR, true), "LeiaSR forces SDR: " + pctx);
+                        // LeiaSR follows HDR Output like a layout, with the weave's reason.
+                        auto want = hdr::decide(inputs(p, e, OutputKind::PassThroughLayout, d3d12, ue5));
+                        if (want.reason == Reason::PassThrough) {
+                            want.reason = Reason::LeiaSRWeave;
+                        }
+                        c.expect(d == want, "LeiaSR decides like a pass-through layout: " + pctx);
                     } else if (out == OutputKind::External) {
                         c.expect(is_sdr_with(d, Reason::OutputExternal, true), "external forces SDR: " + pctx);
                     } else if (!e.known) {
@@ -266,7 +271,8 @@ void test_force_on_decision(Checker& c) {
 
                         // Outputs that cannot carry HDR, an unknown engine, and an
                         // engine already in HDR (its own or forced): exactly Follow the Game.
-                        if (out != OutputKind::PassThroughLayout || !engine_sdr) {
+                        const bool carries_hdr = out == OutputKind::PassThroughLayout || out == OutputKind::LeiaSR;
+                        if (!carries_hdr || !engine_sdr) {
                             c.expect(d == f, "decides like Follow the Game: " + ctx);
                             continue;
                         }
@@ -357,18 +363,8 @@ void test_leia_hdr(Checker& c) {
                                             " on=" + std::to_string(e.enabled) + " api=" + std::to_string(api) +
                                             " v=" + std::to_string(v);
 
-                    // Off: today's LeiaSR (forced SDR, or Force SDR's own reason).
-                    const auto off = hdr::decide(in);
-                    c.expect(is_sdr_with(off, p == Policy::ForceSDR ? Reason::PolicyForceSDR : Reason::OutputLeiaSR,
-                                         true),
-                             "LeiaSR HDR off: SDR as before: " + ctx);
-                    auto failed_only = in;
-                    failed_only.leia_hdr_failed = true;
-                    c.expect(hdr::decide(failed_only) == off, "a failure flag without the option changes nothing: " + ctx);
-
-                    // On: the pass-through decision, with the weave's reason.
+                    // The pass-through decision, with the weave's reason.
                     auto on = in;
-                    on.leia_hdr = true;
                     auto layout = in;
                     layout.output = OutputKind::PassThroughLayout;
                     auto want = hdr::decide(layout);
@@ -376,10 +372,10 @@ void test_leia_hdr(Checker& c) {
                         want.reason = Reason::LeiaSRWeave;
                     }
                     const auto d = hdr::decide(on);
-                    c.expect(d == want, "LeiaSR HDR on decides like a pass-through layout: " + ctx);
+                    c.expect(d == want, "LeiaSR decides like a pass-through layout: " + ctx);
                     c.expect(d.passes_hdr() == (d.reason == Reason::LeiaSRWeave), "only the weave reason is HDR: " + ctx);
 
-                    // On, but the compositor could not set it up: SDR, forced, for the session.
+                    // The compositor could not set the weave up: SDR, forced, for the session.
                     on.leia_hdr_failed = true;
                     c.expect(is_sdr_with(hdr::decide(on),
                                          p == Policy::ForceSDR ? Reason::PolicyForceSDR : Reason::LeiaHdrFailed, true),
@@ -389,17 +385,14 @@ void test_leia_hdr(Checker& c) {
         }
     }
 
-    // The option and its failure flag are ignored by every other output.
+    // The failure flag is ignored by every other output.
     for (auto out : {OutputKind::PassThroughLayout, OutputKind::Anaglyph, OutputKind::External}) {
         for (const auto& e : kForceEngines) {
             for (auto p : {Policy::ForceSDR, Policy::FollowGame, Policy::ForceOn}) {
                 const auto base = hdr::decide(inputs(p, e, out));
-                for (int v = 1; v < 4; ++v) {
-                    auto in = inputs(p, e, out);
-                    in.leia_hdr = (v & 1) != 0;
-                    in.leia_hdr_failed = (v & 2) != 0;
-                    c.expect(hdr::decide(in) == base, "LeiaSR HDR inputs ignored by output " + std::to_string((int)out));
-                }
+                auto in = inputs(p, e, out);
+                in.leia_hdr_failed = true;
+                c.expect(hdr::decide(in) == base, "LeiaSR HDR failure ignored by output " + std::to_string((int)out));
             }
         }
     }
@@ -407,7 +400,6 @@ void test_leia_hdr(Checker& c) {
     // The game's HDR10 and scRGB through the weave, with their formats.
     for (const auto& e : {kPQ, kScRGB, engine(true, 10, 2)}) {
         auto in = inputs(Policy::FollowGame, e, OutputKind::LeiaSR);
-        in.leia_hdr = true;
         const auto d = hdr::decide(in);
         const auto enc = hdr::encoding_of(e);
         c.expect(d.hdr() && d.target == enc && d.reason == Reason::LeiaSRWeave && !d.force_engine_sdr &&
@@ -419,15 +411,11 @@ void test_leia_hdr(Checker& c) {
     }
     {
         auto in = inputs(Policy::FollowGame, kPQ, OutputKind::LeiaSR);
-        in.leia_hdr = true;
         c.expect(std::strcmp(hdr::status_text(hdr::decide(in)), "HDR10 through the LeiaSR weave (experimental)") == 0,
                  "HDR10 status line");
-        // The game in SDR with the option on: left alone, as with any layout.
-        c.expect(is_sdr_with(hdr::decide(inputs(Policy::FollowGame, kOff, OutputKind::LeiaSR)), Reason::OutputLeiaSR,
-                             true),
-                 "option off, game in SDR: forced SDR as before");
+        // The game in SDR: left alone, as with any layout.
         in.engine = kOff;
-        c.expect(is_sdr_with(hdr::decide(in), Reason::EngineSDR, false), "option on, game in SDR: nothing forced");
+        c.expect(is_sdr_with(hdr::decide(in), Reason::EngineSDR, false), "game in SDR: nothing forced");
     }
 
     // The weave level: the display's peak, clamped; 1000 nits when unknown.
