@@ -186,9 +186,12 @@ stutter every few minutes. Force 1/2 paces presents on the display's vblank
 even while covered, with `t.MaxFPS` uncapped, so there is no second clock to
 beat against.
 
-**Force SDR Output** — HDR output washes out the 3D modes and disables color
-correction. Leave this on unless you specifically want to experiment with HDR
-passthrough.
+**HDR Output** — *Force SDR* (the default) switches the game's HDR output off.
+*Follow the Game* lets the game's own HDR through to the 3D output (not with
+Anaglyph, Katanga or LeiaSR); the line under it shows what is in effect, and
+**HDR Paper White (nits)** sets the brightness of the HUD, the UU3D menu and the
+cursor on an HDR picture. A config that had **Force SDR Output** off starts on
+*Follow the Game*.
 
 **Hold Window Size** — keeps the game window pinned borderless at the display's
 native rect: the game's own resize and move calls are rewritten to it instead of
@@ -490,8 +493,6 @@ output only (ignored under HDR), and 3D screenshots are captured without them.
 
 ## Advanced
 
-- **HDR Paper White (nits)** — reference white used when converting HDR frames
-  for anaglyph output.
 - **D3D12 Debug Layer Log** — diagnostic logging of D3D12 validation messages
   for depth-feature crashes (needs the debug layer enabled on the game's device;
   see the in-menu tooltip). D3D12 only.

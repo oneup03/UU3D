@@ -49,6 +49,7 @@
 
 #include "vr/GameDepthCapture.hpp"
 #include "vr/flat3d/Flat3DAutoConvergence.hpp"
+#include "vr/flat3d/Flat3DDisplayHdr.hpp"
 #include "vr/flat3d/Flat3DDisplayTiming.hpp"
 #include "vr/flat3d/Flat3DFrameGenScheduler.hpp"
 
@@ -3230,15 +3231,32 @@ void VR::update_flat3d_params() {
         }
     }
 
-    // --- Force SDR output ----------------------------------------------------
-    // HDR swapchains (PQ/scRGB) wash out the SDR-defined 3D output modes and
-    // color correction (the compositor bypasses the game's own HDR
-    // composite). Ask the engine to switch HDR output off while the
-    // swapchain is an HDR format (10s throttle; the game recreates the
-    // swapchain as 8-bit sRGB in response). Katanga's shared texture is 8-bit
-    // BGRA and its shader doesn't tone-map, so force SDR whenever Katanga is
-    // active regardless of the toggle.
-    if (m_flat3d_force_sdr->value() || mode == vrmod::flat3d::Flat3DOutputMode::KATANGA) {
+    // --- HDR Output: the decision, then Force SDR ----------------------------
+    // Decided here, on the present thread, every present: the output mode and
+    // the swapchain are read here, the Force SDR action below needs this very
+    // frame's decision, and every input is an option value or an atomic. The
+    // engine's own state comes from the game-thread poll: console variables
+    // belong to the game thread, and engine calls made from Present can
+    // deadlock during bootstrap. The render target hooks and the compositors
+    // read the published copy (flat3d_hdr_decision).
+    {
+        namespace hdr = vrmod::flat3d::hdr;
+
+        hdr::Inputs in{};
+        in.policy = flat3d_hdr_policy();
+        in.engine = flat3d_engine_hdr();
+        in.d3d12 = g_framework->is_dx12();
+        in.ue5 = m_fake_stereo_hook != nullptr && m_fake_stereo_hook->has_double_precision();
+        in.output = hdr::output_kind_of(mode);
+        in.extreme_compat = m_extreme_compat_mode->value();
+        in.capture_must_stay_8bit = flat3d_hdr_capture_must_stay_8bit();
+        in.eye_format_failed = flat3d_hdr_eye_format_failed();
+
+        const auto decision = hdr::decide(in);
+        m_flat3d_hdr_decision.store(decision, std::memory_order_release);
+
+        vrmod::flat3d::Flat3DDisplayHdr::get().refresh(g_framework->get_window());
+
         DXGI_FORMAT bb_fmt = DXGI_FORMAT_UNKNOWN;
         bool bb_pq = false;
 
@@ -3259,20 +3277,31 @@ void VR::update_flat3d_params() {
             }
         }
 
-        // FP16 is unambiguously HDR (scRGB); 10-bit only counts as HDR when
-        // the game explicitly set a PQ color space — SDR titles commonly run
-        // R10G10B10A2 swapchains with plain G22 gamma.
-        const bool is_hdr = bb_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
-                            (bb_fmt == DXGI_FORMAT_R10G10B10A2_UNORM && bb_pq);
+        // FP16 is unambiguously HDR (scRGB); 10-bit only counts as HDR when the
+        // game set a PQ color space on it - SDR titles commonly run R10G10B10A2
+        // swapchains with plain G22 gamma. The color space is tracked only on
+        // D3D12 and only when set after injection, so the engine's own report
+        // counts too: it is what catches D3D11 HDR10 and a color space the game
+        // set before UU3D was injected.
+        const bool swapchain_hdr = bb_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                                   (bb_fmt == DXGI_FORMAT_R10G10B10A2_UNORM && bb_pq);
+        const bool engine_hdr = in.engine.known && in.engine.enabled;
 
-        if (is_hdr) {
+        // Force SDR: an HDR picture on a path that cannot carry it washes out
+        // (the compositor bypasses the game's own HDR composite). Ask the engine
+        // to switch HDR output off (10 s throttle; the game recreates the
+        // swapchain as 8-bit sRGB in response). Katanga's shared texture is
+        // 8-bit and its shader does not tone-map, so it forces SDR under every
+        // policy (hdr::decide).
+        if (decision.force_engine_sdr && (swapchain_hdr || engine_hdr)) {
             static std::chrono::steady_clock::time_point last_sdr_nudge{};
             const auto now = std::chrono::steady_clock::now();
 
             if (now - last_sdr_nudge > std::chrono::seconds(10)) {
                 last_sdr_nudge = now;
-                spdlog::info("[Flat3D] Force SDR: swapchain is HDR (format {}) — disabling engine HDR output",
-                             (uint32_t)bb_fmt);
+                spdlog::info("[Flat3D] Force SDR: HDR output (swapchain format {}{}) - disabling engine HDR output "
+                             "({})",
+                             (uint32_t)bb_fmt, engine_hdr ? ", the engine reports HDR" : "", hdr::tag(decision.reason));
 
                 GameThreadWorker::get().enqueue([]() {
                     if (auto* engine = sdk::UEngine::get(); engine != nullptr) {
@@ -3280,6 +3309,43 @@ void VR::update_flat3d_params() {
                     }
                 });
             }
+        }
+
+        // One line per change of any input or of the decision (at most one a
+        // second, so a flapping input cannot flood the log; the settled state
+        // is still logged once the second has passed).
+        struct HdrLogKey {
+            hdr::Policy policy;
+            uint64_t engine;
+            DXGI_FORMAT bb_fmt;
+            bool bb_pq;
+            hdr::Decision decision;
+            bool operator==(const HdrLogKey&) const = default;
+        };
+        static std::optional<HdrLogKey> s_logged{};
+        static std::chrono::steady_clock::time_point s_logged_at{};
+        const HdrLogKey key{in.policy, hdr::pack(in.engine), bb_fmt, bb_pq, decision};
+        const auto now = std::chrono::steady_clock::now();
+
+        if ((!s_logged.has_value() || !(*s_logged == key)) && now - s_logged_at >= std::chrono::seconds(1)) {
+            s_logged = key;
+            s_logged_at = now;
+
+            std::string engine_text = "unknown";
+            if (in.engine.known) {
+                engine_text = std::string(in.engine.enabled ? "on" : "off") +
+                              " device=" + std::to_string(in.engine.output_device) +
+                              " gamut=" + std::to_string(in.engine.color_gamut);
+                if (in.engine.max_nits > 0) {
+                    engine_text += " max_nits=" + std::to_string(in.engine.max_nits);
+                }
+            }
+
+            spdlog::info("[Flat3D][hdr] policy={} engine={} -> {} | swapchain fmt={} pq_tracked={} | decision: "
+                         "target={} eye_pf={} force_sdr={} reason={}",
+                         hdr::tag(in.policy), engine_text, hdr::name(hdr::encoding_of(in.engine)), (uint32_t)bb_fmt,
+                         bb_pq ? 1 : 0, hdr::name(decision.target), hdr::pixel_format_name(decision.eye_pixel_format),
+                         decision.force_engine_sdr ? 1 : 0, hdr::tag(decision.reason));
         }
     }
 
@@ -4816,6 +4882,113 @@ void VR::flat3d_framegen_neutralise_game_framegen() {
     }
 }
 
+// The HDR Output combo replaced the Flat3D_ForceSDR toggle. Same rule as the
+// separation migration: only a config WITHOUT the new entry is migrated, so the
+// old toggle decides exactly once - for a config written before the combo
+// existed - and never overrides a choice made in the combo (the next save
+// writes Flat3D_HDROutput, and from then on only the combo is read). The
+// precedent of Flat3D_UseEngineDepth reads the old toggle through at runtime
+// instead, which makes its combo show a value that is not in effect; migrating
+// the value at load keeps the combo showing what is in effect.
+void VR::migrate_flat3d_hdr_output(const utility::Config& cfg, bool set_defaults) {
+    namespace hdr = vrmod::flat3d::hdr;
+
+    if (set_defaults) {
+        return;
+    }
+
+    if (cfg.get(m_flat3d_hdr_output->get_config_name()).has_value()) {
+        return; // the combo already holds the user's choice
+    }
+
+    const auto policy = hdr::migrate_policy(std::nullopt, m_flat3d_force_sdr->value());
+    m_flat3d_hdr_output->value() = (int32_t)policy;
+
+    if (policy != hdr::Policy::ForceSDR) {
+        spdlog::info("[Flat3D][hdr] Config from before HDR Output: Flat3D_ForceSDR=false -> HDR Output = {}",
+                     hdr::tag(policy));
+    }
+}
+
+bool VR::flat3d_hdr_capture_must_stay_8bit() const {
+    // TODO(HDR phase 1): true for the titles whose Native Stereo Fix capture
+    // path validates or copies BGRA8 only - Kingdom Hearts III, Days Gone,
+    // NASCAR, Abzu, Finch (their title-specific capture validators in
+    // FFakeStereoRenderingHook.cpp). Nothing requests an HDR eye format before
+    // phase 1 wires the allocation hooks, so false is safe until then.
+    return false;
+}
+
+void VR::flat3d_hdr_poll_engine() {
+    if (!is_using_flat3d()) {
+        return;
+    }
+
+    if (auto* runtime = get_runtime(); runtime == nullptr || !runtime->loaded) {
+        return;
+    }
+
+    static auto s_last_poll = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+
+    if (now - s_last_poll < std::chrono::seconds(1)) {
+        return;
+    }
+
+    s_last_poll = now;
+
+    struct EngineHdrCVar {
+        const wchar_t* name;
+        sdk::IConsoleVariable* var;
+        uint32_t lookups;
+    };
+    // The renderer registers these at startup. r.HDR.Display.MaxLuminance
+    // exists from UE5.1 only: on older engines it stays missing after its lookups.
+    static EngineHdrCVar s_cvars[]{
+        {L"r.HDR.EnableHDROutput", nullptr, 0},
+        {L"r.HDR.Display.OutputDevice", nullptr, 0},
+        {L"r.HDR.Display.ColorGamut", nullptr, 0},
+        {L"r.HDR.Display.MaxLuminance", nullptr, 0},
+    };
+    constexpr size_t kCount = sizeof(s_cvars) / sizeof(s_cvars[0]);
+    std::optional<int32_t> values[kCount]{};
+
+    const auto console_manager = sdk::FConsoleManager::get();
+
+    for (size_t i = 0; i < kCount && console_manager != nullptr; ++i) {
+        auto& c = s_cvars[i];
+
+        if (c.var == nullptr) {
+            // The console object list is scanned linearly: look a missing name
+            // up for the first minute only.
+            if (c.lookups < 60) {
+                ++c.lookups;
+                c.var = (sdk::IConsoleVariable*)console_manager->find(c.name);
+            }
+            if (c.var == nullptr) {
+                continue;
+            }
+        }
+
+        try {
+            values[i] = c.var->GetInt();
+        } catch (...) {
+            spdlog::warn("[Flat3D][hdr] could not read {}", utility::narrow(c.name));
+            c.var = nullptr;
+            c.lookups = 60;
+        }
+    }
+
+    vrmod::flat3d::hdr::EngineHdr engine{};
+    engine.known = values[0].has_value();
+    engine.enabled = values[0].value_or(0) != 0;
+    engine.output_device = values[1].value_or(0);
+    engine.color_gamut = values[2].value_or(0);
+    engine.max_nits = std::max(values[3].value_or(0), 0);
+
+    m_flat3d_engine_hdr.store(vrmod::flat3d::hdr::pack(engine), std::memory_order_release);
+}
+
 void VR::on_draw_sidebar_flat3d() {
     auto flat3d = get_flat3d_runtime();
     const bool active = is_using_flat3d();
@@ -4981,11 +5154,38 @@ void VR::on_draw_sidebar_flat3d() {
         }
     }
 
-    m_flat3d_force_sdr->draw("Force SDR Output");
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("HDR output (PQ/scRGB swapchains) washes out the 3D modes and\n"
-                          "disables ghost reduction - this switches the game back to SDR.\n"
-                          "Turn off to experiment with HDR passthrough.");
+    {
+        namespace hdr = vrmod::flat3d::hdr;
+
+        const auto before = m_flat3d_hdr_output->value();
+        m_flat3d_hdr_output->draw("HDR Output");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Force SDR: switches the game's HDR output off.\n"
+                              "Follow the Game: the game's own HDR reaches the 3D output\n"
+                              "(not with Anaglyph, Katanga or LeiaSR).");
+        }
+        // Mirror the combo into the old toggle (also after the context menu's
+        // "Reset to default", which draw() does not report), so an older build
+        // reading this config keeps the same choice.
+        if (m_flat3d_hdr_output->value() != before) {
+            m_flat3d_force_sdr->value() = flat3d_hdr_policy() == hdr::Policy::ForceSDR;
+        }
+
+        const auto decision = flat3d_hdr_decision();
+        const auto display = vrmod::flat3d::Flat3DDisplayHdr::get().info();
+        if (decision.hdr() && display.valid && display.max_nits > 0.0f) {
+            ImGui::TextDisabled("%s, display peak %.0f nits", hdr::status_text(decision), display.max_nits);
+        } else {
+            ImGui::TextDisabled("%s", hdr::status_text(decision));
+        }
+
+        if (flat3d_hdr_policy() != hdr::Policy::ForceSDR) {
+            m_flat3d_hdr_paper_white->draw("HDR Paper White (nits)");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Brightness of the game's HUD, this menu and the cursor\n"
+                                  "on an HDR picture.");
+            }
+        }
     }
 
     m_flat3d_window_hold->draw("Hold Window Size");
@@ -5594,8 +5794,6 @@ void VR::on_draw_sidebar_flat3d() {
     }
 
     if (ImGui::TreeNode("Advanced")) {
-        m_flat3d_hdr_paper_white->draw("HDR Paper White (nits)");
-
         m_flat3d_d3d12_debug_layer->draw("D3D12 Debug Layer Log");
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip(
@@ -5653,6 +5851,18 @@ void VR::on_draw_sidebar_flat3d() {
                     "With the reticle on a near object, the [Flat3D][depth-sample] line\n"
                     "should show eye=L and the near depth under probe aim= (not mirror=).\n"
                     "Leave off.");
+            }
+        }
+
+        // HDR measurement aid (advanced view only, like the debug options above).
+        if (g_framework->is_advanced_view_enabled()) {
+            if (ImGui::Button("Save Raw Eye Textures (debug)")) {
+                request_flat3d_raw_eye_dump();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Saves both eyes as the 3D output receives them - before the HUD,\n"
+                                  "in the game's own format - as DDS files in flat3d_screenshots,\n"
+                                  "plus the Native Stereo Fix capture texture.");
             }
         }
 

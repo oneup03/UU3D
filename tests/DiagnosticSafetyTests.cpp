@@ -44,6 +44,7 @@ int test_uobject_browser_cost();
 int test_buffered_rt_texture_call();
 int test_flat3d_framegen_scheduler();
 int test_flat3d_depth_shape();
+int test_flat3d_hdr();
 
 namespace {
 // Existing SDK tables must remain a byte-for-byte prefix for pre-2.40 plugins.
@@ -664,6 +665,7 @@ int main() {
     failures += test_buffered_rt_texture_call();
     failures += test_flat3d_framegen_scheduler();
     failures += test_flat3d_depth_shape();
+    failures += test_flat3d_hdr();
     if (failures != 0) { return 1; }
     std::cout << "Diagnostic safety tests passed\n";
     return 0;

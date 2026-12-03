@@ -1495,6 +1495,10 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     if (vr->get_flat3d_runtime()->screenshot_requested.exchange(false)) {
         m_flat3d_compositor.begin_screenshot();
     }
+    // Debug raw eye dump (3D Display > Advanced): composite() copies the eyes.
+    if (vr->take_flat3d_raw_eye_dump_request()) {
+        m_flat3d_compositor.begin_raw_eye_dump();
+    }
 
     flat3d::Flat3DCompositorD3D12::FrameGenInput fg_in{};
     if (fg_option) {
@@ -1649,6 +1653,22 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
             SPDLOG_ERROR_EVERY_N_SEC(1, "[Flat3D] Screenshot save failed");
         }
         m_flat3d_compositor.end_screenshot();
+    }
+
+    // Debug raw eye dump: once both eyes were copied (or the budget ran out),
+    // write them next to the 3D screenshots.
+    if (m_flat3d_compositor.raw_eye_dump_complete()) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const auto dir = fs::path(Framework::get_persistent_dir()) / "flat3d_screenshots";
+        fs::create_directories(dir, ec);
+
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t stamp[32];
+        swprintf_s(stamp, L"%04u%02u%02u_%02u%02u%02u_%03u",
+                   st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        m_flat3d_compositor.save_raw_eye_dump(hook->get_command_queue(), dir.wstring(), stamp);
     }
 
     // Drives the one-time window activation / mouse centering; overlay
