@@ -73,9 +73,24 @@ void test_encoding(Checker& c) {
     c.expect(hdr::encoding_of(kPQ2000) == Encoding::PQ, "device 4 is PQ");
     c.expect(hdr::encoding_of(kScRGB) == Encoding::SCRGB, "device 5 is scRGB");
     c.expect(hdr::encoding_of(kScRGB2000) == Encoding::SCRGB, "device 6 is scRGB");
-    for (int32_t dev : {7, 8, 9, 10, -1, 1000}) {
+    for (int32_t dev : {7, 8, 9, -1}) {
         c.expect(hdr::encoding_of(engine(true, dev)) == Encoding::SDR, "unsupported device " + std::to_string(dev));
         c.expect(!hdr::is_sdr_output_device(dev), "not an SDR device " + std::to_string(dev));
+        c.expect(!hdr::is_custom_output_device(dev), "not a custom device " + std::to_string(dev));
+    }
+    // A game's own device (Hogwarts Legacy reports 10 with the BT.2020 gamut):
+    // PQ by its gamut, unsupported with any other.
+    for (int32_t dev : {10, 11, 1000}) {
+        c.expect(hdr::is_custom_output_device(dev), "custom device " + std::to_string(dev));
+        c.expect(hdr::encoding_of(engine(true, dev, 2)) == Encoding::PQ, "custom device, BT.2020 is PQ " + std::to_string(dev));
+        c.expect(hdr::encoding_of(engine(true, dev, 0)) == Encoding::SDR, "custom device, BT.709 unsupported " + std::to_string(dev));
+        c.expect(hdr::encoding_of(engine(false, dev, 2)) == Encoding::SDR, "custom device with HDR off is SDR " + std::to_string(dev));
+        c.expect(!hdr::is_sdr_output_device(dev), "not an SDR device " + std::to_string(dev));
+    }
+    {
+        const auto d = hdr::decide(inputs(Policy::FollowGame, engine(true, 10, 2)));
+        c.expect(d.hdr() && d.target == Encoding::PQ && d.eye_pixel_format == hdr::kPF_A2B10G10R10,
+                 "Hogwarts' device 10 passes through as HDR10");
     }
     hdr::EngineHdr unknown_but_on = kPQ;
     unknown_but_on.known = false;

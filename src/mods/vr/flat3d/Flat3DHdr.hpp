@@ -90,8 +90,17 @@ constexpr bool is_sdr_output_device(int32_t device) {
     return device >= (int32_t)OutputDevice::SDR_sRGB && device <= (int32_t)OutputDevice::SDR_ExplicitGamma;
 }
 
+// A device number past the stock list is a game's own tonemapper output
+// (Hogwarts Legacy: 10, its HDR10 path with the in-game calibration).
+constexpr bool is_custom_output_device(int32_t device) {
+    return device > (int32_t)OutputDevice::HDR_LinearWithToneCurve;
+}
+
 // The encoding of the engine's tonemapper output. The linear devices (7..9) are
 // capture / virtual production outputs no display path of ours understands.
+// A game's own device does not say what it encodes, but its gamut does: BT.2020
+// is the HDR10 gamut and HDR10 is ST 2084, so that is PQ (the stock PQ devices
+// set the same gamut). A custom device with any other gamut stays unsupported.
 constexpr Encoding encoding_of(const EngineHdr& e) {
     if (!e.known || !e.enabled) {
         return Encoding::SDR;
@@ -104,7 +113,9 @@ constexpr Encoding encoding_of(const EngineHdr& e) {
     case OutputDevice::HDR_ACES_2000nit_ScRGB:
         return Encoding::SCRGB;
     default:
-        return Encoding::SDR;
+        return is_custom_output_device(e.output_device) && e.color_gamut == (int32_t)ColorGamut::Rec2020
+                   ? Encoding::PQ
+                   : Encoding::SDR;
     }
 }
 
