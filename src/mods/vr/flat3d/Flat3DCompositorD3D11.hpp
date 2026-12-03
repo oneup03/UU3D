@@ -8,6 +8,7 @@
 #include <wrl.h>
 
 #include "Flat3DShaders.hpp"
+#include "Flat3DHdr.hpp"
 
 // LeiaSR is optional, and reached through SR-lib's SR.hpp facade rather than
 // the SR SDK directly — SR-lib owns the context lifetime, the DLL preflight and
@@ -39,12 +40,14 @@ public:
     template <typename T> using ComPtr = Microsoft::WRL::ComPtr<T>;
 
     // (Re)creates eye textures + pipelines. Safe to call every frame; no-ops
-    // when nothing changed. backbuffer_format drives HDR colorspace handling;
-    // hwnd is used by the (optional) LeiaSR weaver.
-    // backbuffer_pq: the game explicitly set a PQ color space on the
-    // swapchain (10-bit formats are otherwise treated as SDR/G22).
+    // when nothing changed. hwnd is used by the (optional) LeiaSR weaver.
+    // eye_encoding: what the engine wrote into the eyes (hdr::eye_encoding);
+    // output_encoding: the backbuffer's (hdr::output_encoding). Every pass
+    // converts from the one to the other; equal = untouched. A change of only
+    // the encodings re-points those conversions without a rebuild.
     bool setup(ID3D11Device* device, uint32_t eye_w, uint32_t eye_h, DXGI_FORMAT eye_format,
-               DXGI_FORMAT backbuffer_format, bool backbuffer_pq, HWND hwnd);
+               DXGI_FORMAT backbuffer_format, hdr::Encoding eye_encoding, hdr::Encoding output_encoding,
+               HWND hwnd);
 
     // Full frame: refresh eye cache from the double-wide, draw UI/crosshair
     // overlays into each eye, then repack into the backbuffer RTV (or weave
@@ -78,6 +81,26 @@ public:
     uint32_t eye_height() const { return m_eye_h; }
     DXGI_FORMAT eye_format() const { return m_eye_format; }
     Flat3DColorSpace colorspace() const { return m_colorspace; }
+    Flat3DColorSpace eye_colorspace() const { return m_eye_colorspace; }
+
+    // The Native Stereo Fix capture and the pair were of different format
+    // families on hdr::SecondEyeFormatStreak::kFailAfter presents in a row:
+    // that copy is never issued (the eye keeps its last image). Returns true
+    // once per such run, with the two formats; the caller fails the HDR stereo
+    // target.
+    struct SecondEyeMismatch {
+        DXGI_FORMAT src{DXGI_FORMAT_UNKNOWN};
+        DXGI_FORMAT pair{DXGI_FORMAT_UNKNOWN};
+    };
+    bool take_second_eye_format_failure(SecondEyeMismatch& out) {
+        if (!m_second_eye_failed) {
+            return false;
+        }
+        m_second_eye_failed = false;
+        out = m_second_eye_mismatch;
+        return true;
+    }
+
     bool leiasr_available() const;
     // True while the LeiaSR weaver is weaving and its runtime accepts the
     // anti-crosstalk settings - the UI shows the weaver controls only then.
@@ -88,10 +111,10 @@ public:
     ID3D11Texture2D* eye_texture(int i) const { return (i >= 0 && i < 2) ? m_eye_tex[i].Get() : nullptr; }
 
     // Saves a 3D screenshot of the last composited frame: renders the two
-    // composited eye textures into an SbS image via the repack shader (so the
-    // configured SDR color correction is applied and HDR eye formats are
-    // normalized), then encodes JPGs — a parallel-view (left|right) and a
-    // cross-view (right|left, for cross-eyed free-viewing). Either path may be
+    // composited eye textures into an SbS image via the repack shader (HDR eyes
+    // normalised to SDR, whatever the output), then encodes JPGs - a
+    // parallel-view (left|right) and a cross-view (right|left, for cross-eyed
+    // free-viewing). Either path may be
     // empty to skip that variant. Call after composite() on the immediate
     // context. Returns true only if every requested variant was written.
     bool save_screenshot(ID3D11DeviceContext* context, const Flat3DFrameParams& params,
@@ -127,14 +150,16 @@ public:
 
 private:
     bool create_pipeline(ID3D11Device* device);
+    // m_eye_encoding / m_output_encoding and the color spaces derived from them.
+    void set_encodings(hdr::Encoding eye, hdr::Encoding output);
     // composite() stage of the raw eye dump, right after the eyes are ingested.
     void record_raw_eye_dump(ID3D11DeviceContext* context, ID3D11Texture2D* right_eye_src,
                              const Flat3DFrameParams& params, uint32_t eye_refresh_mask);
     // Renders the two composited eye textures into m_sbs_tex (created/resized on
     // demand) as a display-res side-by-side image via the repack shader in SBS
-    // mode — honoring params.eye_swap and applying the SDR color correction.
-    // Shared by the LeiaSR weaver input and the screenshot path. Returns false
-    // only if the SbS texture could not be (re)created.
+    // mode — honoring params.eye_swap, applying the ghost reduction, HDR eyes
+    // normalised to the SDR the weaver takes. The LeiaSR weaver input. Returns
+    // false only if the SbS texture could not be (re)created.
     bool build_sbs(ID3D11DeviceContext* context, const Flat3DFrameParams& params,
                    uint32_t out_w, uint32_t out_h);
     // eye_refresh_mask: bit N set = eye N's scene content was refreshed this
@@ -175,10 +200,18 @@ private:
     uint32_t m_eye_h{0};
     DXGI_FORMAT m_eye_format{DXGI_FORMAT_UNKNOWN};
     DXGI_FORMAT m_backbuffer_format{DXGI_FORMAT_UNKNOWN};
-    bool m_backbuffer_pq{false};
-    Flat3DColorSpace m_colorspace{Flat3DColorSpace::SDR};
-    bool m_src_srgb{false};
+    hdr::Encoding m_eye_encoding{hdr::Encoding::SDR};
+    hdr::Encoding m_output_encoding{hdr::Encoding::SDR};
+    Flat3DColorSpace m_colorspace{Flat3DColorSpace::SDR};     // the OUTPUT (backbuffer) space
+    Flat3DColorSpace m_eye_colorspace{Flat3DColorSpace::SDR}; // the EYE space (the engine's encoding)
+    bool m_src_srgb{false}; // hdr::sdr_eyes_into_hdr_output: SDR eyes encoded for an HDR backbuffer
     HWND m_hwnd{nullptr};
+
+    // Native Stereo Fix capture copies across format families
+    // (take_second_eye_format_failure).
+    hdr::SecondEyeFormatStreak m_second_eye_streak{};
+    bool m_second_eye_failed{false};
+    SecondEyeMismatch m_second_eye_mismatch{};
 
     // Persistent per-eye cache (index 0 = left).
     ComPtr<ID3D11Texture2D> m_eye_tex[2]{};

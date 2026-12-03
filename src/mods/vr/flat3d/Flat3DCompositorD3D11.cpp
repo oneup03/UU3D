@@ -21,6 +21,7 @@
 #include <utility/String.hpp>
 
 #include "Flat3DCompositorD3D11.hpp"
+#include "Flat3DDxgiFormat.hpp"
 
 #ifdef UEVR_FLAT3D_HAS_LEIASR
 // No SR SDK headers here: everything goes through SR-lib's facade, which keeps
@@ -152,22 +153,6 @@ private:
     ComPtr<ID3D11DepthStencilView> m_dsv{};
 };
 
-// View format for typeless (or already-typed) color formats.
-DXGI_FORMAT view_format_for(DXGI_FORMAT fmt) {
-    switch (fmt) {
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-        return DXGI_FORMAT_B8G8R8A8_UNORM;
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-        return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-        return DXGI_FORMAT_R10G10B10A2_UNORM;
-    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-        return DXGI_FORMAT_R16G16B16A16_FLOAT;
-    default:
-        return fmt;
-    }
-}
-
 bool is_srgb_format(DXGI_FORMAT fmt) {
     switch (fmt) {
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
@@ -190,11 +175,31 @@ DXGI_FORMAT screenshot_8bit_format(DXGI_FORMAT backbuffer_format) {
 }
 } // namespace
 
+void Flat3DCompositorD3D11::set_encodings(hdr::Encoding eye, hdr::Encoding output) {
+    // A held Synced Sequential stash is in the previous eye encoding.
+    if (eye != m_eye_encoding) {
+        m_pair_pending_valid = false;
+    }
+    m_eye_encoding = eye;
+    m_output_encoding = output;
+    m_colorspace = hdr::to_color_space(output);
+    m_eye_colorspace = hdr::to_color_space(eye);
+    m_src_srgb = hdr::sdr_eyes_into_hdr_output(eye, output);
+}
+
 bool Flat3DCompositorD3D11::setup(ID3D11Device* device, uint32_t eye_w, uint32_t eye_h, DXGI_FORMAT eye_format,
-                                  DXGI_FORMAT backbuffer_format, bool backbuffer_pq, HWND hwnd) {
+                                  DXGI_FORMAT backbuffer_format, hdr::Encoding eye_encoding,
+                                  hdr::Encoding output_encoding, HWND hwnd) {
     if (m_ready && eye_w == m_eye_w && eye_h == m_eye_h && eye_format == m_eye_format &&
-        backbuffer_format == m_backbuffer_format && backbuffer_pq == m_backbuffer_pq) {
+        backbuffer_format == m_backbuffer_format) {
         m_hwnd = hwnd;
+        // Only the encodings changed: every pass reads them per present, so
+        // nothing has to be rebuilt.
+        if (eye_encoding != m_eye_encoding || output_encoding != m_output_encoding) {
+            spdlog::info("[Flat3D][hdr] D3D11 compositor: eyes {} -> {}, output {} -> {}", hdr::name(m_eye_encoding),
+                         hdr::name(eye_encoding), hdr::name(m_output_encoding), hdr::name(output_encoding));
+            set_encodings(eye_encoding, output_encoding);
+        }
         return true;
     }
 
@@ -206,33 +211,7 @@ bool Flat3DCompositorD3D11::setup(ID3D11Device* device, uint32_t eye_w, uint32_t
 
     m_hwnd = hwnd;
     m_backbuffer_format = backbuffer_format;
-    m_backbuffer_pq = backbuffer_pq;
-
-    // HDR colorspace from the swapchain format. R16F is unambiguously scRGB.
-    // 10-bit is NOT inherently HDR: SDR games commonly run R10G10B10A2
-    // swapchains with plain G22 gamma — PQ-encoding those washes the image
-    // out. Only treat as HDR10 when the game explicitly set a PQ color space.
-    switch (backbuffer_format) {
-    case DXGI_FORMAT_R16G16B16A16_FLOAT:
-    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-        m_colorspace = Flat3DColorSpace::SCRGB;
-        break;
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-        m_colorspace = backbuffer_pq ? Flat3DColorSpace::HDR10_PQ : Flat3DColorSpace::SDR;
-        break;
-    default:
-        m_colorspace = Flat3DColorSpace::SDR;
-        break;
-    }
-
-    // 8-bit engine target under an HDR swapchain needs an sRGB->HDR encode
-    // in the repack/overlay passes.
-    const bool eye_is_8bit =
-        eye_format == DXGI_FORMAT_B8G8R8A8_UNORM || eye_format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
-        eye_format == DXGI_FORMAT_R8G8B8A8_UNORM || eye_format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
-        eye_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || eye_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-    m_src_srgb = eye_is_8bit && m_colorspace != Flat3DColorSpace::SDR;
+    set_encodings(eye_encoding, output_encoding);
 
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = eye_w;
@@ -325,7 +304,8 @@ bool Flat3DCompositorD3D11::setup(ID3D11Device* device, uint32_t eye_w, uint32_t
     m_eye_format = eye_format;
     m_ready = true;
 
-    spdlog::info("[Flat3D] Compositor ready: {}x{} per eye (format {})", eye_w, eye_h, (uint32_t)eye_format);
+    spdlog::info("[Flat3D] Compositor ready: {}x{} per eye (format {}; eyes {}, output {})", eye_w, eye_h,
+                 (uint32_t)eye_format, hdr::name(m_eye_encoding), hdr::name(m_output_encoding));
 
     return true;
 }
@@ -730,6 +710,21 @@ bool Flat3DCompositorD3D11::composite(ID3D11DeviceContext* context,
     // --- 1. Refresh the per-eye cache from the double-wide ------------------
     // Full-stereo frame: both halves. AFR frame: only the freshly-rendered
     // eye's half — the other eye keeps last frame's image (same as HMD AFR).
+    //
+    // The Native Stereo Fix capture is copied into the pair only within one
+    // format family: CopySubresourceRegion across families (an 8-bit capture
+    // next to a 10-bit stereo target) is invalid. Such a copy is not issued -
+    // the eye keeps its last image - and counted (take_second_eye_format_failure).
+    DXGI_FORMAT second_format = DXGI_FORMAT_UNKNOWN;
+    if (right_eye_src != nullptr) {
+        D3D11_TEXTURE2D_DESC sc_desc{};
+        right_eye_src->GetDesc(&sc_desc);
+        second_format = sc_desc.Format;
+    }
+    const bool second_mismatch = right_eye_src != nullptr && copy_families_differ(second_format, m_eye_format);
+    bool second_copied = false;  // this present copied (or skipped) the capture
+    uint32_t second_skipped = 0; // eyes whose copy was not issued
+
     const auto copy_half = [&](int eye) {
         D3D11_BOX box{};
         box.left = (eye == 0) ? 0 : m_eye_w;
@@ -756,6 +751,11 @@ bool Flat3DCompositorD3D11::composite(ID3D11DeviceContext* context,
             box.right = m_eye_w;
 
             if (eye == 1 && right_eye_src != nullptr) {
+                second_copied = true;
+                if (second_mismatch) {
+                    second_skipped |= 1u << eye;
+                    return;
+                }
                 D3D11_TEXTURE2D_DESC sc_desc{};
                 right_eye_src->GetDesc(&sc_desc);
                 box.right = std::min<UINT>(m_eye_w, sc_desc.Width);
@@ -834,6 +834,13 @@ bool Flat3DCompositorD3D11::composite(ID3D11DeviceContext* context,
         copy_half(0);
         copy_half(1);
     }
+
+    if (second_copied && m_second_eye_streak.on_copy(second_skipped != 0)) {
+        m_second_eye_failed = true;
+        m_second_eye_mismatch = SecondEyeMismatch{second_format, m_eye_format};
+    }
+    // A skipped eye kept its last image: no overlay bake.
+    eye_refresh_mask &= ~second_skipped;
 
     if (m_raw_dump_active) {
         record_raw_eye_dump(context, right_eye_src, params, eye_refresh_mask);
@@ -1278,10 +1285,10 @@ bool Flat3DCompositorD3D11::composite(ID3D11DeviceContext* context,
     constants.eye_swap = params.eye_swap ? 1 : 0;
     constants.colorspace = (int32_t)m_colorspace;
     constants.paper_white = params.paper_white_nits;
-    constants.src_srgb = m_src_srgb ? 1 : 0;
-    // Ghost reduction for the panel/glasses (SDR only; the shader gates on
-    // colorspace). On the LeiaSR path this is ACT headroom instead — see
-    // build_sbs.
+    constants.eye_colorspace = (int32_t)m_eye_colorspace;
+    // Ghost reduction for the panel/glasses (SDR eyes and output only; the
+    // shader gates on both spaces). On the LeiaSR path this is ACT headroom
+    // instead — see build_sbs.
     constants.ghost_contrast = params.ghost_contrast;
     constants.ghost_lift = params.ghost_lift;
     constants.scene_shift_uv = params.scene_shift_px / (float)m_eye_w;
@@ -1387,9 +1394,9 @@ void Flat3DCompositorD3D11::draw_overlays(ID3D11DeviceContext* context, ID3D11Sh
     D3D11_RECT scissor{0, 0, (LONG)m_eye_w, (LONG)m_eye_h};
     context->RSSetScissorRects(1, &scissor);
 
-    // The overlay shader converts UI colors into the EYE texture's space.
-    const int32_t eye_space = m_src_srgb || m_colorspace == Flat3DColorSpace::SDR
-                            ? 0 : (int32_t)m_colorspace;
+    // The overlay shader converts UI colors into the EYE space: an HDR eye
+    // gets them at paper white.
+    const int32_t eye_space = (int32_t)m_eye_colorspace;
 
     const auto argb = params.crosshair_color_argb;
     const float laser_a = ((argb >> 24) & 0xFF) / 255.0f;
@@ -2115,10 +2122,10 @@ bool Flat3DCompositorD3D11::build_sbs(ID3D11DeviceContext* context, const Flat3D
     }
 
     // Render the pair with the repack shader in SBS mode instead of copying:
-    // honors eye swap and applies the SDR color correction (the LeiaSR weaver
-    // and the 3D screenshot both consume SDR sRGB). This is also the one
-    // repack that feeds the LeiaSR weaver, so it is where the anti-crosstalk
-    // headroom belongs.
+    // honors eye swap. The LeiaSR weaver consumes SDR sRGB: HDR eyes (until the
+    // decision has switched the engine to SDR for LeiaSR) are normalised to it
+    // here. This is also the one repack that feeds the weaver, so it is where
+    // the anti-crosstalk headroom belongs.
     RepackConstants constants{};
     constants.out_size[0] = (int32_t)(m_sbs_w * 2);
     constants.out_size[1] = (int32_t)m_sbs_h;
@@ -2126,7 +2133,7 @@ bool Flat3DCompositorD3D11::build_sbs(ID3D11DeviceContext* context, const Flat3D
     constants.eye_swap = params.eye_swap ? 1 : 0;
     constants.colorspace = 0; // SDR sRGB
     constants.paper_white = params.paper_white_nits;
-    constants.src_srgb = 0;
+    constants.eye_colorspace = (int32_t)m_eye_colorspace;
     constants.ghost_contrast = params.ghost_contrast;
     constants.ghost_lift = params.ghost_lift;
     constants.scene_shift_uv = params.scene_shift_px / (float)m_eye_w;
@@ -2185,11 +2192,12 @@ bool Flat3DCompositorD3D11::save_screenshot(ID3D11DeviceContext* context, const 
     ComPtr<ID3D11Device> device{};
     context->GetDevice(&device);
 
-    // The SbS is rendered with the DISPLAY repack config (same colorspace /
-    // src_srgb / correction the screen uses) into an 8-bit RTV that mirrors the
-    // backbuffer's sRGB-ness. Rendering into the raw backbuffer format instead
-    // washes 10-bit (R10G10B10A2) titles out in ScreenGrab's >8-bit WIC
-    // conversion, while _SRGB backbuffers still get their sRGB encode here.
+    // The SbS is rendered with the DISPLAY repack shader into an 8-bit RTV that
+    // mirrors the backbuffer's sRGB-ness, always as SDR: SDR eyes go in as they
+    // are, HDR eyes are normalised (paper white = 1.0). Rendering into the raw
+    // backbuffer format instead washes 10-bit (R10G10B10A2) titles out in
+    // ScreenGrab's >8-bit WIC conversion, while _SRGB backbuffers still get
+    // their sRGB encode here.
     const uint32_t ss_w = m_eye_w * 2;
     const uint32_t ss_h = m_eye_h;
     const DXGI_FORMAT ss_fmt = screenshot_8bit_format(m_backbuffer_format);
@@ -2227,8 +2235,9 @@ bool Flat3DCompositorD3D11::save_screenshot(ID3D11DeviceContext* context, const 
     ScopedD3D11State _state{context};
 
     // cross=false gives the geometric left|right pair; cross=true swaps the
-    // halves for cross-eyed viewing. Mirrors the display repack (same shaders,
-    // colorspace, src_srgb, correction) with only the mode forced to SbS.
+    // halves for cross-eyed viewing. The display repack with an SDR output
+    // (the 8-bit JPG) and only the mode forced to SbS; ghost reduction stays
+    // off (defaults).
     const auto build_and_save = [&](bool cross, const std::wstring& path) -> bool {
         if (path.empty()) {
             return true;
@@ -2239,9 +2248,9 @@ bool Flat3DCompositorD3D11::save_screenshot(ID3D11DeviceContext* context, const 
         constants.out_size[1] = (int32_t)m_screenshot_h;
         constants.mode = (int32_t)Flat3DOutputMode::SBS;
         constants.eye_swap = cross ? 1 : 0; // eye0 is always the left eye
-        constants.colorspace = (int32_t)m_colorspace;
+        constants.colorspace = (int32_t)Flat3DColorSpace::SDR;
         constants.paper_white = params.paper_white_nits;
-        constants.src_srgb = m_src_srgb ? 1 : 0;
+        constants.eye_colorspace = (int32_t)m_eye_colorspace;
         constants.scene_shift_uv = params.scene_shift_px / (float)m_eye_w;
         constants.scene_scale = params.scene_scale;
         context->UpdateSubresource(m_cb.Get(), 0, nullptr, &constants, 0, 0);
@@ -2373,6 +2382,10 @@ bool Flat3DCompositorD3D11::save_raw_eye_dump(ID3D11DeviceContext* context, cons
     if (context == nullptr) {
         return false;
     }
+
+    spdlog::info("[Flat3D][hdr] raw eye dump: compositor eyes {} (format {}), output {} (backbuffer format {}){}",
+                 hdr::name(m_eye_encoding), (uint32_t)m_eye_format, hdr::name(m_output_encoding),
+                 (uint32_t)m_backbuffer_format, m_src_srgb ? ", SDR eyes encoded for the HDR output" : "");
 
     bool ok = true;
     const auto save = [&](ID3D11Texture2D* tex, const wchar_t* prefix) {
@@ -2661,8 +2674,13 @@ void Flat3DCompositorD3D11::reset() {
     m_eye_h = 0;
     m_eye_format = DXGI_FORMAT_UNKNOWN;
     m_backbuffer_format = DXGI_FORMAT_UNKNOWN;
+    m_eye_encoding = hdr::Encoding::SDR;
+    m_output_encoding = hdr::Encoding::SDR;
     m_colorspace = Flat3DColorSpace::SDR;
+    m_eye_colorspace = Flat3DColorSpace::SDR;
     m_src_srgb = false;
+    m_second_eye_streak = {};
+    m_second_eye_failed = false;
     m_ready = false;
 }
 

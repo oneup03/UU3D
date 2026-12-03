@@ -248,8 +248,8 @@ struct Backend::Impl {
     ColorTransfer transfer{ColorTransfer::SRGB};
     bool have_contexts{false};
 
-    float min_nits{0.0001f};
-    float max_nits{1000.0f};
+    float min_nits{Backend::kDefaultMinNits};
+    float max_nits{Backend::kDefaultMaxNits};
     bool debug_view{false};
     Stats stats{};
 

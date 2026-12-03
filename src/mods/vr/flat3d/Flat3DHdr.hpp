@@ -2,8 +2,9 @@
 
 // HDR policy of the 3D Display runtime: which encoding the stereo picture is
 // carried in from the engine to the output, and whether the engine's own HDR
-// output has to be switched off. D3D-free and Windows-free, so the whole
-// decision table is unit-tested (tests/Flat3DHdrTests.cpp).
+// output has to be switched off; the compositors' eye / output encodings. D3D-free
+// and Windows-free, so the whole decision table is unit-tested
+// (tests/Flat3DHdrTests.cpp).
 //
 // VR (VR_Flat3D.cpp) feeds it: the "HDR Output" option, the engine's HDR
 // console variables (polled on the game thread), the API, the output mode.
@@ -320,6 +321,169 @@ constexpr Decision decide(const Inputs& in) {
     }
 
     return d;
+}
+
+// --- Compositor encodings ---------------------------------------------------------
+// The compositors are told two encodings: the EYES' (what the engine wrote into
+// the stereo target) and the OUTPUT's (the backbuffer the repack writes). Their
+// pair decides every conversion; neither is inferred from a texture format.
+
+// The swapchain's backbuffer format, as far as its encoding goes. The DXGI
+// mapping is flat3d::backbuffer_kind_of (Flat3DDxgiFormat.hpp).
+enum class BackBufferKind : uint8_t {
+    Other,   // 8-bit and everything else: SDR
+    TenBit,  // R10G10B10A2: HDR10 with a PQ color space, plain gamma 2.2 SDR otherwise
+    Float16, // R16G16B16A16_FLOAT: scRGB
+};
+
+// FP16 is scRGB. 10-bit is PQ only when the D3D12 swapchain hook saw the game set
+// a PQ color space, or the engine reports PQ output (D3D11 tracks no color space,
+// and a color space set before injection is never seen): SDR titles commonly
+// run R10G10B10A2 swapchains with plain gamma 2.2. Anything else is SDR.
+constexpr Encoding output_encoding(BackBufferKind backbuffer, bool swapchain_pq, const EngineHdr& engine) {
+    switch (backbuffer) {
+    case BackBufferKind::Float16:
+        return Encoding::SCRGB;
+    case BackBufferKind::TenBit:
+        return swapchain_pq || encoding_of(engine) == Encoding::PQ ? Encoding::PQ : Encoding::SDR;
+    default:
+        return Encoding::SDR;
+    }
+}
+
+// The engine's tonemapper writes its HDR encoding into the stereo target
+// whatever that target's format is - an 8-bit target included, for the moments
+// before it is reallocated - so the eyes carry the engine's encoding whenever
+// its HDR output is on. Extreme compatibility reads the eyes from the real
+// backbuffer, which holds the output's encoding by construction.
+constexpr Encoding eye_encoding(const EngineHdr& engine, bool eyes_are_backbuffer, Encoding output) {
+    return eyes_are_backbuffer ? output : encoding_of(engine);
+}
+
+// The one conversion the compositors had before the eye encoding was explicit:
+// SDR (sRGB) eyes shown in an HDR backbuffer, encoded at paper white.
+constexpr bool sdr_eyes_into_hdr_output(Encoding eye, Encoding output) {
+    return eye == Encoding::SDR && output != Encoding::SDR;
+}
+
+// SDR white inside an HDR picture (the HUD, the UU3D menu and the cursor drawn
+// into HDR eyes, SDR eyes shown in an HDR backbuffer, HDR normalised to SDR).
+// Auto: the Windows "SDR content brightness" when it could be read; otherwise,
+// and with Auto off, the HDR Paper White slider.
+constexpr float kPaperWhiteMinNits = 80.0f;
+constexpr float kPaperWhiteMaxNits = 480.0f; // the top of the Windows slider
+constexpr float paper_white_nits(bool auto_on, float windows_sdr_white_nits, float manual_nits) {
+    if (auto_on && windows_sdr_white_nits >= kPaperWhiteMinNits * 0.5f && windows_sdr_white_nits <= 10000.0f) {
+        return windows_sdr_white_nits < kPaperWhiteMinNits   ? kPaperWhiteMinNits
+               : windows_sdr_white_nits > kPaperWhiteMaxNits ? kPaperWhiteMaxNits
+                                                             : windows_sdr_white_nits;
+    }
+    return manual_nits;
+}
+
+// The luminance range frame generation decodes HDR eyes with: the engine's own
+// peak (r.HDR.Display.MaxLuminance) when it sets one, else the display's
+// (IDXGIOutput6, Windows HDR Calibration included); max_nits == 0 = neither is
+// known (FSR's default stays). min_nits: the display's black, 0 = unknown.
+struct LuminanceRange {
+    float min_nits{0.0f};
+    float max_nits{0.0f};
+    const char* source{"default"}; // log token
+};
+
+constexpr LuminanceRange luminance_range(const EngineHdr& engine, bool display_valid, float display_min_nits,
+                                         float display_max_nits) {
+    LuminanceRange r{};
+    if (engine.known && engine.max_nits > 0) {
+        r.max_nits = (float)engine.max_nits;
+        r.source = "engine";
+    } else if (display_valid && display_max_nits > 0.0f) {
+        r.max_nits = display_max_nits;
+        r.source = "display";
+    }
+    if (display_valid && display_min_nits > 0.0f && (r.max_nits == 0.0f || display_min_nits < r.max_nits)) {
+        r.min_nits = display_min_nits;
+    }
+    return r;
+}
+
+// --- Second-eye copies ----------------------------------------------------------
+// Native Stereo Fix (and AFW) bring the second eye in a texture of its own that
+// is copied into the stereo pair. A copy between two format families is invalid
+// and is never issued; the eye then keeps its last image. A mismatch that
+// outlasts a reallocation (the capture is recreated right after the stereo
+// target) means the two will not agree, and the HDR decision falls back to SDR.
+class SecondEyeFormatStreak {
+public:
+    static constexpr uint32_t kFailAfter = 60; // consecutive presents with a skipped copy
+
+    // Once per present that copied (or skipped) the second eye. True on every
+    // kFailAfter-th consecutive skip: the caller fails the HDR stereo target
+    // (sticky until a retry clears it; a mismatch that persists fails it again).
+    constexpr bool on_copy(bool skipped) {
+        if (!skipped) {
+            m_run = 0;
+            return false;
+        }
+        if (++m_run >= kFailAfter) {
+            m_run = 0;
+            return true;
+        }
+        return false;
+    }
+
+    constexpr uint32_t run() const { return m_run; }
+
+private:
+    uint32_t m_run{0};
+};
+
+// --- Another attempt after a failed HDR stereo target ----------------------------
+// The "HDR render target could not be created" flag is sticky (the decision
+// stays SDR). A change the user or the game makes clears it once, so fixing the
+// cause gets another attempt without a retry loop on an unchanged setup.
+struct RetryKey {
+    Policy policy{Policy::ForceSDR};
+    int32_t output_mode{0};
+    int32_t rendering_method{0};
+    bool native_stereo_fix{false};
+    bool engine_hdr{false}; // encoding_of(engine) != SDR
+
+    constexpr bool operator==(const RetryKey&) const = default;
+};
+
+enum class RetryCause : uint8_t { None, Policy, OutputMode, RenderingMethod, EngineHdrOn };
+
+// Why `now` deserves another attempt after `before`. The engine's HDR only
+// counts when it goes from off to on. EngineHdrOn is the one cause the game
+// can produce by itself (re-applying its HDR setting after the failure's Force
+// SDR switched it off), so the caller rate-limits it (kEngineRetryMinIntervalS).
+constexpr RetryCause retry_cause(const RetryKey& before, const RetryKey& now) {
+    if (now.policy != before.policy) {
+        return RetryCause::Policy;
+    }
+    if (now.output_mode != before.output_mode) {
+        return RetryCause::OutputMode;
+    }
+    if (now.rendering_method != before.rendering_method || now.native_stereo_fix != before.native_stereo_fix) {
+        return RetryCause::RenderingMethod;
+    }
+    if (now.engine_hdr && !before.engine_hdr) {
+        return RetryCause::EngineHdrOn;
+    }
+    return RetryCause::None;
+}
+
+constexpr int32_t kEngineRetryMinIntervalS = 30;
+
+constexpr const char* retry_text(RetryCause c) {
+    switch (c) {
+    case RetryCause::Policy: return "HDR Output changed";
+    case RetryCause::OutputMode: return "output mode changed";
+    case RetryCause::RenderingMethod: return "rendering method changed";
+    case RetryCause::EngineHdrOn: return "the game's HDR was switched on";
+    default: return "";
+    }
 }
 
 // --- Config migration -------------------------------------------------------------

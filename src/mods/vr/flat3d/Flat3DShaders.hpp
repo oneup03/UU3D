@@ -374,7 +374,7 @@ struct Flat3DFrameParams {
 
     // HDR.
     int32_t colorspace{0};      // Flat3DColorSpace
-    float paper_white_nits{200.0f};
+    float paper_white_nits{200.0f}; // SDR white inside an HDR space (hdr::paper_white_nits: Auto or the slider)
 
     // Ghost reduction (1.0 == off). Every stereo display leaks some of each
     // eye's image into the other; the leak is visible in proportion to the
@@ -551,9 +551,12 @@ struct RepackConstants {
     int32_t out_size[2]{};
     int32_t mode{0};
     int32_t eye_swap{0};
-    int32_t colorspace{0};   // Flat3DColorSpace of the OUTPUT (backbuffer)
+    int32_t colorspace{0};   // Flat3DColorSpace of the OUTPUT (the render target this pass writes)
     float paper_white{200.0f};
-    int32_t src_srgb{0};     // eye textures are 8-bit sRGB while output is HDR
+    // Flat3DColorSpace of the EYE textures (what the engine wrote). With the
+    // output space it decides the conversion: equal = untouched. Took the slot
+    // of src_srgb, which is now eye_colorspace == SDR && colorspace != SDR.
+    int32_t eye_colorspace{0};
     // Symmetric-projection convergence (identity when the mode is off).
     float scene_shift_uv{0.0f};
     float scene_scale{1.0f};
@@ -574,7 +577,7 @@ struct OverlayConstants {
     float uv_offset[2]{0.0f, 0.0f};
     float color[4]{1.0f, 1.0f, 1.0f, 1.0f}; // laser tint (straight alpha)
     int32_t layer{0};        // 0 = UI, 1 = UI crosshair region, 2 = laser dot, 3 = UEVR menu, 4 = cursor
-    int32_t colorspace{0};   // Flat3DColorSpace of the EYE texture (== swapchain family)
+    int32_t colorspace{0};   // Flat3DColorSpace of the EYE texture (the engine's encoding, not its format)
     float paper_white{200.0f};
     float region_radius_uv{0.0f}; // mode 0: cutout hole; mode 1: region bound (in eye-U units)
     float region_center[2]{0.5f, 0.5f}; // in output UV (post-shift center; cursor hotspot for layer 4)
@@ -792,9 +795,9 @@ cbuffer RepackParams : register(b0) {
     int2  out_size;
     int   mode;
     int   eye_swap;
-    int   colorspace;   // OUTPUT space: 0 = SDR, 1 = HDR10/PQ, 2 = scRGB
-    float paper_white;  // nits
-    int   src_srgb;     // eye textures are 8-bit sRGB while output is HDR
+    int   colorspace;     // OUTPUT space: 0 = SDR, 1 = HDR10/PQ, 2 = scRGB
+    float paper_white;    // nits: SDR white inside an HDR space
+    int   eye_colorspace; // EYE texture space (same values): what the engine wrote
     // Symmetric-projection mode: convergence applied here instead of the
     // projection shear (identical per-eye matrices fix one-eye effects).
     float  scene_shift_uv; // LEFT-eye image shift in eye-UV units (right = -)
@@ -841,10 +844,10 @@ float3 linear_to_srgb(float3 c) {
     return lerp(hi, lo, step(c, 0.0031308));
 }
 
-// ---- color-space helpers (HDR anaglyph support) ---------------------------
-// Resampling modes never touch pixel values; only the anaglyph matrix modes
-// convert to a normalized display-referred space first, apply the matrix,
-// and convert back. SDR path is byte-exact pass-through.
+// ---- color spaces: the EYE space into the OUTPUT space ----------------------
+// Equal spaces pass the values through untouched (SDR stays byte-exact, HDR
+// eyes reach an HDR output as the engine wrote them). The anaglyph matrices
+// work on normalised (sRGB-encoded, paper white = 1.0) values.
 static const float PQ_M1 = 0.1593017578125;
 static const float PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375;
@@ -863,31 +866,61 @@ float3 nits_to_pq(float3 n) {
     return pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), PQ_M2);
 }
 
-// Normalize a SOURCE (eye-texture) color to ~[0,1] display-referred range
-// for the anaglyph matrices (paper-white maps to 1.0). The source is either
-// in the output's space, or 8-bit sRGB when src_srgb is set (SDR engine
-// target under an HDR swapchain).
-float3 to_normalized(float3 c) {
-    if (src_srgb != 0 || colorspace == 0) {
-        return c; // sRGB-encoded [0,1]: anaglyph matrices are defined for this
-    }
-    if (colorspace == 1) { // PQ
-        return saturate(linear_to_srgb(pq_to_nits(c) / paper_white));
-    }
-    // scRGB: 1.0 == 80 nits, linear
-    return saturate(linear_to_srgb(c * (80.0 / paper_white)));
+// Linear-light primaries. A PQ signal is BT.2020 (HDR10: the swapchain's P2020
+// color space); scRGB and sRGB are BT.709.
+static const float3x3 kRec2020ToRec709 = {
+     1.6604910, -0.5876411, -0.0728499,
+    -0.1245505,  1.1328999, -0.0083494,
+    -0.0181508, -0.1005789,  1.1187297 };
+static const float3x3 kRec709ToRec2020 = {
+     0.6274040,  0.3292820,  0.0433136,
+     0.0690970,  0.9195400,  0.0113612,
+     0.0163916,  0.0880132,  0.8955950 };
+
+// An HDR color in space cs (1 = PQ, 2 = scRGB) as linear BT.709 nits, and back.
+float3 hdr_to_nits709(float3 c, int cs) {
+    return (cs == 1) ? mul(kRec2020ToRec709, pq_to_nits(c)) : c * 80.0;
 }
 
-// Encode a normalized (sRGB-encoded display-referred) color to the OUTPUT
-// swapchain space.
+float3 nits709_to_hdr(float3 n, int cs) {
+    return (cs == 1) ? nits_to_pq(mul(kRec709ToRec2020, n)) : n / 80.0;
+}
+
+// An EYE color normalised to sRGB-encoded [0,1], paper white = 1.0: what the
+// anaglyph matrices and an SDR output take. SDR eyes already are.
+float3 to_normalized(float3 c) {
+    if (eye_colorspace == 0) {
+        return c;
+    }
+    return saturate(linear_to_srgb(max(hdr_to_nits709(c, eye_colorspace), 0.0) / paper_white));
+}
+
+// A normalised color encoded for the OUTPUT (paper white = SDR white). sRGB
+// primaries are BT.709; a PQ output is BT.2020, so they are converted - written
+// as they are, every SDR color comes out oversaturated in HDR10.
 float3 from_normalized(float3 c) {
     if (colorspace == 1) {
-        return nits_to_pq(srgb_to_linear(c) * paper_white);
+        return nits_to_pq(mul(kRec709ToRec2020, srgb_to_linear(c) * paper_white));
     }
     if (colorspace == 2) {
         return srgb_to_linear(c) * (paper_white / 80.0);
     }
     return c;
+}
+
+// An EYE color in the OUTPUT space: equal -> untouched; SDR eyes -> encoded at
+// paper white; HDR eyes into SDR -> normalised; PQ <-> scRGB -> re-encoded.
+float3 eye_to_output(float3 c) {
+    if (eye_colorspace == colorspace) {
+        return c;
+    }
+    if (eye_colorspace == 0) {
+        return from_normalized(c);
+    }
+    if (colorspace == 0) {
+        return to_normalized(c);
+    }
+    return nits709_to_hdr(hdr_to_nits709(c, eye_colorspace), colorspace);
 }
 
 Texture2D eye_left  : register(t0);
@@ -1008,8 +1041,8 @@ float4 Repack(float2 uv, float2 pixel) {
     }
 
     // ----- Anaglyph variants: full-frame sample of each eye ---------------
-    // Work in normalized display-referred space (HDR-aware); re-encode at
-    // the end. In SDR both conversions are identity.
+    // Work in normalized display-referred space, from the EYE space; encode
+    // for the output at the end. SDR eyes into SDR: both are identity.
     float4 cA = SampleEye(0, uv.x, uv.y); // left
     float4 cB = SampleEye(1, uv.x, uv.y); // right
     cA.rgb = to_normalized(cA.rgb);
@@ -1132,19 +1165,19 @@ float4 Repack(float2 uv, float2 pixel) {
 float4 ps_main(VSOut input) : SV_Target {
     float4 c = Repack(input.uv, input.pos.xy);
 
-    // Ghost reduction. SDR only: the remap is defined on sRGB-encoded [0,1],
-    // which is what every mode returns here when colorspace == 0. 1.0 is the
-    // default everywhere, which makes the branch free.
-    if ((ghost_contrast != 1.0 || ghost_lift != 0.0) && colorspace == 0) {
+    // Ghost reduction. SDR eyes into an SDR output only: the remap is defined
+    // on sRGB-encoded [0,1], which is what every mode returns here then. 1.0
+    // is the default everywhere, which makes the branch free.
+    if ((ghost_contrast != 1.0 || ghost_lift != 0.0) && colorspace == 0 && eye_colorspace == 0) {
         c.rgb = ApplyGhostReduction(c.rgb);
     }
 
-    // Pass-through / resampling modes with an sRGB source and an HDR output
-    // still need the space conversion (anaglyph modes already returned
-    // output-space; the frame-pack gap returns black which encodes to black).
+    // Pass-through / resampling modes return the EYE space; the output may be
+    // another (anaglyph modes already returned output-space; the frame-pack
+    // gap returns black, which every conversion keeps black).
     bool passthrough = (mode < kAnaRC); // every non-anaglyph mode (anaglyphs are grouped at the end)
-    if (passthrough && src_srgb != 0 && colorspace != 0) {
-        c.rgb = from_normalized(c.rgb);
+    if (passthrough) {
+        c.rgb = eye_to_output(c.rgb);
     }
 
     return c;
@@ -1389,10 +1422,19 @@ float3 srgb_to_linear(float3 c) {
     return lerp(hi, lo, step(c, 0.04045));
 }
 
-// Convert an sRGB-encoded (UI) color to the eye texture's space.
+// BT.709 -> BT.2020 primaries, linear light (the same matrix as in the repack
+// shader): a PQ eye is BT.2020 (HDR10).
+static const float3x3 kRec709ToRec2020 = {
+     0.6274040,  0.3292820,  0.0433136,
+     0.0690970,  0.9195400,  0.0113612,
+     0.0163916,  0.0880132,  0.8955950 };
+
+// Convert an sRGB-encoded (UI) color to the eye texture's space. The HUD, the
+// menu and the cursor are sRGB / BT.709: into a PQ eye they change primaries
+// too, or every UI color comes out oversaturated.
 float3 ui_to_eye_space(float3 c) {
     if (colorspace == 1) {
-        return nits_to_pq(srgb_to_linear(c) * paper_white);
+        return nits_to_pq(mul(kRec709ToRec2020, srgb_to_linear(c) * paper_white));
     }
     if (colorspace == 2) {
         return srgb_to_linear(c) * (paper_white / 80.0);

@@ -16,6 +16,8 @@
 #include "../GameDepthCapture.hpp"
 
 #include "../D3D12Component.hpp"
+#include "Flat3DDisplayHdr.hpp"
+#include "Flat3DDxgiFormat.hpp"
 #include "Flat3DFrameGenInputs.hpp"
 
 #include <d3dcompiler.h>
@@ -722,7 +724,15 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
                                                                 single_width_src ? 0u : eye_w);
     }
 
-    if (!m_flat3d_compositor.setup(device, eye_w, eye_h, dw_desc.Format, bb_desc.Format, hook->is_swapchain_pq())) {
+    // The eye and output encodings (Flat3DHdr.hpp): the output from the
+    // backbuffer (10-bit is PQ when the hook tracked a PQ color space or the
+    // engine reports PQ), the eyes from the engine's own HDR state.
+    const auto engine_hdr = vr->flat3d_engine_hdr();
+    const auto output_enc = flat3d::hdr::output_encoding(flat3d::backbuffer_kind_of(bb_desc.Format),
+                                                         hook->is_swapchain_pq(), engine_hdr);
+    const auto eye_enc = flat3d::hdr::eye_encoding(engine_hdr, extreme, output_enc);
+
+    if (!m_flat3d_compositor.setup(device, eye_w, eye_h, dw_desc.Format, bb_desc.Format, eye_enc, output_enc)) {
         SPDLOG_ERROR_EVERY_N_SEC(1, "[Flat3D] Compositor setup failed");
         return vr::VRCompositorError_None;
     }
@@ -1563,6 +1573,12 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         fg_in.depth_tag = fg_depth_tag;
         fg_in.method = vr->flat3d_framegen_method_tag();
         fg_in.timestamp_hz = m_flat3d_fg_timestamp_hz;
+        // HDR eyes: the engine's peak, else the display's (Windows HDR Calibration included).
+        const auto display = flat3d::Flat3DDisplayHdr::get().info();
+        const auto range = flat3d::hdr::luminance_range(engine_hdr, display.valid, display.min_nits, display.max_nits);
+        fg_in.hdr_min_nits = range.min_nits;
+        fg_in.hdr_max_nits = range.max_nits;
+        fg_in.hdr_range_source = range.source;
     }
 
     // Debug (Frame Gen NSF Left Depth Probe): the depth readback and the depth
@@ -1596,6 +1612,16 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
                                        scene_depth_state, fg_option ? &fg_in : nullptr);
 
     vr->get_flat3d_runtime()->leiasr_crosstalk_controls.store(m_flat3d_compositor.leiasr_crosstalk_controls());
+
+    // The second eye's texture never matched the stereo target's format family
+    // (its copy is not issued): the HDR stereo target failed, stay SDR.
+    if (flat3d::Flat3DCompositorD3D12::SecondEyeMismatch mm{}; m_flat3d_compositor.take_second_eye_format_failure(mm) &&
+                                                               !vr->flat3d_hdr_eye_format_failed()) {
+        spdlog::warn("[Flat3D][hdr] the {} ({}, DXGI {}) does not match the stereo target ({}, DXGI {}) - staying SDR",
+                     mm.warp ? "AFW warped eye" : "Native Stereo Fix capture", flat3d::format_name(mm.src),
+                     (uint32_t)mm.src, flat3d::format_name(mm.pair), (uint32_t)mm.pair);
+        vr->set_flat3d_hdr_eye_format_failed(true);
+    }
 
     if (!composited) {
         return vr::VRCompositorError_None;

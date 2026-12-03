@@ -188,10 +188,11 @@ beat against.
 
 **HDR Output** — *Force SDR* (the default) switches the game's HDR output off.
 *Follow the Game* lets the game's own HDR through to the 3D output (not with
-Anaglyph, Katanga or LeiaSR); the line under it shows what is in effect, and
-**HDR Paper White (nits)** sets the brightness of the HUD, the UU3D menu and the
-cursor on an HDR picture. A config that had **Force SDR Output** off starts on
-*Follow the Game*.
+Anaglyph, Katanga or LeiaSR); the line under it shows what is in effect. The
+brightness of the HUD, the UU3D menu and the cursor on an HDR picture follows the
+Windows SDR content brightness (**HUD Brightness: Auto**, on by default); with it
+off, **HDR Paper White (nits)** sets it. A config that had **Force SDR Output**
+off starts on *Follow the Game*.
 
 **Hold Window Size** — keeps the game window pinned borderless at the display's
 native rect: the game's own resize and move calls are rewritten to it instead of
@@ -285,7 +286,9 @@ under `<persistent>/flat3d_screenshots/`, regardless of the on-screen output
 mode: a canonical parallel-view (`sbs_<timestamp>.jpg`, left|right) and a
 cross-view companion (`…_crossview.jpg`, right|left) for cross-eyed free-viewing.
 The capture spans the 1–2 presents it takes to refresh both eyes with the menu
-hidden, so the menu briefly blinks off on screen as the shot is taken.
+hidden, so the menu briefly blinks off on screen as the shot is taken. An HDR
+picture is saved converted to SDR: the HUD brightness becomes SDR white and
+brighter highlights clip.
 
 ## Depth Source
 
