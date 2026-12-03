@@ -16,6 +16,7 @@
 #include "../GameDepthCapture.hpp"
 
 #include "../D3D11Component.hpp"
+#include "Flat3DDxgiFormat.hpp"
 
 namespace vrmod {
 vr::EVRCompositorError D3D11Component::on_frame_flat3d(VR* vr) {
@@ -88,10 +89,17 @@ vr::EVRCompositorError D3D11Component::on_frame_flat3d(VR* vr) {
         }
     }
 
-    // D3D11 has no SetColorSpace1 tracking — 10-bit swapchains are treated
-    // as SDR (FP16 still maps to scRGB inside setup).
-    if (!m_flat3d_compositor.setup(device, src_eye_w, dw_desc.Height, dw_desc.Format,
-                                   bb_desc.Format, false, g_framework->get_window())) {
+    // The eye and output encodings (Flat3DHdr.hpp). D3D11 tracks no
+    // SetColorSpace1, so a 10-bit backbuffer is PQ only through the engine's
+    // own report (FP16 is scRGB regardless); the eyes carry the engine's
+    // encoding.
+    const auto engine_hdr = vr->flat3d_engine_hdr();
+    const auto output_enc =
+        flat3d::hdr::output_encoding(flat3d::backbuffer_kind_of(bb_desc.Format), false, engine_hdr);
+    const auto eye_enc = flat3d::hdr::eye_encoding(engine_hdr, extreme, output_enc);
+
+    if (!m_flat3d_compositor.setup(device, src_eye_w, dw_desc.Height, dw_desc.Format, bb_desc.Format, eye_enc,
+                                   output_enc, g_framework->get_window())) {
         SPDLOG_ERROR_EVERY_N_SEC(1, "[Flat3D] Compositor setup failed");
         return vr::VRCompositorError_None;
     }
@@ -329,6 +337,16 @@ vr::EVRCompositorError D3D11Component::on_frame_flat3d(VR* vr) {
 
     vr->get_flat3d_runtime()->ui_coverage.store(ui_coverage);
     vr->get_flat3d_runtime()->leiasr_crosstalk_controls.store(m_flat3d_compositor.leiasr_crosstalk_controls());
+
+    // The Native Stereo Fix capture never matched the stereo target's format
+    // family (its copy is not issued): the HDR stereo target failed, stay SDR.
+    if (flat3d::Flat3DCompositorD3D11::SecondEyeMismatch mm{}; m_flat3d_compositor.take_second_eye_format_failure(mm) &&
+                                                               !vr->flat3d_hdr_eye_format_failed()) {
+        spdlog::warn("[Flat3D][hdr] the Native Stereo Fix capture ({}, DXGI {}) does not match the stereo target ({}, "
+                     "DXGI {}) - staying SDR",
+                     flat3d::format_name(mm.src), (uint32_t)mm.src, flat3d::format_name(mm.pair), (uint32_t)mm.pair);
+        vr->set_flat3d_hdr_eye_format_failed(true);
+    }
 
     if (composited && menu_tex != nullptr) {
         g_framework->set_flat3d_menu_composited(true);

@@ -1,10 +1,12 @@
 // The 3D Display HDR policy (Flat3DHdr.hpp): the engine encoding, the decision
-// table, the packed engine state, the config migration and the status lines.
+// table, the packed engine state, the config migration, the status lines, the
+// compositor encodings and their helpers (Flat3DDxgiFormat.hpp).
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <optional>
 #include <string>
+#include "mods/vr/flat3d/Flat3DDxgiFormat.hpp"
 #include "mods/vr/flat3d/Flat3DHdr.hpp"
 
 namespace {
@@ -231,6 +233,172 @@ void test_migration(Checker& c) {
     c.expect(hdr::policy_from_value(1) == Policy::FollowGame, "policy_from_value");
 }
 
+void test_compositor_encodings(Checker& c) {
+    using K = hdr::BackBufferKind;
+
+    // Output: FP16 is scRGB whatever else holds; 8-bit is SDR whatever else holds.
+    for (const auto& e : {kUnknown, kOff, kPQ, kScRGB}) {
+        for (bool pq : {false, true}) {
+            c.expect(hdr::output_encoding(K::Float16, pq, e) == Encoding::SCRGB, "FP16 backbuffer is scRGB");
+            c.expect(hdr::output_encoding(K::Other, pq, e) == Encoding::SDR, "8-bit backbuffer is SDR");
+        }
+    }
+    // 10-bit: PQ from the tracked color space OR the engine's PQ report; else SDR (gamma 2.2).
+    c.expect(hdr::output_encoding(K::TenBit, false, kUnknown) == Encoding::SDR, "10-bit, nothing known: SDR");
+    c.expect(hdr::output_encoding(K::TenBit, false, kOff) == Encoding::SDR, "10-bit, engine SDR: SDR");
+    c.expect(hdr::output_encoding(K::TenBit, true, kOff) == Encoding::PQ, "10-bit, tracked PQ: PQ");
+    c.expect(hdr::output_encoding(K::TenBit, false, kPQ) == Encoding::PQ, "10-bit, engine PQ: PQ (D3D11)");
+    c.expect(hdr::output_encoding(K::TenBit, false, kPQ2000) == Encoding::PQ, "10-bit, engine PQ 2000: PQ");
+    c.expect(hdr::output_encoding(K::TenBit, false, kScRGB) == Encoding::SDR, "10-bit, engine scRGB: not PQ");
+    c.expect(hdr::output_encoding(K::TenBit, false, kLinear) == Encoding::SDR, "10-bit, engine linear: SDR");
+
+    // Eyes: the engine's encoding, or the output's when the eyes are the backbuffer.
+    for (auto out : {Encoding::SDR, Encoding::PQ, Encoding::SCRGB}) {
+        c.expect(hdr::eye_encoding(kUnknown, false, out) == Encoding::SDR, "eyes: unknown engine is SDR");
+        c.expect(hdr::eye_encoding(kOff, false, out) == Encoding::SDR, "eyes: engine SDR is SDR");
+        c.expect(hdr::eye_encoding(kPQ, false, out) == Encoding::PQ, "eyes: engine PQ is PQ (8-bit target too)");
+        c.expect(hdr::eye_encoding(kScRGB, false, out) == Encoding::SCRGB, "eyes: engine scRGB");
+        c.expect(hdr::eye_encoding(kLinear, false, out) == Encoding::SDR, "eyes: linear device is SDR");
+        c.expect(hdr::eye_encoding(kPQ, true, out) == out, "eyes are the backbuffer: the output's encoding");
+    }
+
+    // The default: SDR eyes and an 8-bit backbuffer convert nothing.
+    const auto out_default = hdr::output_encoding(K::Other, false, kOff);
+    const auto eye_default = hdr::eye_encoding(kOff, false, out_default);
+    c.expect(out_default == Encoding::SDR && eye_default == Encoding::SDR, "default encodings are SDR / SDR");
+    c.expect(!hdr::sdr_eyes_into_hdr_output(eye_default, out_default), "default: no sRGB encode");
+    // An SDR game in an HDR backbuffer keeps the sRGB encode it always had.
+    c.expect(hdr::sdr_eyes_into_hdr_output(hdr::eye_encoding(kOff, false, Encoding::SCRGB), Encoding::SCRGB),
+             "SDR game in an scRGB backbuffer is encoded");
+    c.expect(hdr::sdr_eyes_into_hdr_output(Encoding::SDR, Encoding::PQ), "SDR eyes into PQ are encoded");
+    c.expect(!hdr::sdr_eyes_into_hdr_output(Encoding::PQ, Encoding::PQ), "PQ eyes into PQ pass through");
+    c.expect(!hdr::sdr_eyes_into_hdr_output(Encoding::PQ, Encoding::SDR), "PQ eyes into SDR are normalised, not encoded");
+}
+
+void test_paper_white(Checker& c) {
+    c.expect(hdr::paper_white_nits(false, 240.0f, 200.0f) == 200.0f, "Auto off: the slider");
+    c.expect(hdr::paper_white_nits(true, 240.0f, 200.0f) == 240.0f, "Auto: the Windows SDR brightness");
+    c.expect(hdr::paper_white_nits(true, 0.0f, 150.0f) == 150.0f, "Auto, not readable: the slider");
+    c.expect(hdr::paper_white_nits(true, 80.0f, 150.0f) == 80.0f, "Auto: 80 nits (the Windows minimum)");
+    c.expect(hdr::paper_white_nits(true, 60.0f, 150.0f) == hdr::kPaperWhiteMinNits, "Auto: clamped up to 80");
+    c.expect(hdr::paper_white_nits(true, 600.0f, 150.0f) == hdr::kPaperWhiteMaxNits, "Auto: clamped down to 480");
+    c.expect(hdr::paper_white_nits(true, 5.0f, 150.0f) == 150.0f, "Auto: a garbage value falls back to the slider");
+    c.expect(hdr::paper_white_nits(true, -1.0f, 150.0f) == 150.0f, "Auto: negative falls back to the slider");
+}
+
+void test_luminance_range(Checker& c) {
+    auto e = kPQ;
+    e.max_nits = 1000;
+    auto r = hdr::luminance_range(e, true, 0.05f, 800.0f);
+    c.expect(r.max_nits == 1000.0f && r.min_nits == 0.05f && std::strcmp(r.source, "engine") == 0,
+             "the engine's peak wins, the display's black");
+    r = hdr::luminance_range(kPQ, true, 0.05f, 800.0f);
+    c.expect(r.max_nits == 800.0f && std::strcmp(r.source, "display") == 0, "no engine peak: the display's");
+    r = hdr::luminance_range(kPQ, false, 0.05f, 800.0f);
+    c.expect(r.max_nits == 0.0f && r.min_nits == 0.0f && std::strcmp(r.source, "default") == 0,
+             "nothing known: FSR's default");
+    r = hdr::luminance_range(kUnknown, true, 0.0f, 600.0f);
+    c.expect(r.max_nits == 600.0f && r.min_nits == 0.0f, "unknown engine, display peak only");
+    r = hdr::luminance_range(e, true, 2000.0f, 0.0f);
+    c.expect(r.max_nits == 1000.0f && r.min_nits == 0.0f, "a black above the peak is dropped");
+}
+
+void test_second_eye_streak(Checker& c) {
+    hdr::SecondEyeFormatStreak s{};
+    const auto k = hdr::SecondEyeFormatStreak::kFailAfter;
+    for (uint32_t i = 1; i < k; ++i) {
+        c.expect(!s.on_copy(true), "no failure before kFailAfter skips");
+    }
+    c.expect(s.on_copy(true), "failure on the kFailAfter-th skip");
+    for (uint32_t i = 1; i < k; ++i) {
+        c.expect(!s.on_copy(true), "quiet after a failure");
+    }
+    c.expect(s.on_copy(true), "a persisting mismatch fails again");
+
+    hdr::SecondEyeFormatStreak t{};
+    for (uint32_t i = 1; i < k; ++i) {
+        t.on_copy(true);
+    }
+    c.expect(!t.on_copy(false) && t.run() == 0, "a matching copy ends the run");
+    c.expect(!t.on_copy(true) && t.run() == 1, "and a new run starts from one");
+}
+
+void test_retry(Checker& c) {
+    hdr::RetryKey a{};
+    a.policy = Policy::FollowGame;
+    a.output_mode = (int32_t)Flat3DOutputMode::SBS;
+    a.rendering_method = 0;
+    a.native_stereo_fix = true;
+    a.engine_hdr = true;
+
+    using C = hdr::RetryCause;
+    c.expect(hdr::retry_cause(a, a) == C::None, "nothing changed: no retry");
+
+    auto b = a;
+    b.policy = Policy::ForceSDR;
+    c.expect(hdr::retry_cause(a, b) == C::Policy, "policy change retries");
+    b = a;
+    b.output_mode = (int32_t)Flat3DOutputMode::ROW_INTERLACED;
+    c.expect(hdr::retry_cause(a, b) == C::OutputMode, "output mode change retries");
+    b = a;
+    b.rendering_method = 1;
+    c.expect(hdr::retry_cause(a, b) == C::RenderingMethod, "rendering method change retries");
+    b = a;
+    b.native_stereo_fix = false;
+    c.expect(hdr::retry_cause(a, b) == C::RenderingMethod, "Native Stereo Fix toggle retries");
+
+    auto off = a;
+    off.engine_hdr = false;
+    c.expect(hdr::retry_cause(off, a) == C::EngineHdrOn, "the game's HDR off -> on retries");
+    c.expect(hdr::retry_cause(a, off) == C::None, "the game's HDR on -> off does not");
+
+    // A user change is named before the engine's own.
+    auto both = a;
+    both.policy = Policy::ForceSDR;
+    c.expect(hdr::retry_cause(off, both) == C::Policy, "a user change wins over the engine");
+
+    c.expect(hdr::kEngineRetryMinIntervalS > 0, "the engine-caused retry is rate-limited");
+    for (auto cause : {C::Policy, C::OutputMode, C::RenderingMethod, C::EngineHdrOn}) {
+        const char* text = hdr::retry_text(cause);
+        c.expect(text != nullptr && *text != '\0', "retry causes are named");
+        for (const char* p = text; p != nullptr && *p != '\0'; ++p) {
+            c.expect((unsigned char)*p >= 0x20 && (unsigned char)*p < 0x80, "retry causes are ASCII");
+        }
+    }
+}
+
+void test_dxgi_formats(Checker& c) {
+    using vrmod::flat3d::backbuffer_kind_of;
+    using vrmod::flat3d::copy_families_differ;
+    using vrmod::flat3d::view_format_for;
+    using K = hdr::BackBufferKind;
+
+    // Within a family (typeless / typed / sRGB) the copy stays as it was.
+    c.expect(!copy_families_differ(DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM), "BGRA8 typeless / unorm");
+    c.expect(!copy_families_differ(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM), "BGRA8 srgb / unorm");
+    c.expect(!copy_families_differ(DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM), "10-bit family");
+    c.expect(!copy_families_differ(DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT), "FP16 family");
+    // The 8-bit layouts are one family: what the stereo path always copied is left alone.
+    c.expect(!copy_families_differ(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM), "RGBA8 / BGRA8 kept");
+    // Across the known families: invalid, never issued.
+    c.expect(copy_families_differ(DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM), "8-bit / 10-bit");
+    c.expect(copy_families_differ(DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_B8G8R8A8_TYPELESS), "10-bit / 8-bit");
+    c.expect(copy_families_differ(DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT), "8-bit / FP16");
+    c.expect(copy_families_differ(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R10G10B10A2_UNORM), "FP16 / 10-bit");
+    // Formats outside the families are never called a mismatch.
+    c.expect(!copy_families_differ(DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM), "other / 8-bit");
+    c.expect(!copy_families_differ(DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R10G10B10A2_UNORM), "unknown / 10-bit");
+
+    c.expect(backbuffer_kind_of(DXGI_FORMAT_R16G16B16A16_FLOAT) == K::Float16, "FP16 backbuffer kind");
+    c.expect(backbuffer_kind_of(DXGI_FORMAT_R10G10B10A2_UNORM) == K::TenBit, "10-bit backbuffer kind");
+    c.expect(backbuffer_kind_of(DXGI_FORMAT_B8G8R8A8_UNORM) == K::Other, "8-bit backbuffer kind");
+    c.expect(backbuffer_kind_of(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) == K::Other, "8-bit sRGB backbuffer kind");
+
+    c.expect(view_format_for(DXGI_FORMAT_R10G10B10A2_TYPELESS) == DXGI_FORMAT_R10G10B10A2_UNORM, "10-bit view");
+    c.expect(view_format_for(DXGI_FORMAT_R16G16B16A16_TYPELESS) == DXGI_FORMAT_R16G16B16A16_FLOAT, "FP16 view");
+    c.expect(view_format_for(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, "typed stays");
+}
+
 bool ascii_non_empty(const char* s) {
     if (s == nullptr || *s == '\0') {
         return false;
@@ -282,5 +450,11 @@ int test_flat3d_hdr() {
     test_pack(c);
     test_migration(c);
     test_names(c);
+    test_compositor_encodings(c);
+    test_paper_white(c);
+    test_luminance_range(c);
+    test_second_eye_streak(c);
+    test_retry(c);
+    test_dxgi_formats(c);
     return failures;
 }

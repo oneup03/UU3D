@@ -2014,6 +2014,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/flat3d/Flat3DCompositorD3D12.hpp"
 	"src/mods/vr/flat3d/Flat3DDisplayHdr.hpp"
 	"src/mods/vr/flat3d/Flat3DDisplayTiming.hpp"
+	"src/mods/vr/flat3d/Flat3DDxgiFormat.hpp"
 	"src/mods/vr/flat3d/Flat3DFrameGen.hpp"
 	"src/mods/vr/flat3d/Flat3DFrameGenInputs.hpp"
 	"src/mods/vr/flat3d/Flat3DFrameGenScheduler.hpp"

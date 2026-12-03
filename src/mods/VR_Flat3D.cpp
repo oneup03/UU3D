@@ -51,6 +51,7 @@
 #include "vr/flat3d/Flat3DAutoConvergence.hpp"
 #include "vr/flat3d/Flat3DDisplayHdr.hpp"
 #include "vr/flat3d/Flat3DDisplayTiming.hpp"
+#include "vr/flat3d/Flat3DDxgiFormat.hpp"
 #include "vr/flat3d/Flat3DFrameGenScheduler.hpp"
 
 #include "VR.hpp"
@@ -3242,6 +3243,43 @@ void VR::update_flat3d_params() {
     {
         namespace hdr = vrmod::flat3d::hdr;
 
+        // A failed HDR stereo target (sticky: the decision stays SDR) gets
+        // another attempt when the user changes HDR Output, the output mode or
+        // the rendering method, or the game switches its HDR on - one attempt
+        // per change, so an unchanged setup cannot loop (the engine side gives
+        // each attempt three allocations). The game's own off -> on is the one
+        // cause a game can repeat by itself (re-applying its HDR setting after
+        // the failure's Force SDR switched it off): at most one such attempt
+        // every hdr::kEngineRetryMinIntervalS.
+        {
+            const hdr::RetryKey key{flat3d_hdr_policy(), (int32_t)mode, (int32_t)m_rendering_method->value(),
+                                    is_native_stereo_fix_enabled(),
+                                    hdr::encoding_of(flat3d_engine_hdr()) != hdr::Encoding::SDR};
+            static std::optional<hdr::RetryKey> s_retry_key{};
+            static std::chrono::steady_clock::time_point s_engine_retry_at{};
+            const auto cause = s_retry_key.has_value() ? hdr::retry_cause(*s_retry_key, key) : hdr::RetryCause::None;
+            s_retry_key = key;
+
+            if (cause != hdr::RetryCause::None && flat3d_hdr_eye_format_failed()) {
+                const auto now = std::chrono::steady_clock::now();
+                const bool throttled = cause == hdr::RetryCause::EngineHdrOn &&
+                                       s_engine_retry_at != std::chrono::steady_clock::time_point{} &&
+                                       now - s_engine_retry_at < std::chrono::seconds(hdr::kEngineRetryMinIntervalS);
+
+                if (throttled) {
+                    spdlog::info("[Flat3D][hdr] {}: no new HDR attempt yet (one every {} s)", hdr::retry_text(cause),
+                                 hdr::kEngineRetryMinIntervalS);
+                } else {
+                    if (cause == hdr::RetryCause::EngineHdrOn) {
+                        s_engine_retry_at = now;
+                    }
+                    set_flat3d_hdr_eye_format_failed(false);
+                    spdlog::info("[Flat3D][hdr] {}: the HDR stereo target gets another attempt",
+                                 hdr::retry_text(cause));
+                }
+            }
+        }
+
         hdr::Inputs in{};
         in.policy = flat3d_hdr_policy();
         in.engine = flat3d_engine_hdr();
@@ -3279,12 +3317,14 @@ void VR::update_flat3d_params() {
 
         // FP16 is unambiguously HDR (scRGB); 10-bit only counts as HDR when the
         // game set a PQ color space on it - SDR titles commonly run R10G10B10A2
-        // swapchains with plain G22 gamma. The color space is tracked only on
-        // D3D12 and only when set after injection, so the engine's own report
-        // counts too: it is what catches D3D11 HDR10 and a color space the game
-        // set before UU3D was injected.
-        const bool swapchain_hdr = bb_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
-                                   (bb_fmt == DXGI_FORMAT_R10G10B10A2_UNORM && bb_pq);
+        // swapchains with plain G22 gamma (hdr::output_encoding, without the
+        // engine here). The color space is tracked only on D3D12 and only when
+        // set after injection, so the engine's own report counts too: it is
+        // what catches D3D11 HDR10 and a color space the game set before UU3D
+        // was injected.
+        const bool swapchain_hdr =
+            hdr::output_encoding(vrmod::flat3d::backbuffer_kind_of(bb_fmt), bb_pq, hdr::EngineHdr{}) !=
+            hdr::Encoding::SDR;
         const bool engine_hdr = in.engine.known && in.engine.enabled;
 
         // Force SDR: an HDR picture on a path that cannot carry it washes out
@@ -3920,7 +3960,11 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
     }
     p.afr_pair_second = pair_second;
     p.native_stereo_layout = is_native_stereo_fix_enabled();
-    p.paper_white_nits = m_flat3d_hdr_paper_white->value();
+    // SDR white inside an HDR space: the Windows SDR content brightness (Auto),
+    // else the slider. Only the HDR conversions read it; SDR into SDR never does.
+    p.paper_white_nits = vrmod::flat3d::hdr::paper_white_nits(
+        m_flat3d_hdr_paper_white_auto->value(), vrmod::flat3d::Flat3DDisplayHdr::get().info().sdr_white_nits,
+        m_flat3d_hdr_paper_white->value());
 
     // Frame generation cadence probe (debug toggle, Flat3D + Native Stereo): the
     // game thread skips every other engine tick or viewport draw with no forced
@@ -5194,10 +5238,23 @@ void VR::on_draw_sidebar_flat3d() {
         }
 
         if (flat3d_hdr_policy() != hdr::Policy::ForceSDR) {
-            m_flat3d_hdr_paper_white->draw("HDR Paper White (nits)");
+            m_flat3d_hdr_paper_white_auto->draw("HUD Brightness: Auto (Windows SDR brightness)");
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Brightness of the game's HUD, this menu and the cursor\n"
-                                  "on an HDR picture.");
+                if (display.valid && display.sdr_white_nits > 0.0f) {
+                    ImGui::SetTooltip("Brightness of the game's HUD, this menu and the cursor on an HDR picture:\n"
+                                      "Windows' SDR content brightness (now %.0f nits).",
+                                      display.sdr_white_nits);
+                } else {
+                    ImGui::SetTooltip("Brightness of the game's HUD, this menu and the cursor on an HDR picture:\n"
+                                      "Windows' SDR content brightness (not readable now: the slider value is used).");
+                }
+            }
+            if (!m_flat3d_hdr_paper_white_auto->value()) {
+                m_flat3d_hdr_paper_white->draw("HDR Paper White (nits)");
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Brightness of the game's HUD, this menu and the cursor\n"
+                                      "on an HDR picture.");
+                }
             }
         }
     }

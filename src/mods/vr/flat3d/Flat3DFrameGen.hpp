@@ -190,7 +190,10 @@ public:
     // loaded and the error latch; ensure() creates them again.
     void shutdown();
 
-    // HDR luminance range (nits) passed with PQ / scRGB input. Default 0.0001..1000.
+    // HDR luminance range (nits) passed with PQ / scRGB input, with every
+    // dispatch (no context recreation). Default kDefaultMinNits..kDefaultMaxNits.
+    static constexpr float kDefaultMinNits = 0.0001f;
+    static constexpr float kDefaultMaxNits = 1000.0f;
     void set_luminance_range(float min_nits, float max_nits);
     // FSR's debug view in the generated output (FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW).
     void set_debug_view(bool on);

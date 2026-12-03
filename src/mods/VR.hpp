@@ -2740,6 +2740,10 @@ private:
     const ModSlider::Ptr m_flat3d_gui_depth{ ModSlider::create(generate_name("Flat3D_GUIDepthFactor"), 0.25f, 8.0f, 1.0f) };
     const ModSlider::Ptr m_flat3d_menu_depth{ ModSlider::create(generate_name("Flat3D_MenuDepthFactor"), 0.25f, 4.0f, 1.0f) };
     const ModSlider::Ptr m_flat3d_hdr_paper_white{ ModSlider::create(generate_name("Flat3D_HDRPaperWhiteNits"), 80.0f, 400.0f, 200.0f) };
+    // HUD / menu / cursor brightness on an HDR picture follows the Windows "SDR
+    // content brightness" (Flat3DDisplayHdr); the slider above when it is off or
+    // Windows' value cannot be read (hdr::paper_white_nits).
+    const ModToggle::Ptr m_flat3d_hdr_paper_white_auto{ ModToggle::create(generate_name("Flat3D_HDRPaperWhiteAuto"), true) };
     // Diagnostic: enable the D3D12 debug layer's InfoQueue and log its validation
     // messages (resource-barrier state mismatches, etc.) to the UEVR log. Off by
     // default; requires the debug layer to be present on the game's device (early
@@ -2958,6 +2962,7 @@ public:
             *m_flat3d_cursor_mode,
             *m_flat3d_cursor_size,
             *m_flat3d_hdr_paper_white,
+            *m_flat3d_hdr_paper_white_auto,
             *m_flat3d_d3d12_debug_layer,
             *m_flat3d_ghost_contrast,
             *m_flat3d_ghost_lift,

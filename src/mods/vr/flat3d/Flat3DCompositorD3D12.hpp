@@ -13,6 +13,7 @@
 #include "../d3d12/CommandContext.hpp"
 
 #include "Flat3DShaders.hpp"
+#include "Flat3DHdr.hpp"
 #include "Flat3DFrameGenScheduler.hpp" // D3D-free: framegen::NsfLeftDepth
 
 namespace vrmod::flat3d::framegen {
@@ -138,6 +139,11 @@ public:
         // previous frame and only the camera tier is used; why_not says so.
         bool mv_tiers_allowed{false};
         const char* mv_tiers_why_not{""}; // static string
+        // HDR eyes: the luminance range FSR decodes them with (nits,
+        // hdr::luminance_range); 0 = FSR's default. source: log token.
+        float hdr_min_nits{0.0f};
+        float hdr_max_nits{0.0f};
+        const char* hdr_range_source{"default"}; // static string
     };
 
     // Loads the FSR provider DLL from dll_dir (the backend DLL's directory) once.
@@ -168,10 +174,13 @@ public:
     };
     FrameGenStatus framegen_status() const;
 
-    // backbuffer_pq: the game explicitly set a PQ color space on the
-    // swapchain (10-bit formats are otherwise treated as SDR/G22).
+    // eye_encoding: what the engine wrote into the eyes (hdr::eye_encoding);
+    // output_encoding: the backbuffer's (hdr::output_encoding). Every pass
+    // converts from the one to the other; equal = untouched. A change of only
+    // the encodings re-points those conversions without a rebuild (nothing
+    // created depends on them).
     bool setup(ID3D12Device* device, uint32_t eye_w, uint32_t eye_h, DXGI_FORMAT eye_format,
-               DXGI_FORMAT backbuffer_format, bool backbuffer_pq);
+               DXGI_FORMAT backbuffer_format, hdr::Encoding eye_encoding, hdr::Encoding output_encoding);
 
     // Records + executes one frame: eye-cache refresh, overlays, repack into
     // the current backbuffer. Also performs the (optional) SceneDepthZ
@@ -209,6 +218,26 @@ public:
     // anti-crosstalk settings - the UI shows the weaver controls only then.
     bool leiasr_crosstalk_controls() const;
     Flat3DColorSpace colorspace() const { return m_colorspace; }
+    Flat3DColorSpace eye_colorspace() const { return m_eye_colorspace; }
+
+    // The second eye's own texture (Native Stereo Fix capture, AFW warped eye)
+    // and the pair were of different format families on
+    // hdr::SecondEyeFormatStreak::kFailAfter presents in a row: that copy is
+    // never issued (the eye keeps its last image). Returns true once per such
+    // run, with the two formats; the caller fails the HDR stereo target.
+    struct SecondEyeMismatch {
+        DXGI_FORMAT src{DXGI_FORMAT_UNKNOWN};
+        DXGI_FORMAT pair{DXGI_FORMAT_UNKNOWN};
+        bool warp{false}; // the source was the AFW warped eye
+    };
+    bool take_second_eye_format_failure(SecondEyeMismatch& out) {
+        if (!m_second_eye_failed) {
+            return false;
+        }
+        m_second_eye_failed = false;
+        out = m_second_eye_mismatch;
+        return true;
+    }
 
     // Composited per-eye textures (index 0 = left), valid after composite().
     // Used by the DX12 Katanga handoff (via D3D11On12).
@@ -218,10 +247,10 @@ public:
     DXGI_FORMAT eye_format() const { return m_eye_format; }
 
     // Saves a 3D screenshot of the last composited frame: renders the two
-    // composited eye textures into an SbS image via the repack shader (so the
-    // configured SDR color correction is applied and HDR eye formats are
-    // normalized), then encodes JPGs — a parallel-view (left|right) and a
-    // cross-view (right|left, for cross-eyed free-viewing). Either path may be
+    // composited eye textures into an SbS image via the repack shader (HDR eyes
+    // normalised to SDR, whatever the output), then encodes JPGs - a
+    // parallel-view (left|right) and a cross-view (right|left, for cross-eyed
+    // free-viewing). Either path may be
     // empty to skip that variant. Must be called after composite() on the same
     // command queue. Returns true only if every requested variant was written.
     bool save_screenshot(ID3D12CommandQueue* queue, const Flat3DFrameParams& params,
@@ -257,6 +286,8 @@ public:
 
 private:
     bool create_pipelines(ID3D12Device* device);
+    // m_eye_encoding / m_output_encoding and the color spaces derived from them.
+    void set_encodings(hdr::Encoding eye, hdr::Encoding output);
     // composite() stage of the raw eye dump, right after the eyes are ingested.
     void record_raw_eye_dump(ID3D12GraphicsCommandList* cmd, ID3D12Resource* right_eye_src,
                              const Flat3DFrameParams& params, uint32_t eye_refresh_mask, bool framegen_ran);
@@ -270,7 +301,9 @@ private:
     // Copies the engine's eye view(s) into targets (index 0 = left), including
     // the Synced Sequential pair lock stash/publish. targets enter in
     // PIXEL_SHADER_RESOURCE and leave in target_state. Returns eye_refresh_mask
-    // (see record_overlays).
+    // (see record_overlays); an eye whose second-eye copy was skipped (format
+    // families differ, take_second_eye_format_failure) is not in it. The plain
+    // and the frame generation paths both ingest through here.
     uint32_t ingest_scene(ID3D12GraphicsCommandList* cmd, ID3D12Resource* double_wide, ID3D12Resource* right_eye_src,
                           const Flat3DFrameParams& params, ID3D12Resource* const (&targets)[2],
                           D3D12_RESOURCE_STATES target_state);
@@ -339,8 +372,9 @@ private:
 
     void read_depth_slot(uint32_t slot, float nearz_uu, float* out_center_uu, float* out_nearest_uu);
     // Builds the SbS resource (LeiaSR input) at DISPLAY resolution from the
-    // two eye textures via the repack shader (upscale + eye swap + SDR color
-    // correction); records into cmd, leaving m_sbs_tex in PSR state.
+    // two eye textures via the repack shader (upscale + eye swap + ghost
+    // reduction; HDR eyes normalised to the SDR the weaver takes); records into
+    // cmd, leaving m_sbs_tex in PSR state.
     void build_sbs(ID3D12GraphicsCommandList* cmd, const Flat3DFrameParams& params,
                    uint32_t out_w, uint32_t out_h);
     bool weave_leiasr(ID3D12GraphicsCommandList* cmd, ID3D12Resource* backbuffer,
@@ -372,9 +406,16 @@ private:
     uint32_t m_eye_h{0};
     DXGI_FORMAT m_eye_format{DXGI_FORMAT_UNKNOWN};
     DXGI_FORMAT m_backbuffer_format{DXGI_FORMAT_UNKNOWN};
-    bool m_backbuffer_pq{false};
-    Flat3DColorSpace m_colorspace{Flat3DColorSpace::SDR};
-    bool m_src_srgb{false};
+    hdr::Encoding m_eye_encoding{hdr::Encoding::SDR};
+    hdr::Encoding m_output_encoding{hdr::Encoding::SDR};
+    Flat3DColorSpace m_colorspace{Flat3DColorSpace::SDR};     // the OUTPUT (backbuffer) space
+    Flat3DColorSpace m_eye_colorspace{Flat3DColorSpace::SDR}; // the EYE space (the engine's encoding)
+    bool m_src_srgb{false}; // hdr::sdr_eyes_into_hdr_output: SDR eyes encoded for an HDR backbuffer
+
+    // Second-eye copies across format families (take_second_eye_format_failure).
+    hdr::SecondEyeFormatStreak m_second_eye_streak{};
+    bool m_second_eye_failed{false};
+    SecondEyeMismatch m_second_eye_mismatch{};
 
     // Per-eye cache (index 0 = left), persistent PIXEL_SHADER_RESOURCE state
     // between frames.
