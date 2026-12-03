@@ -457,10 +457,15 @@ private:
     static constexpr uint32_t kHudProbeImageBytes = kHudMaskH * 256; // 64 texels x 4 bytes = one 256-byte row
     ComPtr<ID3D12Resource> m_hudprobe_readback[kRing]{};
     uint8_t m_hudprobe_tag[kRing]{}; // 0 = nothing copied, 1 = resolve present, 2 = carry present
+    float m_hudprobe_k_px[kRing]{};     // left-eye HUD shift per (1/z - 1/conv) on that present
+    float m_hudprobe_inv_conv[kRing]{}; // 1 / convergence (uu) on that present
+    float m_hudprobe_flat_px[kRing]{};  // left-eye flat HUD shift
+    float m_hudprobe_cross_px[kRing]{}; // left-eye crosshair region shift
+    std::chrono::steady_clock::time_point m_hudtrace_logged{};
     bool m_hudprobe_disabled{false};
     HudTileProbe m_hudprobe{};
     std::chrono::steady_clock::time_point m_hudprobe_logged{};
-    void hudprobe_copy(ID3D12GraphicsCommandList* cmd, uint32_t slot, bool resolve);
+    void hudprobe_copy(ID3D12GraphicsCommandList* cmd, uint32_t slot, bool resolve, const Flat3DFrameParams& params);
     void hudprobe_harvest(uint32_t slot);
     uint32_t m_hud_classify_serial{0}; // one per classify_hud call
 
