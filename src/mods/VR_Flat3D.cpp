@@ -3333,6 +3333,18 @@ void VR::update_flat3d_params() {
         // swapchain as 8-bit sRGB in response). Katanga's shared texture is
         // 8-bit and its shader does not tone-map, so it forces SDR under every
         // policy (hdr::decide).
+        //   s_hdr_switched_off: the engine's HDR state UU3D switched off, kept so
+        //   it can be restored when SDR is no longer asked for (present thread only).
+        struct HdrSwitchedOff {
+            bool pending{false};
+            int32_t device{0};
+            int32_t gamut{0};
+            uint32_t attempts{0};
+            uint32_t settle{0};
+            std::chrono::steady_clock::time_point at{};
+        };
+        static HdrSwitchedOff s_hdr_switched_off{};
+
         if (decision.force_engine_sdr && (swapchain_hdr || engine_hdr)) {
             static std::chrono::steady_clock::time_point last_sdr_nudge{};
             const auto now = std::chrono::steady_clock::now();
@@ -3346,6 +3358,71 @@ void VR::update_flat3d_params() {
                 GameThreadWorker::get().enqueue([]() {
                     if (auto* engine = sdk::UEngine::get(); engine != nullptr) {
                         engine->exec(L"r.HDR.EnableHDROutput 0");
+                    }
+                });
+
+                // Remember what was switched off, to put it back (below).
+                if (engine_hdr) {
+                    s_hdr_switched_off.pending = true;
+                    s_hdr_switched_off.device = in.engine.output_device;
+                    s_hdr_switched_off.gamut = in.engine.color_gamut;
+                    s_hdr_switched_off.attempts = 0;
+                    s_hdr_switched_off.settle = 0;
+                }
+            }
+        }
+
+        // Put the game's HDR back when nothing asks for SDR any more. Force SDR
+        // (the option, or an output that cannot carry HDR) switches the engine's
+        // HDR off by console variable; the game's own setting still says "on",
+        // so without this the user had to restart the game after choosing
+        // Follow the Game or leaving Anaglyph. This only restores what UU3D
+        // itself switched off in this session - it never turns HDR on in a game
+        // that had it off.
+        //   The engine's own reaction to the switch may pick a stock output
+        //   device; a game's own device (Hogwarts Legacy: 10) and its gamut are
+        //   written back once the engine reports HDR on again.
+        if (s_hdr_switched_off.pending && !decision.force_engine_sdr && in.engine.known) {
+            const auto now = std::chrono::steady_clock::now();
+
+            if (!in.engine.enabled) {
+                if (decision.reason == hdr::Reason::EngineSDR && now - s_hdr_switched_off.at > std::chrono::seconds(5)) {
+                    if (s_hdr_switched_off.attempts >= 3) {
+                        s_hdr_switched_off.pending = false;
+                        spdlog::warn("[Flat3D][hdr] the game's HDR did not come back on - switch it on in the game's "
+                                     "settings");
+                    } else {
+                        ++s_hdr_switched_off.attempts;
+                        s_hdr_switched_off.at = now;
+                        spdlog::info("[Flat3D][hdr] nothing asks for SDR any more - switching the game's HDR output "
+                                     "back on (attempt {})",
+                                     s_hdr_switched_off.attempts);
+
+                        GameThreadWorker::get().enqueue([]() {
+                            if (auto* engine = sdk::UEngine::get(); engine != nullptr) {
+                                engine->exec(L"r.HDR.EnableHDROutput 1");
+                            }
+                        });
+                    }
+                }
+            } else if (in.engine.output_device == s_hdr_switched_off.device &&
+                       in.engine.color_gamut == s_hdr_switched_off.gamut) {
+                s_hdr_switched_off.pending = false; // back as it was
+            } else if (++s_hdr_switched_off.settle > 240 && now - s_hdr_switched_off.at > std::chrono::seconds(2)) {
+                // On again, but the engine settled on another output device than
+                // the game had (a few seconds of presents to let its own
+                // settings code run first): write the game's back, once.
+                s_hdr_switched_off.pending = false;
+                const int32_t device = s_hdr_switched_off.device;
+                const int32_t gamut = s_hdr_switched_off.gamut;
+                spdlog::info("[Flat3D][hdr] HDR is back on with output device {} gamut {}; the game had {} / {} - "
+                             "restoring",
+                             in.engine.output_device, in.engine.color_gamut, device, gamut);
+
+                GameThreadWorker::get().enqueue([device, gamut]() {
+                    if (auto* engine = sdk::UEngine::get(); engine != nullptr) {
+                        engine->exec(L"r.HDR.Display.OutputDevice " + std::to_wstring(device));
+                        engine->exec(L"r.HDR.Display.ColorGamut " + std::to_wstring(gamut));
                     }
                 });
             }
