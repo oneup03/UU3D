@@ -31,9 +31,20 @@ bases depending on which branch produced them.
   - If the game will not give UU3D an HDR render target, it falls back to
     SDR and says so. An old profile with *Force SDR Output* turned off becomes
     *Follow the Game*.
-  - Not yet: *Native Stereo Fix* on Unreal Engine 5, LeiaSR, and switching
-    HDR on in games that have no HDR option. Windows Auto HDR is neither
-    switched on nor blocked by UU3D.
+  - *Force HDR On (experimental)*, the third choice: switches Unreal's own
+    HDR output on in a game that has it off or offers no HDR option (DX12,
+    or Unreal Engine 5 on DX11; Windows HDR must be on for the display). If
+    the game refuses, the status line says so and it stays SDR. *Use Windows
+    HDR calibration* (on by default there) gives the engine the display peak
+    from the Windows HDR Calibration profile: exactly on Unreal Engine 5.1
+    and later, as a choice between the 1000 and 2000 nit curves on Unreal
+    Engine 4. Leaving the setting puts the game back as it was.
+  - Hogwarts Legacy uses its own HDR output type; it is recognised.
+  - After *Force SDR* (or an SDR-only output) switched a game's HDR off,
+    choosing *Follow the Game* switches it back on without restarting the game.
+  - Not yet: *Native Stereo Fix* on Unreal Engine 5, LeiaSR, and Unreal
+    Engine 4 on DX11. Windows Auto HDR is neither switched on nor blocked by
+    UU3D.
 
 ## Nightly 00056
 
