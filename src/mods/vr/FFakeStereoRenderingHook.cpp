@@ -80,6 +80,7 @@
 #include <sdk/FField.hpp>
 #include <sdk/FViewport.hpp>
 #include <sdk/UKismetRenderingLibrary.hpp>
+#include <sdk/UEnum.hpp>
 #include <sdk/UTexture.hpp>
 #include <sdk/UObjectBase.hpp>
 #include <sdk/APlayerCameraManager.hpp>
@@ -6202,6 +6203,401 @@ constexpr NativeFixTextureLayout BODYCAM_UE554_TEXTURE_LAYOUT{
     uevr::bodycam_texture::render_target_offset,
 };
 
+bool ue58_try_get_d3d11_texture_desc(void* native, D3D11_TEXTURE2D_DESC& out_desc);
+
+// --- 3D Display HDR Output: the stereo target's pixel format -------------------
+// vrmod::flat3d::hdr decides on the present thread, every present, which pixel
+// format the stereo scene target should have. The allocation code does not read
+// that live decision directly: NeedReAllocateViewportRenderTarget commits it on
+// the game thread, right before the engine allocates, and every allocation
+// site, r.DefaultBackBufferPixelFormat, the Native Stereo Fix capture and its
+// format checks read the committed copy, so one allocation never mixes two
+// decisions. kPF_Unknown is "no HDR request": every site then does exactly what
+// it did before HDR Output existed (B8G8R8A8). That is the default (Force SDR),
+// every non-HDR decision, extreme compatibility and every VR runtime.
+namespace flat3d_hdr_rt {
+namespace hdr = vrmod::flat3d::hdr;
+
+constexpr uint32_t kMaxAllocationAttempts = 3;
+constexpr uint64_t kMinFormatReallocationIntervalMs = 1000;
+constexpr uint8_t kRTF_RGBA8 = 2; // ETextureRenderTargetFormat: what the capture has always been created with
+
+// Written only by commit_eye_format (game thread); read from any thread.
+std::atomic<uint8_t> g_committed_eye_format{hdr::kPF_Unknown};
+// Allocations for the committed HDR format that came back in another format.
+std::atomic<uint32_t> g_mismatched_allocations{0};
+std::atomic_bool g_retry_requested{false};
+// The committed format a matching allocation was last logged for (one line per commit).
+std::atomic<uint8_t> g_logged_allocation_format{hdr::kPF_Unknown};
+uint64_t g_last_format_reallocation_ms{0}; // game thread
+
+// The HDR stereo target format the live decision asks for, or kPF_Unknown.
+uint8_t wanted_eye_format() {
+    const auto& vr = VR::get();
+
+    if (vr == nullptr || !vr->is_using_flat3d()) {
+        return hdr::kPF_Unknown;
+    }
+
+    const auto decision = vr->flat3d_hdr_decision();
+
+    if (!decision.hdr()) {
+        return hdr::kPF_Unknown;
+    }
+
+    switch (decision.eye_pixel_format) {
+    case hdr::kPF_A2B10G10R10:
+    case hdr::kPF_FloatRGBA:
+        return decision.eye_pixel_format;
+    default:
+        return hdr::kPF_Unknown; // extreme compatibility: no stereo target of ours to request a format for
+    }
+}
+
+uint8_t committed_eye_format() {
+    return g_committed_eye_format.load(std::memory_order_acquire);
+}
+
+// r.DefaultBackBufferPixelFormat for a committed eye format: the decision's
+// back_buffer_format (hdr::back_buffer_format_for), else the 8-bit value the
+// stereo hook has always written.
+int32_t back_buffer_cvar_value(uint8_t eye_format) {
+    switch (eye_format) {
+    case hdr::kPF_A2B10G10R10: return hdr::kBackBuffer10Bit;
+    case hdr::kPF_FloatRGBA: return hdr::kBackBufferFloatRGBA;
+    default: return hdr::kBackBuffer8Bit;
+    }
+}
+
+const char* eye_format_name(uint8_t pf) {
+    return pf == hdr::kPF_Unknown ? "B8G8R8A8 (no HDR request)" : hdr::pixel_format_name(pf);
+}
+
+// The color formats a stereo scene target descriptor is expected to carry.
+bool is_color_pixel_format(uint8_t pf) {
+    return pf == hdr::kPF_B8G8R8A8 || pf == hdr::kPF_A2B10G10R10 || pf == hdr::kPF_FloatRGBA;
+}
+
+// What a site that has always forced the scene target to B8G8R8A8 forces now.
+uint8_t forced_scene_format() {
+    const auto committed = committed_eye_format();
+    return committed != hdr::kPF_Unknown ? committed : hdr::kPF_B8G8R8A8;
+}
+
+// One replayed texture-create call makes the UI copy from the engine's scene
+// descriptor, then the engine makes the scene target from it. engine = the
+// descriptor's format. demotes_10bit = the site turned an engine-chosen
+// A2B10G10R10 into B8G8R8A8 (for both) before HDR Output existed. With an HDR
+// request the UI copy is always B8G8R8A8 and the scene target gets the
+// requested format; without one, both are what the site always made.
+struct ReplayFormats {
+    uint8_t ui{};
+    uint8_t scene{};
+};
+
+ReplayFormats replay_formats(uint8_t engine, bool demotes_10bit) {
+    const auto committed = committed_eye_format();
+
+    if (committed != hdr::kPF_Unknown && is_color_pixel_format(engine)) {
+        return {hdr::kPF_B8G8R8A8, committed};
+    }
+
+    const uint8_t legacy = demotes_10bit && engine == hdr::kPF_A2B10G10R10 ? hdr::kPF_B8G8R8A8 : engine;
+    return {legacy, legacy};
+}
+
+// The BufferedRT replay's local descriptor copy, which buffered_rt::patch_descriptor
+// already gave the UI extent (and demoted A2B10G10R10): under an HDR request
+// the UI texture made from it is kept 8-bit too. Without one, untouched.
+void keep_ui_descriptor_copy_8bit(std::span<uint8_t> bytes, uint32_t ui_width, uint32_t ui_height) {
+    if (committed_eye_format() == hdr::kPF_Unknown || bytes.size() < 0x100) {
+        return;
+    }
+
+    for (size_t i = 0; i < 0x60; i += sizeof(uint32_t)) {
+        uint32_t width{}, height{};
+        std::memcpy(&width, bytes.data() + i, sizeof(width));
+        std::memcpy(&height, bytes.data() + i + 4, sizeof(height));
+
+        if (width == ui_width && height == ui_height) {
+            const auto ui = replay_formats(bytes[i + 15], true).ui;
+            bytes[i + 15] = ui;
+            return;
+        }
+    }
+}
+
+uint8_t pixel_format_of(DXGI_FORMAT format) {
+    switch (format) {
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return hdr::kPF_B8G8R8A8;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        return hdr::kPF_A2B10G10R10;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return hdr::kPF_FloatRGBA;
+    default:
+        return hdr::kPF_Unknown;
+    }
+}
+
+// The HDR request cannot be met: the next decision resolves to SDR (8-bit, the
+// engine's HDR switched off), and the next allocation is 8-bit again.
+void fail_eye_format(const std::string& why) {
+    const auto& vr = VR::get();
+
+    if (vr == nullptr || vr->flat3d_hdr_eye_format_failed()) {
+        return;
+    }
+
+    spdlog::warn("[Flat3D][hdr] {} - staying SDR", why);
+    vr->set_flat3d_hdr_eye_format_failed(true);
+}
+
+// The engine finished a stereo scene target in `format` (any thread). With an
+// HDR request committed, a target in another format is reallocated (at most
+// once a second) until kMaxAllocationAttempts allocations have missed, then the
+// decision falls back to SDR. Without an HDR request nothing is checked.
+void note_scene_target_format(DXGI_FORMAT format, const char* source) {
+    const auto committed = committed_eye_format();
+
+    if (committed == hdr::kPF_Unknown) {
+        return;
+    }
+
+    const auto actual = pixel_format_of(format);
+
+    if (actual == committed) {
+        g_mismatched_allocations.store(0, std::memory_order_release);
+
+        if (g_logged_allocation_format.exchange(committed, std::memory_order_acq_rel) != committed) {
+            spdlog::info("[Flat3D][hdr] Stereo target allocated as {} (DXGI {}, {})", hdr::pixel_format_name(actual),
+                         (uint32_t)format, source);
+        }
+        return;
+    }
+
+    const auto got = actual != hdr::kPF_Unknown ? std::string{hdr::pixel_format_name(actual)}
+                                                : "DXGI format " + std::to_string((uint32_t)format);
+    const auto attempts = g_mismatched_allocations.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    if (attempts < kMaxAllocationAttempts) {
+        g_retry_requested.store(true, std::memory_order_release);
+        spdlog::warn("[Flat3D][hdr] The engine created the stereo target as {} instead of {} ({}) - reallocating "
+                     "(attempt {} of {})",
+                     got, hdr::pixel_format_name(committed), source, attempts + 1, kMaxAllocationAttempts);
+        return;
+    }
+
+    g_retry_requested.store(false, std::memory_order_release);
+    fail_eye_format(std::string{"the engine did not create a "} + hdr::pixel_format_name(committed) +
+                    " stereo target (got " + got + ")");
+}
+
+void note_scene_target(FRHITexture2D* texture, const char* source) {
+    if (committed_eye_format() == hdr::kPF_Unknown || texture == nullptr || g_framework == nullptr) {
+        return;
+    }
+
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+
+    try {
+        seed_frhitexture_native_resource_slot(texture);
+        auto* const native = texture->get_native_resource();
+
+        if (native != nullptr && g_framework->is_dx12()) {
+            D3D12_RESOURCE_DESC desc{};
+
+            if (is_probable_d3d_native_resource(native) &&
+                get_d3d12_resource_desc_guarded(reinterpret_cast<ID3D12Resource*>(native), desc))
+            {
+                format = desc.Format;
+            }
+        } else if (native != nullptr && g_framework->is_dx11()) {
+            D3D11_TEXTURE2D_DESC desc{};
+
+            if (ue58_try_get_d3d11_texture_desc(native, desc)) {
+                format = desc.Format;
+            }
+        }
+    } catch (...) {
+        format = DXGI_FORMAT_UNKNOWN;
+    }
+
+    // An unreadable target counts as a miss: fail closed.
+    note_scene_target_format(format, source);
+}
+
+// Game thread (need_reallocate_view_target): the live decision wants another
+// format than the committed one, or a retry is due after the engine gave
+// another format. Rate-limited, so a flapping decision or an engine that keeps
+// giving another format cannot reallocate every frame.
+bool format_reallocation_due(uint8_t wanted) {
+    const auto committed = committed_eye_format();
+    const bool retry = committed != hdr::kPF_Unknown && wanted == committed &&
+                       g_retry_requested.load(std::memory_order_acquire);
+
+    if (wanted == committed && !retry) {
+        return false;
+    }
+
+    const auto now = steady_clock_milliseconds();
+    return g_last_format_reallocation_ms == 0 || now - g_last_format_reallocation_ms >= kMinFormatReallocationIntervalMs;
+}
+
+// Game thread, whenever need_reallocate_view_target returns true: the
+// allocation that follows is made for `wanted`.
+void commit_eye_format(uint8_t wanted, bool format_reallocation) {
+    if (format_reallocation) {
+        g_last_format_reallocation_ms = steady_clock_milliseconds();
+    }
+
+    g_retry_requested.store(false, std::memory_order_release);
+    const auto previous = g_committed_eye_format.exchange(wanted, std::memory_order_acq_rel);
+
+    if (previous != wanted) {
+        g_mismatched_allocations.store(0, std::memory_order_release);
+        g_logged_allocation_format.store(hdr::kPF_Unknown, std::memory_order_release);
+        spdlog::info("[Flat3D][hdr] Stereo target format {} -> {}", eye_format_name(previous), eye_format_name(wanted));
+    }
+}
+
+// The value of an ETextureRenderTargetFormat entry, read by name from the
+// engine's reflection data: entries were inserted over engine versions
+// (RTF_RGBA8_SRGB, ...), so the numbers move. UEnum keeps its entries as
+// TArray<TPair<FName, int64>> a little after its UField part, and the SDK has
+// no accessor for it: the array is found by its shape and accepted only when
+// its first entry is RTF_R8 and its RTF_RGBA8 entry is 2, the value the capture
+// has always been created with. After murdavs' find_render_target_format()
+// (pull request 3). Game thread.
+std::optional<uint8_t> find_render_target_format(std::wstring_view wanted) try {
+    const auto e = sdk::find_uobject<sdk::UObject>(L"Enum /Script/Engine.ETextureRenderTargetFormat");
+
+    // Entry assumes the 8-byte FName; case-preserving builds use a larger one.
+    if (e == nullptr || sdk::FName::s_is_case_preserving.load(std::memory_order_acquire)) {
+        return std::nullopt;
+    }
+
+    if (const auto enum_class = sdk::UEnum::static_class(); enum_class == nullptr || !e->is_a(enum_class)) {
+        return std::nullopt;
+    }
+
+    struct Entry {
+        sdk::FName name;
+        int64_t value;
+    };
+    static_assert(sizeof(Entry) == 16);
+
+    // "RTF_R8", or "ETextureRenderTargetFormat::RTF_R8" for a namespaced enum.
+    const auto name_is = [](const sdk::FName& name, std::wstring_view expected) {
+        const auto text = name.to_string_no_numbers();
+        const std::wstring_view view{text};
+        return view == expected ||
+               (view.size() > expected.size() + 2 && view.ends_with(expected) &&
+                view.substr(0, view.size() - expected.size()).ends_with(L"::"));
+    };
+
+    for (uintptr_t offset = 0x28; offset <= 0x70; offset += sizeof(void*)) {
+        const auto address = reinterpret_cast<uintptr_t>(e) + offset;
+
+        if (!is_readable_process_range(address, sizeof(sdk::TArrayLite<Entry>))) {
+            continue;
+        }
+
+        const auto* const names = reinterpret_cast<const sdk::TArrayLite<Entry>*>(address);
+
+        if (names->data == nullptr || names->count < 8 || names->count > 64 || names->count > names->capacity ||
+            !is_readable_process_range(reinterpret_cast<uintptr_t>(names->data), sizeof(Entry) * names->count) ||
+            !name_is(names->data[0].name, L"RTF_R8"))
+        {
+            continue;
+        }
+
+        std::optional<uint8_t> result{};
+        bool rgba8_anchor = false;
+
+        for (int32_t i = 0; i < names->count; ++i) {
+            const auto& entry = names->data[i];
+
+            if (name_is(entry.name, L"RTF_RGBA8")) {
+                rgba8_anchor = entry.value == kRTF_RGBA8;
+            } else if (name_is(entry.name, wanted) && entry.value > kRTF_RGBA8 && entry.value < 64) {
+                result = (uint8_t)entry.value;
+            }
+        }
+
+        return rgba8_anchor ? result : std::nullopt;
+    }
+
+    return std::nullopt;
+} catch (...) {
+    return std::nullopt;
+}
+
+// ETextureRenderTargetFormat of the generic Native Stereo Fix capture
+// (create_scene_capture, game thread): RTF_RGBA8 as always, unless an HDR
+// stereo target is committed - then the format holding the same encoding
+// (RTF_RGB10A2 for PQ, RTF_RGBA16f for scRGB). A value that cannot be resolved
+// keeps RTF_RGBA8 and resolves the decision to SDR.
+uint8_t capture_render_target_format() {
+    const auto committed = committed_eye_format();
+
+    if (committed == hdr::kPF_Unknown) {
+        return kRTF_RGBA8;
+    }
+
+    const bool fp16 = committed == hdr::kPF_FloatRGBA;
+    const wchar_t* const entry = fp16 ? L"RTF_RGBA16f" : L"RTF_RGB10A2";
+
+    struct Resolved {
+        bool looked{false};
+        std::optional<uint8_t> value{};
+    };
+    static Resolved s_resolved[2]{};
+    auto& resolved = s_resolved[fp16 ? 1 : 0];
+
+    if (!resolved.looked) {
+        resolved.looked = true;
+        resolved.value = find_render_target_format(entry);
+        spdlog::info("[Flat3D][hdr] ETextureRenderTargetFormat {} = {}", utility::narrow(entry),
+                     resolved.value ? std::to_string(*resolved.value) : std::string{"not found"});
+    }
+
+    if (!resolved.value) {
+        fail_eye_format(std::string{"ETextureRenderTargetFormat "} + utility::narrow(entry) +
+                        " could not be read, the Native Stereo Fix capture stays 8-bit");
+        return kRTF_RGBA8;
+    }
+
+    return *resolved.value;
+}
+} // namespace flat3d_hdr_rt
+
+// The DXGI formats the generic Native Stereo Fix capture path accepts: the
+// 8-bit BGRA it has always been created with, and the HDR family of the
+// committed stereo target format (flat3d_hdr_rt), which the capture is then
+// created in. Title-specific capture validators stay BGRA8-only. After murdavs'
+// is_native_fix_texture_dxgi_format() (pull request 3).
+bool is_native_fix_texture_dxgi_format(DXGI_FORMAT format) {
+    switch (format) {
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return true;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        return flat3d_hdr_rt::committed_eye_format() == vrmod::flat3d::hdr::kPF_A2B10G10R10;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return flat3d_hdr_rt::committed_eye_format() == vrmod::flat3d::hdr::kPF_FloatRGBA;
+    default:
+        return false;
+    }
+}
+
 bool native_fix_has_module_owned_vtable(uintptr_t object) {
     if (!is_readable_process_range(object, sizeof(uintptr_t))) {
         return false;
@@ -6280,14 +6676,11 @@ std::optional<ValidatedNativeFixTextureChain> validate_native_fix_texture_chain(
 
         const auto& hook = g_framework->get_d3d12_hook();
         const auto expected_device = hook != nullptr ? hook->get_device() : nullptr;
-        const bool bgra_compatible =
-            desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
-            desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-            desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        const bool format_compatible = is_native_fix_texture_dxgi_format(desc.Format);
         const bool render_target_capable =
             (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != D3D12_RESOURCE_FLAG_NONE;
         if (expected_device == nullptr || resource_device.Get() != expected_device ||
-            desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !bgra_compatible ||
+            desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !format_compatible ||
             !render_target_capable || desc.Width != expected_width || desc.Height != expected_height ||
             desc.MipLevels != 1 || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1)
         {
@@ -18277,6 +18670,78 @@ bool FFakeStereoRenderingHook::hook() {
     return standard_fake_stereo_hook(*vtable);
 }
 
+void FFakeStereoRenderingHook::apply_backbuffer_pixel_format_cvar(bool force) {
+    if (m_pixel_format_cvar_values == nullptr) {
+        return; // no such cvar (4.18 and older), or SW Zero Company keeps its native format
+    }
+
+    const auto value = flat3d_hdr_rt::back_buffer_cvar_value(flat3d_hdr_rt::committed_eye_format());
+
+    if (!force && m_pixel_format_cvar_written == value) {
+        return;
+    }
+
+    const bool changed = m_pixel_format_cvar_written.has_value() && *m_pixel_format_cvar_written != value;
+
+    m_pixel_format_cvar_values[0] = value;
+    m_pixel_format_cvar_values[1] = value;
+    m_pixel_format_cvar_written = value;
+
+    if (changed) {
+        spdlog::info("[Flat3D][hdr] r.DefaultBackBufferPixelFormat = {}", value);
+    }
+}
+
+void FFakeStereoRenderingHook::refresh_native_fix_capture_8bit_only() {
+    const bool dx11 = g_framework != nullptr && g_framework->is_dx11();
+    const bool dx12 = g_framework != nullptr && g_framework->is_dx12();
+
+    static const auto exe_path = utility::get_module_pathw(utility::get_executable()).value_or(L"");
+    static const bool abzu = sdk::abzu::target(exe_path);
+    static const bool finch = sdk::finch::matches_executable(exe_path);
+    static const bool hellraiser = uevr::games::is_hellraiser_executable_path(exe_path);
+
+    // Title identity only: VR::flat3d_hdr_capture_must_stay_8bit adds the live
+    // Native Stereo Fix state. The first five have their own BGRA8 capture
+    // factories (create_scene_capture, the NASCAR owned capture); the rest are
+    // created by the generic factory but published through BGRA8-only
+    // validators, so an HDR capture would never publish there.
+    const char* path = nullptr;
+
+    if (uevr::nascar::is_target()) {
+        path = "NASCAR owned capture";
+    } else if (dx11 && sdk::kh3::is_process()) {
+        path = "Kingdom Hearts III capture factory";
+    } else if (dx11 && daysgone_is_current_game()) {
+        path = "Days Gone capture factory";
+    } else if (dx11 && abzu) {
+        path = "ABZU capture factory";
+    } else if (dx11 && finch) {
+        path = "Finch capture factory";
+    } else if (dx12 && hellraiser) {
+        path = "Hellraiser capture validator";
+    } else if (dx12 && bodycam_ue554_is_current_game()) {
+        path = "Bodycam capture validator";
+    } else if (pbz_ue574_dx12_runtime()) {
+        path = "Phantom Blade Zero capture validator";
+    } else if (is_validated_ue58_slate_ui_runtime() && is_ue58_dx12_backend()) {
+        path = "UE5.8 owned capture validator";
+    }
+
+    const bool eight_bit_only = path != nullptr;
+    static bool s_logged = false;
+
+    if (m_native_fix_capture_8bit_only.exchange(eight_bit_only, std::memory_order_acq_rel) != eight_bit_only ||
+        !s_logged)
+    {
+        s_logged = true;
+
+        if (eight_bit_only) {
+            spdlog::info("[Flat3D][hdr] Native Stereo Fix capture is 8-bit only in this game ({})", path);
+        }
+    }
+}
+
 bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
     ZoneScopedN(__FUNCTION__);
     SPDLOG_INFO("Performing standard fake stereo hook");
@@ -18901,8 +19366,12 @@ bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
             // validated DX12 render setup is known to be active.
             sw_zero_company_ue56_install_nanite_hologram_guard();
         } else {
-            cvar_values[0] = 0; // 8bit RGBA, which is what VR headsets support
-            cvar_values[1] = 0;
+            // 8bit RGBA, which is what VR headsets support. Under 3D Display HDR
+            // Output the stereo target can ask for 10-bit / FP16 later
+            // (apply_backbuffer_pixel_format_cvar, from NeedReAllocateViewportRenderTarget);
+            // at install nothing is committed yet, so this is the same 8-bit write.
+            m_pixel_format_cvar_values = cvar_values;
+            apply_backbuffer_pixel_format_cvar(true);
         }
     } else {
         SPDLOG_ERROR("Failed to find backbuffer format cvar, continuing anyways...");
@@ -41213,11 +41682,25 @@ bool VRRenderTargetManager_Base::need_reallocate_view_target(const sdk::FViewpor
     const bool dimensions_changed = w != this->last_width || h != this->last_height;
     const bool texture_recreation_requested = g_hook->should_recreate_textures();
 
-    if (dimensions_changed || texture_recreation_requested) {
+    // 3D Display HDR Output: the stereo target (and the Native Stereo Fix
+    // capture) follow the decision's pixel format. Without an HDR request the
+    // wanted and committed formats are both kPF_Unknown and nothing here fires.
+    const auto wanted_eye_format = flat3d_hdr_rt::wanted_eye_format();
+    const bool eye_format_differs = wanted_eye_format != flat3d_hdr_rt::committed_eye_format();
+    const bool eye_format_reallocation = flat3d_hdr_rt::format_reallocation_due(wanted_eye_format);
+
+    if (dimensions_changed || texture_recreation_requested || eye_format_reallocation) {
         if (swgr_ue574_dx12_runtime()) { swgr_scene_snapshot.store(nullptr, std::memory_order_release); }
         SPDLOG_INFO("Reallocating view target! {} {} -> {} {}", this->last_width, this->last_height, w, h);
 
-        const auto preserved_capture = !dimensions_changed && texture_recreation_requested
+        if (eye_format_reallocation) {
+            spdlog::info("[Flat3D][hdr] Reallocating the stereo target for {}",
+                flat3d_hdr_rt::eye_format_name(wanted_eye_format));
+        }
+
+        // A capture in another format than the next stereo target is never preserved.
+        const auto preserved_capture =
+            !dimensions_changed && texture_recreation_requested && !eye_format_differs && !eye_format_reallocation
             ? get_preservable_scene_capture_for_same_size_reallocation(w, h)
             : nullptr;
 
@@ -41232,6 +41715,12 @@ bool VRRenderTargetManager_Base::need_reallocate_view_target(const sdk::FViewpor
         } else {
             this->destroy_scene_capture();
         }
+
+        // The allocation that follows is made for the decision's current
+        // format: commit it, and the matching r.DefaultBackBufferPixelFormat,
+        // before the engine reads it.
+        flat3d_hdr_rt::commit_eye_format(wanted_eye_format, eye_format_reallocation);
+        g_hook->apply_backbuffer_pixel_format_cvar();
 
         g_hook->set_should_recreate_textures(false);
         return true;
@@ -41365,6 +41854,7 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
         }
         if (!patch_descriptor(descriptor, VR::get()->get_hmd_width() * 2, VR::get()->get_hmd_height(),
                               static_cast<uint32_t>(size.x), static_cast<uint32_t>(size.y))) { reject(); return; }
+        flat3d_hdr_rt::keep_ui_descriptor_copy_8bit(descriptor, static_cast<uint32_t>(size.x), static_cast<uint32_t>(size.y));
         // Do not run an SDK ref destructor on an unvalidated callee output.
         struct TextureResult { FRHITexture2D* texture{}; } ui;
         static_assert(sizeof(TextureResult) == sizeof(FTexture2DRHIRef));
@@ -41504,10 +41994,10 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                 x = (int32_t)requested_width;
                 y = (int32_t)requested_height;
 
+                // A copy: only the UI texture takes this format (always 8-bit;
+                // 18 -> 2 as before, and FloatRGBA too under an HDR request).
                 auto* format = copied_desc.data() + i + 15;
-                if (*format == 18) {
-                    *format = 2;
-                }
+                *format = flat3d_hdr_rt::replay_formats(*format, true).ui;
 
                 patched_desc = true;
                 break;
@@ -41605,7 +42095,8 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
         if (g_hook->get_render_target_manager()->is_pre_texture_call_e8) {
             //ctx.r8 = 2; // PF_B8G8R8A8 // decided not to actually set it here, we need to double check when it's actually called
         } else if (!rtm->is_using_texture_desc) {
-            *((uint8_t*)ctx.rsp + 0x28) = 2; // PF_B8G8R8A8
+            // The scene target: PF_B8G8R8A8, or the committed HDR stereo target format.
+            *((uint8_t*)ctx.rsp + 0x28) = flat3d_hdr_rt::forced_scene_format();
         }
     }
 
@@ -41932,6 +42423,11 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
 
             int32_t old_width{};
             int32_t old_height{};
+            // The engine's own descriptor, shared with the scene target created
+            // after this hook: the UI texture takes formats.ui, the scene target
+            // formats.scene (without an HDR request both are what this site
+            // always made: 18 -> 2, never restored).
+            flat3d_hdr_rt::ReplayFormats formats{};
             for (auto i = 0; i < 0x100; ++i) {
                 auto& x = *(int32_t*)(ctx.r9 + i);
                 auto& y = *(int32_t*)(ctx.r9 + i + 4);
@@ -41950,9 +42446,10 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
 
                     uint8_t* format = (uint8_t*)(ctx.r9 + width_offset.value() + 15);
 
-                    // some games have 10 bit format
-                    if (*format == 18) {
-                        *format = 2; // PF_B8G8R8A8
+                    // some games have 10 bit format; the UI texture is always 8-bit
+                    formats = flat3d_hdr_rt::replay_formats(*format, true);
+                    if (*format != formats.ui) {
+                        *format = formats.ui;
                     }
 
                     break;
@@ -41973,6 +42470,13 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
 
                 x = old_width;
                 y = old_height;
+
+                // The scene target: what this site always left (formats.ui ==
+                // formats.scene, nothing to write) or the committed HDR format.
+                auto* const format = (uint8_t*)(ctx.r9 + *width_offset + 15);
+                if (*format != formats.scene) {
+                    *format = formats.scene;
+                }
             }
 
             if (rtm->texture_hook_ref == nullptr || rtm->texture_hook_ref->texture == nullptr) {
@@ -41981,6 +42485,12 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
             }
         } else if (rtm->is_using_texture_desc) { // extremely rare.
             SPDLOG_INFO("Calling UE4 texture desc version of texture create");
+
+            // The format field of this descriptor is not located, so the UI copy
+            // made here cannot be kept 8-bit next to an HDR scene target.
+            if (flat3d_hdr_rt::committed_eye_format() != vrmod::flat3d::hdr::kPF_Unknown) {
+                flat3d_hdr_rt::fail_eye_format("the UE4 texture-desc allocation cannot keep the UI texture 8-bit");
+            }
 
             void (*func)(
                 uintptr_t rhi,
@@ -42109,6 +42619,12 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
 
                 int32_t old_width{};
                 int32_t old_height{};
+                // The engine's own descriptor, shared with the scene target: this
+                // site never touched its format, and still does not without an
+                // HDR request (ui == scene == the engine's format). With one, the
+                // UI texture is made 8-bit and the scene target gets the
+                // committed format.
+                flat3d_hdr_rt::ReplayFormats formats{};
 
                 for (auto i = 0; i < 0x100; ++i) {
                     auto& x = *(int32_t*)(ctx.rdx + i);
@@ -42125,6 +42641,12 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
 
                         x = size.x;
                         y = size.y;
+
+                        auto* const format = (uint8_t*)(ctx.rdx + i + 15);
+                        formats = flat3d_hdr_rt::replay_formats(*format, false);
+                        if (*format != formats.ui) {
+                            *format = formats.ui;
+                        }
                         break;
                     }
                 }
@@ -42137,6 +42659,11 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
 
                     x = old_width;
                     y = old_height;
+
+                    auto* const format = (uint8_t*)(ctx.rdx + *width_offset + 15);
+                    if (*format != formats.scene) {
+                        *format = formats.scene;
+                    }
                 }
 
                 if (rtm->texture_hook_ref == nullptr || rtm->texture_hook_ref->texture == nullptr) {
@@ -42144,8 +42671,10 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                     rtm->texture_hook_ref = (FTexture2DRHIRef*)ctx.rcx;
                 }
             } else {
-                // Format
-                ctx.r9 = 2; // PF_B8G8R8A8
+                // Format of the scene target (the original call): PF_B8G8R8A8,
+                // or the committed HDR stereo target format. The UI texture
+                // below is created with PF_B8G8R8A8 either way.
+                ctx.r9 = flat3d_hdr_rt::forced_scene_format();
 
                 void (*func)(
                     FTexture2DRHIRef* out,
@@ -42168,7 +42697,10 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                     stack_args[7], stack_args[8], stack_args[9]);
             }
         } else {
-            ctx.r8 = 2; // PF_B8G8R8A8
+            // Format of the scene target (the original call): PF_B8G8R8A8, or the
+            // committed HDR stereo target format. The UI texture below is created
+            // with PF_B8G8R8A8 either way.
+            ctx.r8 = flat3d_hdr_rt::forced_scene_format();
 
             std::optional<int> previous_stack_found_index{};
             std::optional<int> previous_stack_repeating_index{};
@@ -42497,6 +43029,8 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
 
     if (texture != nullptr) {
         rtm->render_target = texture;
+        // Under an HDR request: did the engine make it in the committed format?
+        flat3d_hdr_rt::note_scene_target(texture, "engine allocation");
     }
 
     bool dedicated_ui_promoted = false;
@@ -42655,13 +43189,10 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
             texture->GetDevice(&resource_device);
             const auto& hook = g_framework->get_d3d11_hook();
             const auto expected_device = hook != nullptr ? hook->get_device() : nullptr;
-            const bool bgra_compatible =
-                desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
-                desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-                desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+            const bool format_compatible = is_native_fix_texture_dxgi_format(desc.Format);
             resource_valid =
                 expected_device != nullptr && resource_device.Get() == expected_device &&
-                bgra_compatible && desc.Width == expected_width && desc.Height == expected_height &&
+                format_compatible && desc.Width == expected_width && desc.Height == expected_height &&
                 desc.MipLevels == 1 && desc.ArraySize == 1 && desc.SampleDesc.Count == 1;
             if (!resource_valid && sdk::kh3::is_process()) {
                 static std::atomic_uint32_t rejected_descriptors{};
@@ -42685,13 +43216,10 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
             texture->GetDevice(IID_PPV_ARGS(&resource_device));
             const auto& hook = g_framework->get_d3d12_hook();
             const auto expected_device = hook != nullptr ? hook->get_device() : nullptr;
-            const bool bgra_compatible =
-                desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
-                desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-                desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+            const bool format_compatible = is_native_fix_texture_dxgi_format(desc.Format);
             resource_valid =
                 expected_device != nullptr && resource_device.Get() == expected_device &&
-                desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && bgra_compatible &&
+                desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && format_compatible &&
                 desc.Width == expected_width && desc.Height == expected_height &&
                 desc.MipLevels == 1 && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1;
             seen = {static_cast<uint32_t>(desc.Format), desc.Width, desc.Height, desc.MipLevels, desc.DepthOrArraySize,
@@ -42793,13 +43321,10 @@ VRRenderTargetManager_Base::get_preservable_scene_capture_for_same_size_realloca
     const auto& hook = g_framework->get_d3d12_hook();
     const auto expected_device = hook != nullptr ? hook->get_device() : nullptr;
     const auto desc = texture->GetDesc();
-    const bool bgra_compatible =
-        desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
-        desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-        desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    const bool format_compatible = is_native_fix_texture_dxgi_format(desc.Format);
 
     if (expected_device == nullptr || resource_device.Get() != expected_device ||
-        desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !bgra_compatible ||
+        desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !format_compatible ||
         desc.Width != width || desc.Height != height ||
         desc.MipLevels != 1 || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1)
     {
@@ -45226,11 +45751,18 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
     } else if (sdk::kh3::is_process() && g_framework->is_dx11() && VR::get()->is_native_stereo_fix_enabled()) {
         tgt_raw = create_kh3_native_capture_target(ugs, world, target_width, target_height);
     } else if (kismet_rendering != nullptr) {
+        // RTF_RGBA8, or under a committed HDR stereo target the format holding
+        // the same encoding (the right eye is copied next to the left one).
+        const auto capture_format = flat3d_hdr_rt::capture_render_target_format();
+        if (capture_format != 2) {
+            spdlog::info("[Flat3D][hdr] Native Stereo Fix capture format {} for a {} stereo target",
+                capture_format, flat3d_hdr_rt::eye_format_name(flat3d_hdr_rt::committed_eye_format()));
+        }
         tgt_raw = kismet_rendering->create_render_target_2d(
             world,
             target_width,
             target_height,
-            2,
+            capture_format,
             clear_color,
             false);
     } else {
@@ -46152,6 +46684,10 @@ void VRRenderTargetManager_Base::ktjl_create_texture_hook(uint32_t width, uint32
     call(size.x, size.y, 2, reinterpret_cast<FTexture2DRHIRef*>(&rtm->ktjl_ui_output),
         reinterpret_cast<FTexture2DRHIRef*>(&rtm->ktjl_ui_shader_output));
     call(width, height, 2, out_rt, out_srv);
+    // This validated allocator makes the scene target B8G8R8A8 by contract.
+    if (flat3d_hdr_rt::committed_eye_format() != vrmod::flat3d::hdr::kPF_Unknown) {
+        flat3d_hdr_rt::fail_eye_format("the KTJL scene allocator is 8-bit only");
+    }
     const bool valid_ui = ktjl_valid_texture(rtm->ktjl_ui_output, size.x, size.y, "UI");
     const bool valid_scene = ktjl_valid_texture(out_rt->texture, width, height, "scene");
     if (!valid_ui || !valid_scene || rtm->ktjl_ui_output == out_rt->texture) {
@@ -46251,6 +46787,8 @@ void VRRenderTargetManager_Base::halloween_texture_completed(safetyhook::Context
     });
     rtm->render_target = texture;
     rtm->halloween_scene_owner = std::move(owner);
+    // Engine-owned allocation: under an HDR request, check the format it made.
+    flat3d_hdr_rt::note_scene_target_format(desc.Format, "Halloween engine allocation");
     VR::get()->reinitialize_renderer();
     SPDLOG_INFO("[Halloween][UE5.7][RT] Published completed engine scene texture {:x} native={:x} {}x{} format={}",
         target, *native, desc.Width, desc.Height, static_cast<uint32_t>(desc.Format));

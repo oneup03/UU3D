@@ -813,6 +813,22 @@ public:
         return m_pixel_format_cvar_found;
     }
 
+    // 3D Display HDR Output (vrmod::flat3d::hdr): r.DefaultBackBufferPixelFormat
+    // follows the stereo target format committed for the next allocation
+    // (8-bit unless an HDR target is requested). Called at hook install (force:
+    // the one 8-bit write the hook always made) and from
+    // NeedReAllocateViewportRenderTarget on the game thread, right before the
+    // engine allocates; writes only when the wanted value changes.
+    void apply_backbuffer_pixel_format_cvar(bool force = false);
+
+    // Native Stereo Fix capture paths whose target factory or capture validator
+    // is BGRA8-only (VR::flat3d_hdr_capture_must_stay_8bit). Refreshed on the
+    // game thread (VR::flat3d_hdr_poll_engine), read from the present thread.
+    void refresh_native_fix_capture_8bit_only();
+    bool native_fix_capture_is_8bit_only() const {
+        return m_native_fix_capture_8bit_only.load(std::memory_order_acquire);
+    }
+
     void attempt_hooking();
     void attempt_hook_game_engine_tick(uintptr_t return_address = 0);
     void attempt_hook_slate_thread(uintptr_t return_address = 0, bool alternate = false);
@@ -1939,6 +1955,13 @@ private:
     bool m_special_detected_5_54{false};
     bool m_manually_constructed{false};
     bool m_pixel_format_cvar_found{false};
+    // r.DefaultBackBufferPixelFormat's two shadowed values (game / render
+    // thread). Null when the cvar does not exist (4.18) or SW Zero Company keeps
+    // its native format: then it is never written.
+    int32_t* m_pixel_format_cvar_values{nullptr};
+    std::optional<int32_t> m_pixel_format_cvar_written{};
+    // Fail closed until the game thread has looked at the title.
+    std::atomic_bool m_native_fix_capture_8bit_only{true};
     bool m_injected_stereo_at_runtime{false};
     bool m_has_double_precision{false}; // for the projection matrix... AND the view offset... IS UE5 DOING THIS NOW???
     bool m_fixed_localplayer_view_count{false};
