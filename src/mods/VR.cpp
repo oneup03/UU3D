@@ -2114,6 +2114,8 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     m_cvar_manager->on_pre_engine_tick(engine, delta);
     // Flat3D per-eye frame generation armed: keep the game's own off (no-op otherwise).
     flat3d_framegen_neutralise_game_framegen();
+    // Flat3D depth-adaptive HUD under Synchronized Sequential: camera motion per tick.
+    sample_flat3d_camera_per_tick();
     m_last_engine_tick = std::chrono::steady_clock::now();
 
     if (!get_runtime()->loaded || !is_hmd_active()) {

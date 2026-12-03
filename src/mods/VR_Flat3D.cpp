@@ -2351,6 +2351,54 @@ void VR::sample_flat3d_camera_and_publish_anchors() {
         setup_flat3d_marker_hooks();
     }
 
+    // The per-draw camera sample, unless the engine-tick sampler has it
+    // (Synchronized Sequential, see sample_flat3d_camera_per_tick).
+    if (std::chrono::steady_clock::now() - m_flat3d_cam_tick_sampled < std::chrono::milliseconds(250)) {
+        return;
+    }
+
+    sample_flat3d_camera_motion();
+}
+
+// Synchronized Sequential: the camera has to be sampled once per ENGINE TICK,
+// not once per drawn frame.
+//
+// The classifier asks whether the HUD moved between two presents the way the
+// camera rotation between them predicts (hud_flow_du / dv). A world marker
+// that tracks the prediction is latched as world and takes scene depth; one
+// that does not is left at the flat HUD depth. The per-draw sample below is
+// keyed by the engine frame number, which the pair's forced second draw keeps
+// (Hogwarts), so under Synchronized Sequential it spans a whole PAIR - while
+// with the Skip Draw method the world ticks, and Slate repaints the HUD, on
+// BOTH presents of the pair. The prediction was then twice the HUD's real step
+// on every present: a small marker never matched it during a camera pan, fell
+// back to the flat HUD depth, and was re-latched whenever a step happened to
+// line up - the marker jumping between two depths that only this method showed.
+// (Titles whose forced draw advances the frame number sampled on both draws
+// instead: zero motion after the forced one, a pair's worth after the other.)
+//
+// Sampled from the pre-tick callback, so each sample is exactly one executed
+// world tick: Skip Draw gives one per present, Skip Tick one per pair (its
+// skipped tick never reaches the callback, and its HUD does not move then).
+void VR::sample_flat3d_camera_per_tick() {
+    if (!is_using_flat3d() || !is_using_synchronized_afr() || m_flat3d_hud_depth_mode->value() == 0) {
+        return;
+    }
+
+    if (auto* runtime = get_runtime(); runtime == nullptr || !runtime->loaded || !is_hmd_active()) {
+        return;
+    }
+
+    m_flat3d_cam_tick_sampled = std::chrono::steady_clock::now();
+    sample_flat3d_camera_motion();
+}
+
+void VR::sample_flat3d_camera_motion() {
+    auto flat3d = get_flat3d_runtime();
+    if (flat3d == nullptr) {
+        return;
+    }
+
     const auto engine = sdk::UEngine::get();
     if (engine == nullptr) {
         return;
