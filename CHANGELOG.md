@@ -30,13 +30,16 @@ bases depending on which branch produced them.
   - It needs a working depth source. Motion comes from the game's DLSS inputs
     or its velocity buffer when available (Alternating and Synchronized
     Sequential need the Ghosting Fix active for that), otherwise from camera
-    motion alone. The status lines under the checkbox show which is used.
+    motion alone.
   - Under *Native Stereo Fix* the game only produces motion vectors for the
     left eye. Moving objects in the right eye use the left eye's vectors,
     matched up through depth, so both eyes interpolate them the same way.
-  - The status lines also show the video memory in use against the budget
-    Windows gives the game, and turn into a warning when the game is over it
-    (that causes stutter; lower the texture quality or the resolution).
+  - One status line under the checkbox shows whether it is generating and
+    how many pairs were generated and real in the last 5 seconds, or why it
+    is off. Hover it for the depth source, the motion source and the memory
+    in use. A warning appears below it when the game is over the video memory
+    budget Windows gives it (that causes stutter; lower the texture quality
+    or the resolution).
   - The game's own DLSS Frame Generation or FSR Frame Interpolation is
     switched off while UU3D's is on.
   - *VSync Override* keeps its meaning. *No-Tear Fast* still works for
