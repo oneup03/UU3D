@@ -5565,6 +5565,8 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     m_cvar_manager->on_pre_engine_tick(engine, delta);
     // Flat3D per-eye frame generation armed: keep the game's own off (no-op otherwise).
     flat3d_framegen_neutralise_game_framegen();
+    // Flat3D depth-adaptive HUD under Synchronized Sequential: camera motion per tick.
+    sample_flat3d_camera_per_tick();
     if (!hitch_diagnostics_enabled) {
         if (m_hitch_diagnostics_enabled_last_frame) {
             stop_hitch_snapshot_writer();

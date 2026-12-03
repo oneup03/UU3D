@@ -1556,6 +1556,14 @@ private:
     // Samples the camera position/forward and publishes the HUD marker
     // anchors collected this frame. Game thread only.
     void sample_flat3d_camera_and_publish_anchors();
+    // The camera read and the per-sample motion (cam_dyaw / cam_dpitch /
+    // cam_dtrans_lat) behind the depth-adaptive HUD's world/static
+    // classification. Game thread only.
+    void sample_flat3d_camera_motion();
+    // Synchronized Sequential: one camera sample per executed engine tick
+    // (pre-tick callback) instead of one per drawn frame.
+    void sample_flat3d_camera_per_tick();
+    std::chrono::steady_clock::time_point m_flat3d_cam_tick_sampled{}; // game thread
     // Installs the ProjectWorldLocationToScreen / ProjectWorldToScreen
     // UFunction hooks that feed the world-marker HUD mode. Idempotent.
     void setup_flat3d_marker_hooks();
