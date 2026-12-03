@@ -1605,6 +1605,13 @@ void Flat3DCompositorD3D12::hudprobe_copy(ID3D12GraphicsCommandList* cmd, uint32
     m_hudprobe_inv_conv[slot] = params.hud_inv_conv_uu;
     m_hudprobe_flat_px[slot] = params.ui_shift_px;
     m_hudprobe_cross_px[slot] = params.crosshair_shift_px;
+    m_hudprobe_map[slot][0] = params.ui_crop_x;
+    m_hudprobe_map[slot][1] = params.ui_crop_y;
+    m_hudprobe_map[slot][2] = params.ui_org_x;
+    m_hudprobe_map[slot][3] = params.ui_org_y;
+    m_hudprobe_map[slot][4] = params.ui_scale;
+    m_hudprobe_map[slot][5] = params.crosshair_region_center_y;
+    m_hudprobe_map[slot][6] = params.crosshair_mode == 1 ? params.crosshair_region_radius : 0.0f;
 }
 
 void Flat3DCompositorD3D12::hudprobe_harvest(uint32_t slot) {
@@ -1646,6 +1653,22 @@ void Flat3DCompositorD3D12::hudprobe_harvest(uint32_t slot) {
                      trace_why == 1 ? "carry-jump" : "periodic",
                      m_hudprobe_inv_conv[slot] > 0.0f ? 1.0f / m_hudprobe_inv_conv[slot] : 0.0f, m_hudprobe_flat_px[slot],
                      m_hudprobe_cross_px[slot], text);
+        // The world tiles of the newest present, as the eye pixel their centre is
+        // drawn at before any depth shift (the same un-crop the pre-pass makes),
+        // and the crosshair region they may overlap.
+        HudTileProbe::Tile tiles[32]{};
+        const uint32_t tile_n = m_hudprobe.last_tiles(tiles, 32);
+        const float* map = m_hudprobe_map[slot];
+        std::string tile_text{};
+        for (uint32_t i = 0; i < tile_n; ++i) {
+            const float u = ((tiles[i].x + 0.5f) / (float)kHudMaskW - map[2]) / std::max(map[0], 1e-3f);
+            const float v = ((tiles[i].y + 0.5f) / (float)kHudMaskH - map[3]) / std::max(map[1], 1e-3f);
+            tile_text += fmt::format(" | {:.0f},{:.0f} m{:.2f} z{:.0f}", u * (float)m_eye_w, v * (float)m_eye_h, tiles[i].mask,
+                                     tiles[i].invz > 0.0f ? 1.0f / tiles[i].invz : 0.0f);
+        }
+        spdlog::info("[Flat3D][hud-tiles] eye={}x{} ui_scale={:.3f} crosshair=({:.0f},{:.0f}) r={:.0f}px tiles={}{}", m_eye_w,
+                     m_eye_h, map[4], 0.5f * (float)m_eye_w, map[5] * (float)m_eye_h, map[6] * (float)m_eye_w, tile_n,
+                     tile_text);
         m_hudtrace_logged = std::chrono::steady_clock::now();
     } else if (std::chrono::steady_clock::now() - m_hudtrace_logged >= std::chrono::seconds(10)) {
         m_hudtrace_logged = std::chrono::steady_clock::now();

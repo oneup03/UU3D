@@ -907,7 +907,7 @@ struct HudTileProbe {
                     }
                 }
 
-                m_prev_world[i] = world ? 1 : 0;
+                m_prev_world[i] = world ? (mrow[x * 4 + 0] != 0 ? mrow[x * 4 + 0] : (uint8_t)1) : (uint8_t)0;
                 m_prev_invz[i] = invz;
             }
         }
@@ -950,6 +950,27 @@ struct HudTileProbe {
             m_trace_countdown = kTraceAfter;
             m_trace_why = 1;
         }
+    }
+
+    // The world tiles of the latest present: tile x / y, mask (0..1), inv-z.
+    struct Tile {
+        uint8_t x{0};
+        uint8_t y{0};
+        float mask{0.0f};
+        float invz{0.0f};
+    };
+    uint32_t last_tiles(Tile* out, uint32_t max) const {
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < kTiles && n < max; ++i) {
+            if (m_prev_world[i] != 0) {
+                out[n].x = (uint8_t)(i % kHudMaskW);
+                out[n].y = (uint8_t)(i / kHudMaskW);
+                out[n].mask = m_prev_world[i] / 255.0f;
+                out[n].invz = m_prev_invz[i];
+                ++n;
+            }
+        }
+        return n;
     }
 
     // Ask for a trace of the next presents whatever happens in them (the
