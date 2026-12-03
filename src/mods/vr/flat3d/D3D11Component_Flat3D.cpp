@@ -8,6 +8,9 @@
 #include <string>
 #include <thread>
 
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
 #include <utility/Logging.hpp>
 #include <utility/String.hpp>
 
@@ -19,6 +22,116 @@
 #include "Flat3DDxgiFormat.hpp"
 
 namespace vrmod {
+namespace {
+// Force HDR On, UE4 on D3D11 (flat3d::hdr::D3D11Route): the color space UU3D
+// sets on the game's own swap chain (flat3d::hdr::ChainColorSpace). Present
+// thread, every present, before anything can return early - so it is put back
+// even while there is no stereo target. HDR10 only on a 10-bit flip-model chain
+// whose CheckColorSpaceSupport says it can present it, again on new buffers or
+// a new chain; SDR put back only on the swap chain UU3D set HDR10 on. Under
+// every other policy and API nothing is ever asked for, and this calls nothing.
+// buffers_reset: on_reset (ResizeBuffers) dropped the backbuffer since the last
+// present. Returns whether UU3D's HDR10 is set on the chain this present writes.
+bool flat3d_route_color_space(VR* vr, IDXGISwapChain* swapchain, ID3D11Texture2D* backbuffer, bool buffers_reset) {
+    namespace hdr = flat3d::hdr;
+    static hdr::ChainColorSpace s_cs{};
+    static uint32_t s_buffers_generation{0};
+
+    if (buffers_reset) {
+        ++s_buffers_generation;
+    }
+
+    const auto request = vr->flat3d_hdr_d3d11_request();
+    const bool want_pq = hdr::chain_request_wants_pq(request);
+
+    // Nothing asked for and nothing of ours on the chain: no call at all.
+    if (!want_pq && !s_cs.set_on_chain() && !s_cs.unsupported()) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC bb{};
+    backbuffer->GetDesc(&bb);
+
+    hdr::ChainKey key{};
+    key.swapchain = reinterpret_cast<uintptr_t>(swapchain);
+    key.buffer = reinterpret_cast<uintptr_t>(backbuffer);
+    key.format = (uint32_t)bb.Format;
+    key.width = bb.Width;
+    key.height = bb.Height;
+    key.buffers_generation = s_buffers_generation;
+
+    bool pq_possible = false;
+    uint32_t swap_effect = 0;
+
+    if (want_pq && flat3d::backbuffer_kind_of(bb.Format) == hdr::BackBufferKind::TenBit) {
+        DXGI_SWAP_CHAIN_DESC sd{};
+        if (SUCCEEDED(swapchain->GetDesc(&sd))) {
+            swap_effect = (uint32_t)sd.SwapEffect;
+            pq_possible = hdr::is_flip_model_swap_effect(swap_effect);
+        }
+    }
+
+    switch (s_cs.step(key, pq_possible, want_pq, hdr::chain_request_rearm(request))) {
+    case hdr::ChainAction::SetPQ: {
+        Microsoft::WRL::ComPtr<IDXGISwapChain3> sc3{};
+        UINT support = 0;
+        HRESULT hr = swapchain->QueryInterface(IID_PPV_ARGS(&sc3));
+
+        if (SUCCEEDED(hr)) {
+            hr = sc3->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &support);
+        }
+
+        const bool can = SUCCEEDED(hr) && (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0;
+
+        if (can) {
+            hr = sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        }
+
+        const bool ok = can && SUCCEEDED(hr);
+        s_cs.on_set_pq(ok);
+
+        if (ok) {
+            spdlog::info("[Flat3D][hdr] Force HDR On (DX11): HDR10 color space set on the game's swap chain ({}x{}, "
+                         "DXGI {}, swap effect {})",
+                         bb.Width, bb.Height, (uint32_t)bb.Format, swap_effect);
+        } else {
+            spdlog::warn("[Flat3D][hdr] Force HDR On (DX11): the game's swap chain cannot present HDR10 ({}x{}, DXGI "
+                         "{}, swap effect {}; CheckColorSpaceSupport {:#x}, hr {:#x}) - staying SDR",
+                         bb.Width, bb.Height, (uint32_t)bb.Format, swap_effect, (uint32_t)support, (uint32_t)hr);
+        }
+        break;
+    }
+
+    case hdr::ChainAction::SetSDR: {
+        Microsoft::WRL::ComPtr<IDXGISwapChain3> sc3{};
+        HRESULT hr = swapchain->QueryInterface(IID_PPV_ARGS(&sc3));
+
+        if (SUCCEEDED(hr)) {
+            hr = sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        }
+
+        s_cs.on_set_sdr();
+
+        if (SUCCEEDED(hr)) {
+            spdlog::info("[Flat3D][hdr] Force HDR On (DX11): SDR color space put back on the game's swap chain ({}x{}, "
+                         "DXGI {})",
+                         bb.Width, bb.Height, (uint32_t)bb.Format);
+        } else {
+            spdlog::warn("[Flat3D][hdr] Force HDR On (DX11): could not put the SDR color space back (hr {:#x})",
+                         (uint32_t)hr);
+        }
+        break;
+    }
+
+    default:
+        break;
+    }
+
+    vr->set_flat3d_hdr_d3d11_report(hdr::pack_chain_report(s_cs.pq(), s_cs.unsupported()));
+    return s_cs.pq();
+}
+} // namespace
+
 vr::EVRCompositorError D3D11Component::on_frame_flat3d(VR* vr) {
     auto& hook = g_framework->get_d3d11_hook();
 
@@ -41,6 +154,14 @@ vr::EVRCompositorError D3D11Component::on_frame_flat3d(VR* vr) {
         SPDLOG_ERROR_EVERY_N_SEC(1, "[Flat3D] Failed to get real backbuffer");
         return vr::VRCompositorError_None;
     }
+
+    // Force HDR On, UE4 on D3D11: the HDR10 color space UU3D sets on this swap
+    // chain (or puts back). on_reset (ResizeBuffers) drops m_backbuffer; the
+    // RTV block below takes the new one.
+    static bool s_had_backbuffer = false;
+    const bool buffers_reset = s_had_backbuffer && m_backbuffer == nullptr;
+    s_had_backbuffer = m_backbuffer != nullptr;
+    const bool route_chain_pq = flat3d_route_color_space(vr, swapchain, real_backbuffer.Get(), buffers_reset);
 
     // The engine's double-wide stereo render target (both eyes, 2W x H).
     // Extreme compatibility mode suppresses it: the game renders ONE
@@ -89,14 +210,16 @@ vr::EVRCompositorError D3D11Component::on_frame_flat3d(VR* vr) {
         }
     }
 
-    // The eye and output encodings (Flat3DHdr.hpp). D3D11 tracks no
-    // SetColorSpace1, so a 10-bit backbuffer is PQ only through the engine's
-    // own report (FP16 is scRGB regardless); the eyes carry the engine's
-    // encoding.
+    // The eye and output encodings (Flat3DHdr.hpp). D3D11 tracks no game
+    // SetColorSpace1, so a 10-bit backbuffer is PQ through the engine's own
+    // report or the HDR10 color space UU3D itself set (Force HDR On's D3D11
+    // route; FP16 is scRGB regardless); the eyes carry the engine's encoding -
+    // under that route, what the tonemapper device UU3D set encodes.
     const auto engine_hdr = vr->flat3d_engine_hdr();
     const auto output_enc =
-        flat3d::hdr::output_encoding(flat3d::backbuffer_kind_of(bb_desc.Format), false, engine_hdr);
-    const auto eye_enc = flat3d::hdr::eye_encoding(engine_hdr, extreme, output_enc);
+        flat3d::hdr::output_encoding(flat3d::backbuffer_kind_of(bb_desc.Format), route_chain_pq, engine_hdr);
+    const auto eye_enc =
+        flat3d::hdr::eye_encoding(engine_hdr, extreme, output_enc, vr->flat3d_hdr_d3d11_tonemapper());
 
     if (!m_flat3d_compositor.setup(device, src_eye_w, dw_desc.Height, dw_desc.Format, bb_desc.Format, eye_enc,
                                    output_enc, g_framework->get_window())) {

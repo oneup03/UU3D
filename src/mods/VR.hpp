@@ -915,8 +915,23 @@ public:
     // Titles whose stereo capture target must stay BGRA8 (their capture paths
     // have BGRA8-only validators or copies). VR_Flat3D.cpp.
     bool flat3d_hdr_capture_must_stay_8bit() const;
+    // Force HDR On, UE4 on D3D11 (hdr::D3D11Route, driven in update_flat3d_params;
+    // the D3D11 present path does the swap chain part, hdr::ChainColorSpace):
+    // what the present path is asked for (hdr::pack_chain_request), what it found
+    // (hdr::pack_chain_report), and whether the tonemapper's device is UU3D's
+    // (hdr::D3D11Route::tonemapper_ours: the eyes carry what the device encodes).
+    uint32_t flat3d_hdr_d3d11_request() const {
+        return m_flat3d_hdr_d3d11_request.load(std::memory_order_acquire);
+    }
+    void set_flat3d_hdr_d3d11_report(uint8_t report) {
+        m_flat3d_hdr_d3d11_report.store(report, std::memory_order_release);
+    }
+    bool flat3d_hdr_d3d11_tonemapper() const {
+        return m_flat3d_hdr_d3d11_tonemapper.load(std::memory_order_acquire);
+    }
     // Game thread (on_pre_engine_tick): read the engine's HDR cvars into
-    // m_flat3d_engine_hdr, at most once a second, while 3D Display is the runtime.
+    // m_flat3d_engine_hdr, at most once a second (at once after the D3D11 route
+    // wrote one, m_flat3d_hdr_poll_now), while 3D Display is the runtime.
     void flat3d_hdr_poll_engine();
     // Game thread, from the poll: Force HDR On's "Use Windows HDR Calibration"
     // hand-over (the cvars' current values: UE5.1+ MaxLuminance /
@@ -1904,7 +1919,8 @@ private:
     // switch its HDR output off (the behaviour before this option); Follow the
     // Game passes the game's own HDR through where the output can carry it;
     // Force HDR On also switches Unreal's HDR output on where the game left it
-    // off (D3D12, and UE5 on D3D11).
+    // off (D3D12, and UE5 on D3D11; UE4 on D3D11 through UU3D's own route,
+    // hdr::D3D11Route).
     static const inline std::vector<std::string> s_flat3d_hdr_output_names{
         "Force SDR",
         "Follow the Game",
@@ -1924,6 +1940,13 @@ private:
     // Force HDR On: UU3D switched the engine's HDR on and has not given it back
     // (hdr::ForcedState::active, published by the present thread).
     std::atomic<bool> m_flat3d_hdr_forced_on{false};
+    // Force HDR On, UE4 on D3D11 (flat3d_hdr_d3d11_request and its neighbours).
+    std::atomic<uint32_t> m_flat3d_hdr_d3d11_request{0};
+    std::atomic<uint8_t> m_flat3d_hdr_d3d11_report{0};
+    std::atomic<bool> m_flat3d_hdr_d3d11_tonemapper{false};
+    // Set by the D3D11 route's console variable writes (game thread): the next
+    // engine poll runs at once, so the eye encoding follows within a tick.
+    std::atomic<bool> m_flat3d_hdr_poll_now{false};
     // Force HDR On: hand the display's (Windows HDR Calibration) range to the
     // engine while UU3D holds its HDR on - UE5.1+ r.HDR.Display.MaxLuminance /
     // MinLuminanceLog10, UE4 the 1000 / 2000 nit output device. A game's own

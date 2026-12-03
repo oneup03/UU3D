@@ -197,7 +197,10 @@ off starts on *Follow the Game*. *Force HDR On (experimental)* also switches
 Unreal's own HDR output on in a game that has it off or has no HDR option (DX12,
 or DX11 in UE5; Windows HDR must be on for the display). It gives up after three
 tries if the game stays SDR, and switching to another option hands the game its
-HDR setting back. **Use Windows HDR Calibration** (on by default) gives the
+HDR setting back. On DX11 in UE4, where the engine's own switch only works in
+exclusive fullscreen, UU3D sets up HDR10 itself (even more experimental): this
+needs a flip-model swap chain and a game that recreates it in 10 bits, and the
+line under the setting says so when either is missing. **Use Windows HDR Calibration** (on by default) gives the
 engine the display's calibrated peak and black level (UE4: the nearer of its
 1000 and 2000 nit tone curves).
 
