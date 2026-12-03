@@ -14,6 +14,7 @@
 #include "vr/D3D11Component.hpp"
 #include "vr/D3D12Component.hpp"
 #include "vr/OverlayComponent.hpp"
+#include "vr/flat3d/Flat3DHdr.hpp"
 
 #include "vr/FFakeStereoRenderingHook.hpp"
 #include "vr/RenderTargetPoolHook.hpp"
@@ -458,6 +459,14 @@ public:
     // Queues a 3D screenshot of the next composited stereo frame (Ctrl+F12 /
     // the menu-header button drawn by Framework).
     void request_flat3d_screenshot();
+    // Debug: save the two eyes as the compositor ingests them (before overlays,
+    // in their own format) plus the Native Stereo Fix capture, as DDS files
+    // (3D Display > Advanced > Save Raw Eye Textures). The components take the
+    // request on their next present.
+    void request_flat3d_raw_eye_dump() { m_flat3d_raw_eye_dump_requested.store(true, std::memory_order_release); }
+    bool take_flat3d_raw_eye_dump_request() {
+        return m_flat3d_raw_eye_dump_requested.exchange(false, std::memory_order_acq_rel);
+    }
     // Steps the Convergence slider to the next entry of Flat3D_ConvergenceCycleValues.
     void cycle_flat3d_convergence();
 
@@ -867,6 +876,40 @@ public:
         return (int32_t)m_flat3d_output_mode->value();
     }
 
+    // --- HDR Output (vrmod::flat3d::hdr, Flat3DHdr.hpp; VR_Flat3D.cpp) ---------
+    // The option (Flat3D_HDROutput). The old Flat3D_ForceSDR toggle only feeds
+    // the one-time config migration (migrate_flat3d_hdr_output).
+    vrmod::flat3d::hdr::Policy flat3d_hdr_policy() const {
+        return vrmod::flat3d::hdr::policy_from_value(m_flat3d_hdr_output->value());
+    }
+    // What the engine outputs, from its console variables (game thread, about
+    // once a second while 3D Display is the runtime; flat3d_hdr_poll_engine).
+    vrmod::flat3d::hdr::EngineHdr flat3d_engine_hdr() const {
+        return vrmod::flat3d::hdr::unpack_engine_hdr(m_flat3d_engine_hdr.load(std::memory_order_acquire));
+    }
+    // The current decision: the encoding the eyes carry, the stereo target /
+    // back buffer formats to request, whether the engine's HDR is switched off.
+    // Re-decided every present in update_flat3d_params; until the first one,
+    // the default (8-bit SDR, nothing forced) - what the stereo hook always did.
+    vrmod::flat3d::hdr::Decision flat3d_hdr_decision() const {
+        return m_flat3d_hdr_decision.load(std::memory_order_acquire);
+    }
+    // Set by the render target hooks when the HDR stereo target could not be
+    // created (or came back in another format); the decision then falls back
+    // to SDR and switches the engine's HDR off.
+    void set_flat3d_hdr_eye_format_failed(bool failed) {
+        m_flat3d_hdr_eye_format_failed.store(failed, std::memory_order_release);
+    }
+    bool flat3d_hdr_eye_format_failed() const {
+        return m_flat3d_hdr_eye_format_failed.load(std::memory_order_acquire);
+    }
+    // Titles whose stereo capture target must stay BGRA8 (their capture paths
+    // have BGRA8-only validators or copies). VR_Flat3D.cpp.
+    bool flat3d_hdr_capture_must_stay_8bit() const;
+    // Game thread (on_pre_engine_tick): read the engine's HDR cvars into
+    // m_flat3d_engine_hdr, at most once a second, while 3D Display is the runtime.
+    void flat3d_hdr_poll_engine();
+
     // The 3D output always holds on the PRIMARY display (3D users keep the 3D
     // panel primary); this makes the native-output hold deterministic.
     bool flat3d_output_on_primary() const {
@@ -1184,6 +1227,8 @@ private:
     void update_flat3d_params(); // per-frame effective separation/convergence
     // One-shot config conversion from the pre-clip-space Depth/ReferenceFOV knobs.
     void migrate_flat3d_separation(const utility::Config& cfg, bool set_defaults);
+    // A config without Flat3D_HDROutput takes its policy from Flat3D_ForceSDR. VR_Flat3D.cpp.
+    void migrate_flat3d_hdr_output(const utility::Config& cfg, bool set_defaults);
     void update_flat3d_ensure_windowed(); // Katanga: force the game into a normal window
     // Samples the game camera's live FoV (deg, horizontal) via
     // APlayerCameraManager::GetFOVAngle. Game thread only (ProcessEvent);
@@ -1840,9 +1885,26 @@ private:
     // windows, DLSS evaluates).
     std::atomic<uint8_t> m_fg_nsf_left_depth{0};
     std::atomic<uint32_t> m_fg_nsf_windows{0};
-    // HDR swapchains (PQ/scRGB) wash out the SDR-defined 3D output modes and
-    // color correction — ask the engine to switch HDR output off while on.
+    // HDR Output (vrmod::flat3d::hdr::Policy). Force SDR asks the engine to
+    // switch its HDR output off (the behaviour before this option); Follow the
+    // Game passes the game's own HDR through where the output can carry it.
+    // Force HDR On (Policy::ForceOn) is not offered until it is implemented.
+    static const inline std::vector<std::string> s_flat3d_hdr_output_names{
+        "Force SDR",
+        "Follow the Game",
+    };
+    const ModCombo::Ptr m_flat3d_hdr_output{ ModCombo::create(generate_name("Flat3D_HDROutput"), s_flat3d_hdr_output_names, 0) };
+    // The option before HDR Output. Not drawn; still loaded and saved so a config
+    // from before the combo migrates (migrate_flat3d_hdr_output) and an older
+    // build reading a newer config keeps the user's choice (the menu mirrors the
+    // combo into it).
     const ModToggle::Ptr m_flat3d_force_sdr{ ModToggle::create(generate_name("Flat3D_ForceSDR"), true) };
+    // hdr::pack(EngineHdr), written by the game-thread poll (0 = not known).
+    std::atomic<uint64_t> m_flat3d_engine_hdr{0};
+    std::atomic<vrmod::flat3d::hdr::Decision> m_flat3d_hdr_decision{vrmod::flat3d::hdr::Decision{}};
+    static_assert(std::atomic<vrmod::flat3d::hdr::Decision>::is_always_lock_free);
+    std::atomic<bool> m_flat3d_hdr_eye_format_failed{false};
+    std::atomic<bool> m_flat3d_raw_eye_dump_requested{false};
     // Native output holds the game window borderless at the display's native
     // rect. Some engines re-apply their own window rect between our polls
     // (Hellblade 2 reshapes back to the in-game resolution ~40ms after every
@@ -2105,6 +2167,7 @@ public:
             *m_flat3d_framegen_debug_view,
             *m_flat3d_framegen_probe,
             *m_flat3d_framegen_nsf_left_probe,
+            *m_flat3d_hdr_output,
             *m_flat3d_force_sdr,
             *m_flat3d_window_hold,
             *m_flat3d_keep_saved_video_settings,

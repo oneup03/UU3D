@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
 #include <d3dcompiler.h>
@@ -17,6 +18,7 @@
 #include <../../directxtk12-src/Inc/ScreenGrab.h>
 
 #include <spdlog/spdlog.h>
+#include <utility/String.hpp>
 
 #include "Flat3DCompositorD3D12.hpp"
 #include "Flat3DFrameGen.hpp"
@@ -1824,6 +1826,10 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         ID3D12Resource* const eye_targets[2]{m_eye_tex[0].Get(), m_eye_tex[1].Get()};
         eye_refresh_mask = ingest_scene(cmd, double_wide, right_eye_src, params, eye_targets,
                                         D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
+
+    if (m_raw_dump_active) {
+        record_raw_eye_dump(cmd, right_eye_src, params, eye_refresh_mask, framegen_ran);
     }
 
     // NOTE on overlays under AFR: the stale eye keeps last frame's UI baked
@@ -3929,6 +3935,118 @@ bool Flat3DCompositorD3D12::save_screenshot(ID3D12CommandQueue* queue, const Fla
     return ok;
 }
 
+void Flat3DCompositorD3D12::begin_raw_eye_dump() {
+    // A second request while one runs is ignored: its copies may still be in
+    // flight on the GPU, so they must not be released here. A finished dump
+    // released its copies after saving them (synchronously).
+    if (m_raw_dump_active) {
+        return;
+    }
+    m_raw_dump_active = true;
+    m_raw_dump_mask = 0;
+    m_raw_dump_frames = 0;
+    m_raw_dump_framegen = false;
+}
+
+void Flat3DCompositorD3D12::record_raw_eye_dump(ID3D12GraphicsCommandList* cmd, ID3D12Resource* right_eye_src,
+                                                const Flat3DFrameParams& params, uint32_t eye_refresh_mask,
+                                                bool framegen_ran) {
+    ++m_raw_dump_frames;
+
+    // A copy target with the source's exact description (CopyResource needs it).
+    const auto make_copy = [&](ID3D12Resource* src, ComPtr<ID3D12Resource>& dst) {
+        auto desc = src->GetDesc();
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        desc.Alignment = 0;
+
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+        if (FAILED(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                     nullptr, IID_PPV_ARGS(&dst)))) {
+            dst.Reset();
+            return false;
+        }
+        return true;
+    };
+
+    // The eyes are in RENDER_TARGET here (ingest_scene / assemble_present_pair),
+    // waiting for the overlay pass.
+    for (int eye = 0; eye < 2; ++eye) {
+        const uint32_t bit = 1u << eye;
+
+        if ((eye_refresh_mask & bit) == 0 || (m_raw_dump_mask & bit) != 0 || m_eye_tex[eye] == nullptr ||
+            !make_copy(m_eye_tex[eye].Get(), m_raw_dump_eye[eye])) {
+            continue;
+        }
+
+        barrier(cmd, m_eye_tex[eye].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->CopyResource(m_raw_dump_eye[eye].Get(), m_eye_tex[eye].Get());
+        barrier(cmd, m_eye_tex[eye].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        m_raw_dump_mask |= bit;
+        m_raw_dump_framegen = m_raw_dump_framegen || framegen_ran;
+    }
+
+    // The Native Stereo Fix capture itself, in its own format: whether the
+    // capture pass writes the same encoding as the main pass is the question.
+    // Back in RENDER_TARGET (kEngineSrcColor) after the ingest.
+    if (m_raw_dump_capture == nullptr && right_eye_src != nullptr && params.native_stereo_layout &&
+        !params.warp_frame && right_eye_src->GetDesc().SampleDesc.Count == 1 &&
+        make_copy(right_eye_src, m_raw_dump_capture)) {
+        barrier(cmd, right_eye_src, kEngineSrcColor, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->CopyResource(m_raw_dump_capture.Get(), right_eye_src);
+        barrier(cmd, right_eye_src, D3D12_RESOURCE_STATE_COPY_SOURCE, kEngineSrcColor);
+    }
+}
+
+bool Flat3DCompositorD3D12::save_raw_eye_dump(ID3D12CommandQueue* queue, const std::wstring& dir,
+                                              const std::wstring& stamp) {
+    m_raw_dump_active = false;
+
+    if (queue == nullptr) {
+        return false;
+    }
+
+    bool ok = true;
+    const auto save = [&](ID3D12Resource* tex, const wchar_t* prefix) {
+        const auto path = (std::filesystem::path(dir) / (std::wstring(prefix) + stamp + L".dds")).wstring();
+        const auto desc = tex->GetDesc();
+        // Left in COPY_DEST since the copy; ScreenGrab transitions and waits.
+        const HRESULT hr = DirectX::SaveDDSTextureToFile(queue, tex, path.c_str(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                         D3D12_RESOURCE_STATE_COPY_DEST);
+        if (FAILED(hr)) {
+            spdlog::error("[Flat3D][hdr] raw eye dump: {} failed (hr=0x{:x})", utility::narrow(path), (uint32_t)hr);
+            ok = false;
+            return;
+        }
+        spdlog::info("[Flat3D][hdr] raw eye dump: {} (DXGI format {}, {}x{})", utility::narrow(path),
+                     (uint32_t)desc.Format, (uint64_t)desc.Width, desc.Height);
+    };
+
+    for (int eye = 0; eye < 2; ++eye) {
+        if (m_raw_dump_eye[eye] != nullptr && (m_raw_dump_mask & (1u << eye)) != 0) {
+            save(m_raw_dump_eye[eye].Get(), eye == 0 ? L"eye_L_" : L"eye_R_");
+        } else {
+            spdlog::warn("[Flat3D][hdr] raw eye dump: the {} eye was not refreshed within {} presents",
+                         eye == 0 ? "left" : "right", m_raw_dump_frames);
+            ok = false;
+        }
+    }
+
+    if (m_raw_dump_capture != nullptr) {
+        save(m_raw_dump_capture.Get(), L"eye_R_capture_");
+    }
+
+    if (m_raw_dump_framegen) {
+        spdlog::info("[Flat3D][hdr] raw eye dump: frame generation was running - an eye may be a generated one");
+    }
+
+    m_raw_dump_eye[0].Reset();
+    m_raw_dump_eye[1].Reset();
+    m_raw_dump_capture.Reset();
+    return ok;
+}
+
 bool Flat3DCompositorD3D12::leiasr_crosstalk_controls() const {
 #ifdef UEVR_FLAT3D_HAS_LEIASR_DX12
     return m_sr != nullptr && m_sr_woven && m_sr_crosstalk.supported;
@@ -4110,6 +4228,10 @@ void Flat3DCompositorD3D12::reset() {
 
     m_pair_pending.Reset();
     m_pair_pending_valid = false;
+    m_raw_dump_active = false;
+    m_raw_dump_eye[0].Reset();
+    m_raw_dump_eye[1].Reset();
+    m_raw_dump_capture.Reset();
     // Pair textures, FFX contexts, resolver outputs: the ring contexts above have
     // waited for their work, so this is GPU idle for everything we submitted.
     framegen_release();

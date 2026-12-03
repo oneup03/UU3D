@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
 #include <d3dcompiler.h>
@@ -17,6 +18,7 @@
 #include <ScreenGrab.h>
 
 #include <spdlog/spdlog.h>
+#include <utility/String.hpp>
 
 #include "Flat3DCompositorD3D11.hpp"
 
@@ -831,6 +833,10 @@ bool Flat3DCompositorD3D11::composite(ID3D11DeviceContext* context,
         m_pair_pending_valid = false; // native frame: any held stash is stale
         copy_half(0);
         copy_half(1);
+    }
+
+    if (m_raw_dump_active) {
+        record_raw_eye_dump(context, right_eye_src, params, eye_refresh_mask);
     }
 
     ScopedD3D11State state_backup{context};
@@ -2304,6 +2310,105 @@ bool Flat3DCompositorD3D11::save_screenshot(ID3D11DeviceContext* context, const 
     return ok;
 }
 
+void Flat3DCompositorD3D11::begin_raw_eye_dump() {
+    if (m_raw_dump_active) {
+        return; // one dump at a time; a finished one released its copies
+    }
+    m_raw_dump_active = true;
+    m_raw_dump_mask = 0;
+    m_raw_dump_frames = 0;
+}
+
+void Flat3DCompositorD3D11::record_raw_eye_dump(ID3D11DeviceContext* context, ID3D11Texture2D* right_eye_src,
+                                                const Flat3DFrameParams& params, uint32_t eye_refresh_mask) {
+    ++m_raw_dump_frames;
+
+    ComPtr<ID3D11Device> device{};
+    context->GetDevice(&device);
+    if (device == nullptr) {
+        return;
+    }
+
+    // A plain copy target with the source's size, format and sample count
+    // (CopyResource needs them equal); no bind or sharing flags.
+    const auto make_copy = [&](ID3D11Texture2D* src, ComPtr<ID3D11Texture2D>& dst) {
+        D3D11_TEXTURE2D_DESC desc{};
+        src->GetDesc(&desc);
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = 0;
+        desc.MiscFlags = 0;
+
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &dst))) {
+            dst.Reset();
+            return false;
+        }
+        return true;
+    };
+
+    for (int eye = 0; eye < 2; ++eye) {
+        const uint32_t bit = 1u << eye;
+
+        if ((eye_refresh_mask & bit) == 0 || (m_raw_dump_mask & bit) != 0 || m_eye_tex[eye] == nullptr ||
+            !make_copy(m_eye_tex[eye].Get(), m_raw_dump_eye[eye])) {
+            continue;
+        }
+
+        context->CopyResource(m_raw_dump_eye[eye].Get(), m_eye_tex[eye].Get());
+        m_raw_dump_mask |= bit;
+    }
+
+    // The Native Stereo Fix capture itself, in its own format: whether the
+    // capture pass writes the same encoding as the main pass is the question.
+    if (m_raw_dump_capture == nullptr && right_eye_src != nullptr && params.native_stereo_layout &&
+        make_copy(right_eye_src, m_raw_dump_capture)) {
+        context->CopyResource(m_raw_dump_capture.Get(), right_eye_src);
+    }
+}
+
+bool Flat3DCompositorD3D11::save_raw_eye_dump(ID3D11DeviceContext* context, const std::wstring& dir,
+                                              const std::wstring& stamp) {
+    m_raw_dump_active = false;
+
+    if (context == nullptr) {
+        return false;
+    }
+
+    bool ok = true;
+    const auto save = [&](ID3D11Texture2D* tex, const wchar_t* prefix) {
+        const auto path = (std::filesystem::path(dir) / (std::wstring(prefix) + stamp + L".dds")).wstring();
+        D3D11_TEXTURE2D_DESC desc{};
+        tex->GetDesc(&desc);
+        const HRESULT hr = DirectX::SaveDDSTextureToFile(context, tex, path.c_str());
+        if (FAILED(hr)) {
+            spdlog::error("[Flat3D][hdr] raw eye dump: {} failed (hr=0x{:x})", utility::narrow(path), (uint32_t)hr);
+            ok = false;
+            return;
+        }
+        spdlog::info("[Flat3D][hdr] raw eye dump: {} (DXGI format {}, {}x{})", utility::narrow(path),
+                     (uint32_t)desc.Format, desc.Width, desc.Height);
+    };
+
+    for (int eye = 0; eye < 2; ++eye) {
+        if (m_raw_dump_eye[eye] != nullptr && (m_raw_dump_mask & (1u << eye)) != 0) {
+            save(m_raw_dump_eye[eye].Get(), eye == 0 ? L"eye_L_" : L"eye_R_");
+        } else {
+            spdlog::warn("[Flat3D][hdr] raw eye dump: the {} eye was not refreshed within {} presents",
+                         eye == 0 ? "left" : "right", m_raw_dump_frames);
+            ok = false;
+        }
+    }
+
+    if (m_raw_dump_capture != nullptr) {
+        save(m_raw_dump_capture.Get(), L"eye_R_capture_");
+    }
+
+    m_raw_dump_eye[0].Reset();
+    m_raw_dump_eye[1].Reset();
+    m_raw_dump_capture.Reset();
+    return ok;
+}
+
 bool Flat3DCompositorD3D11::weave_leiasr(ID3D11DeviceContext* context, ID3D11RenderTargetView* backbuffer_rtv,
                                          uint32_t out_w, uint32_t out_h, const Flat3DFrameParams& params) {
 #ifdef UEVR_FLAT3D_HAS_LEIASR
@@ -2461,6 +2566,10 @@ void Flat3DCompositorD3D11::reset() {
 
     m_pair_pending.Reset();
     m_pair_pending_valid = false;
+    m_raw_dump_active = false;
+    m_raw_dump_eye[0].Reset();
+    m_raw_dump_eye[1].Reset();
+    m_raw_dump_capture.Reset();
 
     m_menu_srv.Reset();
     m_menu_src = nullptr;

@@ -240,8 +240,26 @@ public:
     }
     void end_screenshot() { m_ss_active = false; }
 
+    // Debug (Save Raw Eye Textures): the two eyes exactly as ingested - before
+    // overlays and any repack, in their own format - and the Native Stereo Fix
+    // capture texture, saved as DDS to inspect the encoding offline.
+    // begin_raw_eye_dump() arms it; composite() copies each eye on the first
+    // present that refreshes it (AFR takes two). Once raw_eye_dump_complete(),
+    // the caller saves with save_raw_eye_dump() after composite() on the same
+    // queue (blocking: one-shot debug only).
+    void begin_raw_eye_dump();
+    bool raw_eye_dump_complete() const {
+        return m_raw_dump_active && (m_raw_dump_mask == 0b11u || m_raw_dump_frames >= kScreenshotMaxFrames);
+    }
+    // Writes eye_L_<stamp>.dds, eye_R_<stamp>.dds and eye_R_capture_<stamp>.dds
+    // into dir and logs each file's format and size. Ends the dump.
+    bool save_raw_eye_dump(ID3D12CommandQueue* queue, const std::wstring& dir, const std::wstring& stamp);
+
 private:
     bool create_pipelines(ID3D12Device* device);
+    // composite() stage of the raw eye dump, right after the eyes are ingested.
+    void record_raw_eye_dump(ID3D12GraphicsCommandList* cmd, ID3D12Resource* right_eye_src,
+                             const Flat3DFrameParams& params, uint32_t eye_refresh_mask, bool framegen_ran);
     // eye_refresh_mask: bit N set = eye N's scene content was refreshed this
     // present; overlays bake only into refreshed eyes (persistent caches —
     // re-baking translucent UI onto an unrefreshed eye ratchets its opacity).
@@ -413,6 +431,15 @@ private:
     bool m_ss_active{false};
     uint32_t m_ss_captured_mask{0};
     int m_ss_frames{0};
+
+    // Raw eye dump (see begin_raw_eye_dump): copies in COPY_DEST, same budget
+    // as the screenshot capture.
+    bool m_raw_dump_active{false};
+    uint32_t m_raw_dump_mask{0};
+    int m_raw_dump_frames{0};
+    bool m_raw_dump_framegen{false}; // frame generation ran on a present the dump took an eye from
+    ComPtr<ID3D12Resource> m_raw_dump_eye[2]{};
+    ComPtr<ID3D12Resource> m_raw_dump_capture{};
 
     // HUD anchor constants (b1): per-ring-slot upload buffers, persistently
     // mapped. Depth-adaptive HUD state is refreshed per composite.

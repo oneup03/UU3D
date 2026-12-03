@@ -2117,6 +2117,8 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     flat3d_framegen_neutralise_game_framegen();
     // Flat3D depth-adaptive HUD under Synchronized Sequential: camera motion per tick.
     sample_flat3d_camera_per_tick();
+    // Flat3D HDR Output: the engine's own HDR state (about once a second).
+    flat3d_hdr_poll_engine();
     m_last_engine_tick = std::chrono::steady_clock::now();
 
     if (!get_runtime()->loaded || !is_hmd_active()) {
@@ -2929,6 +2931,7 @@ void VR::on_config_load(const utility::Config& cfg, bool set_defaults) {
     }
 
     migrate_flat3d_separation(cfg, set_defaults);
+    migrate_flat3d_hdr_output(cfg, set_defaults);
 
     if (get_runtime() != nullptr && get_runtime()->loaded) {
         get_runtime()->on_config_load(cfg, set_defaults);
