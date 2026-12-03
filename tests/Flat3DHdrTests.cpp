@@ -973,10 +973,16 @@ void test_d3d11_resize_bounce(Checker& c) {
         c.expect(b.step(bounce_obs(true, false, s2 + B::kRestoreAfterMs - 1)) == A::None, "bounce: restore not due");
         c.expect(b.step(bounce_obs(true, false, s2 + B::kRestoreAfterMs)) == A::Restore,
                  "bounce: the step never shown, restored anyway");
+        // The rest of the budget, each shrink with its restore; then nothing more.
+        uint32_t shrinks = 2;
+        uint32_t restores = 2;
         for (int64_t t = s2 + B::kRestoreAfterMs + 1; t < s2 + 200000; t += 500) {
-            c.expect(b.step(bounce_obs(true, false, t)) == A::None, "bounce: the budget is spent");
+            const auto a = b.step(bounce_obs(true, false, t));
+            shrinks += a == A::Shrink ? 1 : 0;
+            restores += a == A::Restore ? 1 : 0;
         }
-        c.expect(b.bounces() == B::kMaxBounces, "bounce: kMaxBounces in all");
+        c.expect(shrinks == B::kMaxBounces && restores == shrinks, "bounce: the budget is spent");
+        c.expect(b.bounces() == B::kMaxBounces && !b.restore_pending(), "bounce: kMaxBounces in all");
 
         // A re-arm (with the route) starts the budget and the settle over.
         b.rearm();
