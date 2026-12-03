@@ -928,6 +928,152 @@ void test_d3d11_route(Checker& c) {
     }
 }
 
+hdr::D3D11BounceObservation bounce_obs(bool wanted, bool taken, int64_t t) {
+    hdr::D3D11BounceObservation o{};
+    o.wanted = wanted;
+    o.step_taken = taken;
+    o.now_ms = t;
+    return o;
+}
+
+void test_d3d11_resize_bounce(Checker& c) {
+    using A = hdr::D3D11BounceAction;
+    using B = hdr::D3D11ResizeBounce;
+
+    // Not wanted: nothing, ever.
+    {
+        B b{};
+        for (int64_t t = 0; t < 120000; t += 250) {
+            c.expect(b.step(bounce_obs(false, (t / 250) % 2 == 0, t)) == A::None, "bounce: not wanted, nothing");
+        }
+        c.expect(b.bounces() == 0 && !b.restore_pending(), "bounce: not wanted, no state");
+    }
+
+    // The engine a moment first, then a bounce; its restore once the engine took
+    // the step; the next bounce an interval later, restored at the latest
+    // kRestoreAfterMs; then the budget is spent.
+    {
+        B b{};
+        c.expect(b.step(bounce_obs(true, false, 1000)) == A::None, "bounce: wanted, settling");
+        c.expect(b.step(bounce_obs(true, false, 1000 + B::kSettleMs - 1)) == A::None, "bounce: still settling");
+        c.expect(b.step(bounce_obs(true, false, 1000 + B::kSettleMs)) == A::Shrink && b.bounces() == 1 &&
+                     b.restore_pending(),
+                 "bounce: settled, the first shrink");
+        const int64_t s1 = 1000 + B::kSettleMs;
+        c.expect(b.step(bounce_obs(true, false, s1 + 16)) == A::None && b.restore_pending(),
+                 "bounce: the step not taken yet, waiting");
+        c.expect(b.step(bounce_obs(true, true, s1 + 33)) == A::Restore && !b.restore_pending(),
+                 "bounce: the engine took the step, restore at once");
+        const int64_t r1 = s1 + 33;
+        c.expect(b.step(bounce_obs(true, false, r1 + 1)) == A::None, "bounce: one restore per shrink");
+        c.expect(b.step(bounce_obs(true, false, r1 + B::kIntervalMs - 1)) == A::None, "bounce: the interval");
+        c.expect(b.step(bounce_obs(true, false, r1 + B::kIntervalMs)) == A::Shrink && b.bounces() == 2,
+                 "bounce: the second shrink");
+        const int64_t s2 = r1 + B::kIntervalMs;
+        c.expect(b.step(bounce_obs(true, false, s2 + B::kRestoreAfterMs - 1)) == A::None, "bounce: restore not due");
+        c.expect(b.step(bounce_obs(true, false, s2 + B::kRestoreAfterMs)) == A::Restore,
+                 "bounce: the step never shown, restored anyway");
+        for (int64_t t = s2 + B::kRestoreAfterMs + 1; t < s2 + 200000; t += 500) {
+            c.expect(b.step(bounce_obs(true, false, t)) == A::None, "bounce: the budget is spent");
+        }
+        c.expect(b.bounces() == B::kMaxBounces, "bounce: kMaxBounces in all");
+
+        // A re-arm (with the route) starts the budget and the settle over.
+        b.rearm();
+        const int64_t t0 = s2 + 300000;
+        c.expect(b.step(bounce_obs(true, false, t0)) == A::None &&
+                     b.step(bounce_obs(true, false, t0 + B::kSettleMs - 1)) == A::None,
+                 "bounce: re-armed, settling again");
+        c.expect(b.step(bounce_obs(true, false, t0 + B::kSettleMs)) == A::Shrink && b.bounces() == 1,
+                 "bounce: re-armed, a new budget");
+    }
+
+    // A shrink is always restored - not wanted any more, re-armed, whatever -
+    // and nothing new starts before it is.
+    {
+        B b{};
+        b.step(bounce_obs(true, false, 0));
+        c.expect(b.step(bounce_obs(true, false, B::kSettleMs)) == A::Shrink, "bounce: shrink");
+        c.expect(b.step(bounce_obs(false, false, B::kSettleMs + 10)) == A::None && b.restore_pending(),
+                 "bounce: not wanted any more, the restore still pending");
+        b.rearm();
+        c.expect(b.restore_pending(), "bounce: a re-arm keeps the pending restore");
+        c.expect(b.step(bounce_obs(true, false, B::kSettleMs + 20)) == A::None, "bounce: no new shrink before it");
+        const int64_t r = B::kSettleMs + B::kRestoreAfterMs;
+        c.expect(b.step(bounce_obs(false, false, r)) == A::Restore, "bounce: restored though nothing wants it");
+        c.expect(b.step(bounce_obs(true, false, r + 1)) == A::None &&
+                     b.step(bounce_obs(true, false, r + 1 + B::kSettleMs)) == A::None,
+                 "bounce: settled, but the interval holds across a re-arm");
+        c.expect(b.step(bounce_obs(true, false, r + B::kIntervalMs)) == A::Shrink && b.bounces() == 1,
+                 "bounce: after the interval, from the re-armed budget");
+    }
+
+    // An interrupted wish settles again; the step taken (the chain went 10-bit)
+    // ends the bounce and nothing more is wanted.
+    {
+        B b{};
+        b.step(bounce_obs(true, false, 0));
+        b.step(bounce_obs(false, false, B::kSettleMs - 100));
+        c.expect(b.step(bounce_obs(true, false, B::kSettleMs)) == A::None &&
+                     b.step(bounce_obs(true, false, 2 * B::kSettleMs - 1)) == A::None,
+                 "bounce: interrupted, settles again");
+        c.expect(b.step(bounce_obs(true, false, 2 * B::kSettleMs)) == A::Shrink, "bounce: then shrinks");
+        c.expect(b.step(bounce_obs(false, true, 2 * B::kSettleMs + 40)) == A::Restore, "bounce: 10-bit, restored");
+        for (int64_t t = 2 * B::kSettleMs + 41; t < 100000; t += 100) {
+            c.expect(b.step(bounce_obs(false, true, t)) == A::None, "bounce: 10-bit, nothing more");
+        }
+        c.expect(b.bounces() == 1, "bounce: one was enough");
+    }
+
+    // Every shrink gets exactly one restore, and the budget holds, under any
+    // sequence of wishes, re-arms and evidence.
+    {
+        B b{};
+        uint32_t shrinks = 0;
+        uint32_t restores = 0;
+        uint32_t since_rearm = 0;
+        uint32_t lcg = 12345;
+        bool budget_ok = true;
+        bool paired = true;
+        for (int64_t t = 0; t < 600000; t += 37) {
+            lcg = lcg * 1103515245u + 12345u;
+            const bool wanted = ((lcg >> 16) & 7u) != 0;
+            const bool taken = ((lcg >> 20) & 3u) == 0;
+            if (((lcg >> 8) & 1023u) == 0) {
+                b.rearm();
+                since_rearm = 0;
+            }
+            switch (b.step(bounce_obs(wanted, taken, t))) {
+            case A::Shrink:
+                paired = paired && shrinks == restores;
+                ++shrinks;
+                ++since_rearm;
+                break;
+            case A::Restore:
+                ++restores;
+                paired = paired && shrinks == restores;
+                break;
+            default:
+                break;
+            }
+            budget_ok = budget_ok && since_rearm <= B::kMaxBounces;
+        }
+        c.expect(paired && (shrinks == restores || shrinks == restores + 1), "bounce: shrinks and restores pair up");
+        c.expect(budget_ok, "bounce: never more than kMaxBounces per re-arm");
+        c.expect(shrinks > 0, "bounce: the random walk bounced at all");
+    }
+
+    // Both bounces fit in the route's wait for the 10-bit chain.
+    c.expect(B::kSettleMs + B::kMaxBounces * (B::kRestoreAfterMs + B::kIntervalMs) < hdr::D3D11Route::kBackbufferWaitMs,
+             "bounce: fits in the route's wait");
+    c.expect(B::kStepWindowMs > B::kRestoreAfterMs && B::kStepRows > 0 && B::kStepRows % 2 == 0,
+             "bounce: the hooks' window outlasts the restore, the step keeps sizes even");
+
+    for (auto a : {A::None, A::Shrink, A::Restore}) {
+        c.expect(ascii_non_empty(hdr::tag(a)), "bounce action tag");
+    }
+}
+
 void test_chain_color_space(Checker& c) {
     using A = hdr::ChainAction;
     const hdr::ChainKey k10{0x1000, 0x2000, 28 /* R10G10B10A2_UNORM */, 3840, 2160, 0};
@@ -1285,6 +1431,7 @@ int test_flat3d_hdr() {
     test_force_device_and_luminance(c);
     test_d3d11_route_decision(c);
     test_d3d11_route(c);
+    test_d3d11_resize_bounce(c);
     test_chain_color_space(c);
     test_pack(c);
     test_migration(c);

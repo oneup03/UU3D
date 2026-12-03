@@ -131,6 +131,27 @@ public:
                              std::chrono::steady_clock::now().time_since_epoch()).count();
         return now < m_suppress_capture_until_ms.load();
     }
+
+    // 3D Display Force HDR On (VR_Flat3D.cpp, the D3D11 resize bounce): UU3D has
+    // the engine resize its viewport to w x h for one step and straight back.
+    // For `ms`, a request of exactly that size is still pinned to the native
+    // size but is neither the engine's belief nor the game's resolution - the
+    // step is UU3D's, not a size the engine keeps. Counted, so the bounce can
+    // tell the engine took it.
+    void ignore_resize_request_for(uint32_t w, uint32_t h, int64_t ms) {
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch()).count();
+        m_ignored_resize_size = ((uint64_t)w << 32) | h;
+        m_ignore_resize_until_ms = now + ms;
+    }
+
+    bool is_ignored_resize_request(uint32_t w, uint32_t h) const {
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch()).count();
+        return now < m_ignore_resize_until_ms.load() && m_ignored_resize_size.load() == (((uint64_t)w << 32) | h);
+    }
+
+    uint32_t get_ignored_resize_requests() const { return m_ignored_resize_requests.load(); }
     struct DaysGoneNativeSnapshot {
         Microsoft::WRL::ComPtr<ID3D11Texture2D> texture{};
         D3D11_TEXTURE2D_DESC desc{};
@@ -177,6 +198,9 @@ protected:
     std::atomic<uint32_t> m_engine_believed_w{ 0 };
     std::atomic<uint32_t> m_engine_believed_h{ 0 };
     std::atomic<int64_t> m_suppress_capture_until_ms{ 0 };
+    std::atomic<uint64_t> m_ignored_resize_size{ 0 };
+    std::atomic<int64_t> m_ignore_resize_until_ms{ 0 };
+    std::atomic<uint32_t> m_ignored_resize_requests{ 0 };
 
     std::unique_ptr<PointerHook> m_present_hook{};
     std::unique_ptr<PointerHook> m_resize_buffers_hook{};
