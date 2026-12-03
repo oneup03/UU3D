@@ -3779,7 +3779,7 @@ void VR::update_flat3d_params() {
                     }
                     // The game thread is ticking: both resizes are done there, and a
                     // shrink and its restore that run in one tick resize nothing.
-                    const auto last_tick = m_last_engine_tick.load(std::memory_order_relaxed);
+                    const auto last_tick = m_last_engine_tick;
                     if (last_tick.time_since_epoch().count() == 0 ||
                         std::chrono::steady_clock::now() - last_tick > std::chrono::milliseconds(250)) {
                         return false;
