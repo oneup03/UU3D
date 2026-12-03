@@ -461,6 +461,7 @@ private:
     float m_hudprobe_inv_conv[kRing]{}; // 1 / convergence (uu) on that present
     float m_hudprobe_flat_px[kRing]{};  // left-eye flat HUD shift
     float m_hudprobe_cross_px[kRing]{}; // left-eye crosshair region shift
+    float m_hudprobe_map[kRing][7]{};   // ui_crop x/y, ui_org x/y, ui_scale, crosshair centre y, radius
     std::chrono::steady_clock::time_point m_hudtrace_logged{};
     bool m_hudprobe_disabled{false};
     HudTileProbe m_hudprobe{};
