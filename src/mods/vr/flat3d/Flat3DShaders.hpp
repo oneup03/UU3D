@@ -581,8 +581,8 @@ static_assert(sizeof(RepackConstants) % 16 == 0, "repack constants: a D3D11 cons
 
 // RepackConstants::colorspace for the LeiaSR HDR weave input
 // (Flat3D_LeiaSRHDR) - never a backbuffer: HDR eyes in linear light, BT.709
-// primaries, divided by weave_peak_nits and capped at 1.0 (the range the weaver
-// is built for). Wide-gamut colours stay as negative components, as in scRGB.
+// primaries, divided by weave_peak_nits and clamped to 0..1 (the range the
+// weaver is built for; colours outside BT.709 are clipped to it per view).
 // Not a Flat3DColorSpace: nothing else is ever in this space.
 constexpr int32_t kRepackWeaveLinear = 3;
 
@@ -937,16 +937,18 @@ float3 from_normalized(float3 c) {
 }
 
 // colorspace 3 (kRepackWeaveLinear), the LeiaSR HDR weave input: linear light
-// in BT.709 primaries / weave_peak_nits, capped at 1.0. BT.709 because the
+// in BT.709 primaries / weave_peak_nits, clamped to 0..1. BT.709 because the
 // weave is per subpixel: DWM composes in scRGB (BT.709) and an SDR weave
 // reaches the panel through that same space, so a BT.2020 weave would have a
-// 2020 -> 709 matrix mix the views' subpixels after the weave. Out-of-709
-// colours stay as negative components (not clipped), as in scRGB.
+// 2020 -> 709 matrix mix the views' subpixels after the weave. A colour
+// outside BT.709 (a negative component) is clipped here, per view: the panel
+// cannot show it, and left in it would go through the weaver's anti-crosstalk
+// push as a below-black value.
 static const int kWeaveLinear = 3;
 
 float3 eye_to_weave_linear(float3 c) {
     float3 n = (eye_colorspace == 0) ? srgb_to_linear(c) * paper_white : hdr_to_nits709(c, eye_colorspace);
-    return min(n / max(weave_peak_nits, 1.0), 1.0);
+    return saturate(n / max(weave_peak_nits, 1.0));
 }
 
 // An EYE color in the OUTPUT space: equal -> untouched; SDR eyes -> encoded at
@@ -1271,7 +1273,12 @@ VSOut vs_main(uint id : SV_VertexID) {
 
 float4 ps_main(VSOut input) : SV_Target {
     // SV_Position is the pixel centre: truncation gives this pixel's own texel.
-    float3 nits = woven.Load(int3(input.pos.xy, 0)).rgb * peak_nits; // linear BT.709 nits
+    // Clamped to 0..1 FIRST, as an 8-bit target clamps the SDR weave: the
+    // weaver's anti-crosstalk push overshoots that range on high-contrast
+    // edges, and in this float target the overshoot survives. Each channel is
+    // one view's subpixel, so an overshoot left in would be spread by the
+    // BT.709 -> BT.2020 matrix below into the other views' subpixels.
+    float3 nits = saturate(woven.Load(int3(input.pos.xy, 0)).rgb) * peak_nits; // linear BT.709 nits
     if (colorspace == 1) {
         return float4(nits_to_pq(mul(kRec709ToRec2020, nits)), 1.0);
     }
