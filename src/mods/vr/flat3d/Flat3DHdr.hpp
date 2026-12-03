@@ -1124,8 +1124,8 @@ private:
 // hooks keep the step out of the engine's belief and the game's resolution),
 // then its real size again (the restore) - two resizes, nothing persisted, no
 // setting touched. A real window resize, because a posted WM_SIZE that only
-// carried another size was ignored (The Pathless, UE 4.25). At most kMaxBounces per re-arm (D3D11Route::rearm re-arms
-// both), kIntervalMs apart; then the route's own kBackbufferWaitMs give-up
+// carried another size was ignored (The Pathless, UE 4.25). At most
+// kMaxBounces per re-arm (D3D11Route::rearm re-arms both), kIntervalMs apart; then the route's own kBackbufferWaitMs give-up
 // applies. Leaving the route needs none: a 10-bit SDR chain is fine.
 struct D3D11BounceObservation {
     // A bounce may start: the route is engaged (not refused) on an 8-bit
@@ -1147,19 +1147,25 @@ enum class D3D11BounceAction : uint8_t {
 
 class D3D11ResizeBounce {
 public:
-    static constexpr uint32_t kMaxBounces = 2;
+    static constexpr uint32_t kMaxBounces = 3;
     static constexpr int64_t kSettleMs = 1000;      // wanted this long first: the engine had a moment with the request
     static constexpr int64_t kIntervalMs = 4000;    // from a restore to the next shrink
-    static constexpr int64_t kRestoreAfterMs = 500; // the restore at the latest, the step taken or not
-    static constexpr int64_t kStepWindowMs = 3000;  // how long the hooks treat the step size as UU3D's
+    // The restore at the latest, the step taken or not. Long: both resizes are
+    // done on the game thread, and one that is busy (loading, a render target
+    // reallocation) runs a shrink and a restore sent 500 ms apart in the same
+    // tick - no frame in between, so nothing is resized (The Pathless: three
+    // bounces lost that way, the fourth took 120 ms). Normally the engine
+    // takes the step within a few frames and the restore follows at once.
+    static constexpr int64_t kRestoreAfterMs = 4000;
+    static constexpr int64_t kStepWindowMs = 6000; // how long the hooks treat the step size as UU3D's
     static constexpr uint32_t kStepRows = 2;        // the step: this many rows short (even sizes stay even)
 
     // Once per present. A shrink is always followed by its restore - whatever
     // the route, the policy or a re-arm did in between - as soon as the engine
     // took the step, at the latest kRestoreAfterMs after it. A restore that
-    // goes out before the engine took the step (a stalled game thread) is
-    // harmless: both sizes then reach the engine in one pump and it ends where
-    // it was; the next bounce tries again.
+    // goes out before the engine took the step (a game thread stalled for
+    // longer than that) is harmless: both sizes then reach the engine in one
+    // tick and it ends where it was; the next bounce tries again.
     constexpr D3D11BounceAction step(const D3D11BounceObservation& o) {
         if (m_shrunk_ms >= 0) {
             if (o.step_taken || o.now_ms - m_shrunk_ms >= kRestoreAfterMs) {
