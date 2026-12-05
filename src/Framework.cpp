@@ -1250,7 +1250,20 @@ bool Framework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_para
                 WM_CLOSE,
                 WM_DPICHANGED,
                 WM_SIZING,
-                WM_MOUSEACTIVATE
+                WM_MOUSEACTIVATE,
+                // Window geometry is never input. Eaten, the engine misses a
+                // resize of its own window whenever the cursor is over the menu
+                // (the window changes, the viewport and swap chain do not):
+                // the Force HDR On resize on D3D11 never arrived that way.
+                WM_SIZE,
+                WM_MOVE,
+                WM_WINDOWPOSCHANGING,
+                WM_WINDOWPOSCHANGED,
+                WM_GETMINMAXINFO,
+                WM_NCCALCSIZE,
+                WM_ENTERSIZEMOVE,
+                WM_EXITSIZEMOVE,
+                WM_DISPLAYCHANGE
             };
 
             if (!forcefully_allowed_messages.contains(message)) {      
