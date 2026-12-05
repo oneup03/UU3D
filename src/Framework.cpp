@@ -836,11 +836,19 @@ void Framework::on_frame_d3d11() {
         ComPtr<ID3D11DeviceContext> context{};
         float clear_color[]{0.0f, 0.0f, 0.0f, 0.0f};
 
+        // The draw data holds raw texture views (the font atlas): one built
+        // before a swap chain reset or a font rebuild points at a view that
+        // has been released since. With the engine thread building the frames
+        // the next one may be a stall away, so the old one is not drawn.
+        const bool draw_data_current = m_has_frame;
+
         m_d3d11_hook->get_device()->GetImmediateContext(&context);
         context->ClearRenderTargetView(m_d3d11.blank_rt_rtv.Get(), clear_color);
         context->ClearRenderTargetView(m_d3d11.rt_rtv.Get(), clear_color);
         context->OMSetRenderTargets(1, m_d3d11.rt_rtv.GetAddressOf(), NULL);
-        ImGui_ImplDX11_RenderDrawData(draw_data);
+        if (draw_data_current) {
+            ImGui_ImplDX11_RenderDrawData(draw_data);
+        }
 
         for (auto& mod : m_mods->get_mods()) {
             mod->on_post_render_vr_framework_dx11(context.Get(), m_d3d11.rt.Get(), m_d3d11.rt_rtv.Get());
@@ -851,7 +859,9 @@ void Framework::on_frame_d3d11() {
         // frame — the flat copy would sit on top of the stereo one.
         if (!m_flat3d_menu_composited) {
             context->OMSetRenderTargets(1, m_d3d11.bb_rtv.GetAddressOf(), nullptr);
-            ImGui_ImplDX11_RenderDrawData(draw_data);
+            if (draw_data_current) {
+                ImGui_ImplDX11_RenderDrawData(draw_data);
+            }
         }
     }
 
@@ -1488,6 +1498,7 @@ void Framework::invalidate_device_objects() {
 
     if (m_renderer_type == RendererType::D3D11) {
         ImGui_ImplDX11_InvalidateDeviceObjects();
+        m_has_frame = false; // the draw data in hand refers to the released font view
     } else if (m_renderer_type == RendererType::D3D12) {
         ImGui_ImplDX12_InvalidateDeviceObjects();
     }
