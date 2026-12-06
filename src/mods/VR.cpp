@@ -8856,6 +8856,9 @@ void VR::on_config_load(const utility::Config& cfg, bool set_defaults) {
         m_cvar_manager->on_config_load(cfg, set_defaults);   
     }
 
+    // The launcher's global overrides (not part of the profile).
+    load_flat3d_frontend_overrides();
+
     // Load camera offsets
     load_cameras();
     load_prospi_camera_calibrations();

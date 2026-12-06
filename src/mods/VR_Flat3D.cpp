@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <optional>
 #include <sstream>
 #include <thread>
@@ -2732,7 +2734,7 @@ void VR::update_flat3d_params() {
         h12->set_debug_layer_wanted(m_flat3d_d3d12_debug_layer->value());
     }
 
-    const auto mode = (vrmod::flat3d::Flat3DOutputMode)m_flat3d_output_mode->value();
+    const auto mode = (vrmod::flat3d::Flat3DOutputMode)flat3d_output_mode_value();
 
     // The native output's window size and packing this present, for the D3D11
     // HDR resize bounce (the HDR block below). 0 = no native output.
@@ -4084,13 +4086,13 @@ void VR::update_flat3d_params() {
 
     // --- Frame-pack custom display timing (apply on switch in, revert out) --
     {
-        const auto mode = (vrmod::flat3d::Flat3DOutputMode)m_flat3d_output_mode->value();
+        const auto mode = (vrmod::flat3d::Flat3DOutputMode)flat3d_output_mode_value();
         const bool is_fp = vrmod::flat3d::IsFramePackedMode(mode);
 
-        if (is_fp && (int)m_flat3d_output_mode->value() != g_applied_fp_mode) {
+        if (is_fp && flat3d_output_mode_value() != g_applied_fp_mode) {
             if (const auto* spec = vrmod::flat3d::GetFramePackTimingSpec(mode)) {
                 g_display_timing.Apply(*spec, 0 /* primary/auto */);
-                g_applied_fp_mode = m_flat3d_output_mode->value();
+                g_applied_fp_mode = flat3d_output_mode_value();
             }
         } else if (!is_fp && g_applied_fp_mode >= 0) {
             g_display_timing.Revert();
@@ -4125,7 +4127,7 @@ vrmod::flat3d::Flat3DFrameParams VR::build_flat3d_frame_params(uint32_t eye_w, u
 
     auto flat3d = get_flat3d_runtime();
 
-    p.mode = m_flat3d_output_mode->value();
+    p.mode = flat3d_output_mode_value();
     p.vsync_override = m_flat3d_vsync->value();
 
     // Force 1/2: the hook's vblank guard needs the refresh period to count
@@ -5103,6 +5105,60 @@ void text_disabled_wrapped(const char* text) {
 // The arming predicate. Reads option values, the render method and atomics the
 // D3D12 side and the game-thread neutraliser publish, nothing that needs the
 // engine: safe from the game thread and the present thread.
+// The launcher's global overrides: Key=Value lines in frontend_overrides.txt in
+// the folder above the game's profile folder. One key so far,
+// Flat3D_OutputMode=<index>: the output mode for every profile while a PC is on
+// another display than its profiles were set up for. Absent file or key, or a
+// value out of range: no override. Never written to the profile.
+void VR::load_flat3d_frontend_overrides() {
+    int32_t over = -1;
+
+    try {
+        const auto path = Framework::get_persistent_dir().parent_path() / "frontend_overrides.txt";
+        std::ifstream file{path};
+        std::string line{};
+
+        while (file.is_open() && std::getline(file, line)) {
+            const auto eq = line.find('=');
+            if (eq == std::string::npos) {
+                continue;
+            }
+
+            const auto trim = [](std::string v) {
+                const auto first = v.find_first_not_of(" \t\r\n");
+                const auto last = v.find_last_not_of(" \t\r\n");
+                return first == std::string::npos ? std::string{} : v.substr(first, last - first + 1);
+            };
+
+            if (trim(line.substr(0, eq)) != "Flat3D_OutputMode") {
+                continue;
+            }
+
+            const auto value = trim(line.substr(eq + 1));
+            int32_t parsed = -1;
+            const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+
+            if (ec == std::errc{} && end == value.data() + value.size() && parsed >= 0 &&
+                parsed < (int32_t)s_flat3d_output_mode_names.size()) {
+                over = parsed;
+            }
+        }
+    } catch (...) {
+        over = -1;
+    }
+
+    if (m_flat3d_output_mode_override.exchange(over, std::memory_order_relaxed) != over) {
+        if (over >= 0) {
+            spdlog::info("[Flat3D] Output mode overridden by the launcher: {} (the profile's own: {})",
+                         s_flat3d_output_mode_names[over],
+                         s_flat3d_output_mode_names[std::clamp<int32_t>(m_flat3d_output_mode->value(), 0,
+                                                                        (int32_t)s_flat3d_output_mode_names.size() - 1)]);
+        } else {
+            spdlog::info("[Flat3D] Output mode override removed - back to the profile's own");
+        }
+    }
+}
+
 VR::Flat3DFrameGenBlock VR::flat3d_framegen_block() const {
     if (const auto block = flat3d_framegen_block_before_game(); block != FG_ARMED) {
         return block;
@@ -5794,9 +5850,16 @@ void VR::on_draw_sidebar_flat3d() {
 
     m_flat3d_output_mode->draw("Output Mode");
 
+    if (const auto over = flat3d_output_mode_override();
+        over >= 0 && over < (int32_t)s_flat3d_output_mode_names.size()) {
+        const auto note = "Overridden by the launcher: " + s_flat3d_output_mode_names[over] +
+                          ". The setting above is this profile's own.";
+        text_disabled_wrapped(note.c_str());
+    }
+
     {
         using vrmod::flat3d::Flat3DOutputMode;
-        const auto mode = (Flat3DOutputMode)m_flat3d_output_mode->value();
+        const auto mode = (Flat3DOutputMode)flat3d_output_mode_value();
 
         if (mode == Flat3DOutputMode::LEIA_SR) {
             text_disabled_wrapped("LeiaSR needs a build with the SR SDK and a running SRService "
@@ -6507,7 +6570,7 @@ void VR::on_draw_sidebar_flat3d() {
         // The LeiaSR weaver's own anti-crosstalk. Shown only while the weaver is
         // actually weaving and its runtime accepted the settings interface.
         const bool leia_act_visible =
-            (vrmod::flat3d::Flat3DOutputMode)m_flat3d_output_mode->value() == vrmod::flat3d::Flat3DOutputMode::LEIA_SR &&
+            (vrmod::flat3d::Flat3DOutputMode)flat3d_output_mode_value() == vrmod::flat3d::Flat3DOutputMode::LEIA_SR &&
             flat3d != nullptr && flat3d->leiasr_crosstalk_controls.load();
 
         if (leia_act_visible) {
