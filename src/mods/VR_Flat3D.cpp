@@ -5167,10 +5167,16 @@ VR::Flat3DFrameGenBlock VR::flat3d_framegen_block_before_game() const {
         break;
     }
 
-    // Strict Synced Sequential (is_using_synchronized_afr() also covers AFW's
-    // warmup / resolution-change windows and extreme-compat Native, which are
-    // not this cadence), plain Alternating/AFR, or Native Stereo (incl. the
-    // Native Stereo Fix layout). AFW, including its warmup windows, stays off.
+    // Synced Sequential, plain Alternating/AFR, or Native Stereo (incl. the
+    // Native Stereo Fix layout). AFW, including its warmup windows, stays off
+    // (is_using_synchronized_afr() covers those windows too; they are not this
+    // cadence).
+    // Extreme Compatibility Mode (experimental there): every method renders one
+    // eye per present straight into the real backbuffer, which the compositor
+    // already reads as the eye source. Alternating keeps the AFR cadence;
+    // Synced Sequential and Native (forced synced draws there) take the Synced
+    // one. The HUD is part of that backbuffer, so it is interpolated with the
+    // picture - there is no separate UI layer to bake onto a generated pair.
     switch (m_rendering_method->value()) {
     case RenderingMethod::SYNCHRONIZED:
     case RenderingMethod::ALTERNATING:
@@ -5180,10 +5186,6 @@ VR::Flat3DFrameGenBlock VR::flat3d_framegen_block_before_game() const {
         return FG_METHOD_AFW;
     default:
         return FG_METHOD_NATIVE;
-    }
-
-    if (m_extreme_compat_mode->value()) {
-        return FG_EXTREME_COMPAT;
     }
 
     // The Native Stereo Fix arms with any depth source: every source holds the
@@ -5274,7 +5276,7 @@ std::string VR::flat3d_framegen_status_reason() const {
             return "Off - no scene depth for either eye.";
         }
     }
-    case FG_EXTREME_COMPAT:
+    case FG_EXTREME_COMPAT: // unused since Extreme Compatibility Mode arms (kept for the enum's order)
         return "Not supported with Extreme Compatibility Mode.";
     case FG_GAME_FRAMEGEN:
         switch (flat3d_game_framegen_cause()) {
@@ -5298,7 +5300,9 @@ std::string VR::flat3d_framegen_status_reason() const {
 
 const char* VR::flat3d_framegen_method_tag() const {
     if (m_extreme_compat_mode->value()) {
-        return "extreme-compat";
+        // The cadence it runs on (flat3d_framegen_block): AFR for Alternating,
+        // Synced for the rest.
+        return m_rendering_method->value() == RenderingMethod::ALTERNATING ? "extreme-afr" : "extreme-synced";
     }
 
     switch (m_rendering_method->value()) {
