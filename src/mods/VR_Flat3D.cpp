@@ -3400,7 +3400,9 @@ void VR::update_flat3d_params() {
         const bool d3d11_route = !in.d3d12 && !in.ue5;
         const auto chain_report = m_flat3d_hdr_d3d11_report.load(std::memory_order_acquire);
         in.force_refused = d3d11_route ? s_route.refused() : s_force.refused();
-        in.d3d11_blt_model = bb_blt_model;
+        // The gate on a blt-model chain (off while hdr::kTryHdr10OnBltModelChain).
+        const bool bb_blt_gate = bb_blt_model && !hdr::kTryHdr10OnBltModelChain;
+        in.d3d11_blt_model = bb_blt_gate;
         in.d3d11_pq_unsupported = hdr::chain_report_unsupported(chain_report);
         in.d3d11_route_established =
             hdr::d3d11_route_established(hdr::chain_report_pq(chain_report), s_route.holds(), in.engine);
@@ -3748,7 +3750,7 @@ void VR::update_flat3d_params() {
                 uint32_t client_h = 0;
 
                 // Waiting for the 10-bit chain: engaged, not refused, 8-bit, flip-model.
-                const bool route_waits = o.engaged && !s_route.refused() && !o.backbuffer_10bit && !bb_blt_model;
+                const bool route_waits = o.engaged && !s_route.refused() && !o.backbuffer_10bit && !bb_blt_gate;
 
                 // The 10-bit request is written: the stereo target is 10-bit
                 // (committed together with r.DefaultBackBufferPixelFormat, right

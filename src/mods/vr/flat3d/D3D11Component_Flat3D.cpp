@@ -67,7 +67,7 @@ bool flat3d_route_color_space(VR* vr, IDXGISwapChain* swapchain, ID3D11Texture2D
         DXGI_SWAP_CHAIN_DESC sd{};
         if (SUCCEEDED(swapchain->GetDesc(&sd))) {
             swap_effect = (uint32_t)sd.SwapEffect;
-            pq_possible = hdr::is_flip_model_swap_effect(swap_effect);
+            pq_possible = hdr::chain_may_take_hdr10(swap_effect);
         }
     }
 

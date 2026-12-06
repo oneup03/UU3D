@@ -927,6 +927,20 @@ constexpr bool is_flip_model_swap_effect(uint32_t swap_effect) {
     return swap_effect == kSwapEffectFlipSequential || swap_effect == kSwapEffectFlipDiscard;
 }
 
+// EXPERIMENT (2026-12-05, Star Wars Jedi: Fallen Order, UE 4.21): Windows 11's
+// "Optimizations for windowed games" presents a blt-model D3D11 swap chain
+// through the flip model without the game knowing. Whether DXGI then takes
+// HDR10 on such a chain is not documented, so the D3D11 route is let through on
+// a blt-model chain and CheckColorSpaceSupport on the 10-bit chain decides
+// (ForceOnNoHdr10 when it says no). False = the gate as designed: a blt-model
+// chain is ForceOnBltModel and nothing is attempted.
+inline constexpr bool kTryHdr10OnBltModelChain = true;
+
+// The D3D11 route may ask this swap chain for HDR10.
+constexpr bool chain_may_take_hdr10(uint32_t swap_effect) {
+    return kTryHdr10OnBltModelChain || is_flip_model_swap_effect(swap_effect);
+}
+
 // The tonemapper writes HDR10 the way the D3D11 route set it.
 constexpr bool tonemapper_hdr10(const EngineHdr& e) {
     return e.known && is_stock_pq_device(e.output_device) && e.color_gamut == (int32_t)ColorGamut::Rec2020;
