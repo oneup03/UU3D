@@ -10,54 +10,6 @@ root, Modern under `modern\`), so entries apply to both unless a heading says
 otherwise. Earlier nightlies were a single build, alternating between the two
 bases depending on which branch produced them.
 
-## Unreleased
-
-### Added
-- **HDR pass-through (experimental, DX12).** *Force SDR Output* on the 3D
-  Display page is now **HDR Output**: *Force SDR* (the default, as before) or
-  *Follow the Game*. With *Follow the Game*, a game that outputs HDR keeps
-  its own HDR picture in Side-by-Side, Top-and-Bottom, interlaced,
-  checkerboard, Dual Display and Frame Packed output, and through the
-  LeiaSR weave (below). Anaglyph and Katanga still switch the game to SDR.
-  A line under the setting says what is in effect and why.
-  - Why HDR looked washed out before: UU3D made the game render its eyes in
-    8 bits and then encoded them to HDR a second time. The eyes now keep the
-    game's 10-bit or floating-point HDR format, including the right eye under
-    *Native Stereo Fix* on Unreal Engine 4, and are passed through untouched.
-  - The HUD, the UU3D menu and the cursor are drawn at the Windows *SDR
-    content brightness* (*HUD Brightness: Auto*), or at a level you set.
-  - 3D screenshots of an HDR picture are saved as a normal SDR JPG.
-  - Frame generation follows the game's HDR format.
-  - If the game will not give UU3D an HDR render target, it falls back to
-    SDR and says so. An old profile with *Force SDR Output* turned off becomes
-    *Follow the Game*.
-  - *Force HDR On (experimental)*, the third choice: switches Unreal's own
-    HDR output on in a game that has it off or offers no HDR option (DX12,
-    or Unreal Engine 5 on DX11; Windows HDR must be on for the display). If
-    the game refuses, the status line says so and it stays SDR. *Use Windows
-    HDR calibration* (on by default there) gives the engine the display peak
-    from the Windows HDR Calibration profile: exactly on Unreal Engine 5.1
-    and later, as a choice between the 1000 and 2000 nit curves on Unreal
-    Engine 4. Leaving the setting puts the game back as it was.
-  - Hogwarts Legacy uses its own HDR output type; it is recognised.
-  - After *Force SDR* (or an SDR-only output) switched a game's HDR off,
-    choosing *Follow the Game* switches it back on without restarting the game.
-  - LeiaSR (experimental): the game's HDR goes through the LeiaSR weave. The
-    picture is scaled into the range the weaver is built for, woven, and
-    scaled back up to the display's peak. Ghosting is stronger than in SDR
-    and the weaver's crosstalk sliders help less; *Force SDR* avoids it. If
-    the weave cannot be set up, LeiaSR goes back to SDR and the status line
-    says so.
-  - *Force HDR On* on Unreal Engine 4 with DX11 (even more experimental):
-    the engine's own HDR switch only works in exclusive fullscreen there, so
-    UU3D sets HDR10 up itself - a 10-bit picture, the game's tone mapper in
-    HDR10 and the HDR10 color space on the game's swap chain. It needs the
-    game windowed or borderless, recreating its swap chain in 10 bits, and
-    Windows accepting HDR10 on it (older games: Windows 11's *Optimizations
-    for windowed games* on); if not, the status line says so and it stays SDR.
-  - Not yet: *Native Stereo Fix* on Unreal Engine 5. Windows Auto HDR is
-    neither switched on nor blocked by UU3D.
-
 ## Nightly 00056
 
 ### Added
@@ -106,6 +58,51 @@ bases depending on which branch produced them.
   - The FSR runtime, `amd_fidelityfx_framegeneration_dx12.dll` (about 30 MB),
     ships once, in the main UU3D folder, and serves both backends. Keep it
     there: the Modern backend looks for it one folder above `modern\`.
+- **HDR pass-through (experimental, DX12).** *Force SDR Output* on the 3D
+  Display page is now **HDR Output**: *Force SDR* (the default, as before) or
+  *Follow the Game*. With *Follow the Game*, a game that outputs HDR keeps
+  its own HDR picture in Side-by-Side, Top-and-Bottom, interlaced,
+  checkerboard, Dual Display and Frame Packed output, and through the
+  LeiaSR weave (below). Anaglyph and Katanga still switch the game to SDR.
+  A line under the setting says what is in effect and why.
+  - Why HDR looked washed out before: UU3D made the game render its eyes in
+    8 bits and then encoded them to HDR a second time. The eyes now keep the
+    game's 10-bit or floating-point HDR format, including the right eye under
+    *Native Stereo Fix* on Unreal Engine 4, and are passed through untouched.
+  - The HUD, the UU3D menu and the cursor are drawn at the Windows *SDR
+    content brightness* (*HUD Brightness: Auto*), or at a level you set.
+  - 3D screenshots of an HDR picture are saved as a normal SDR JPG.
+  - Frame generation follows the game's HDR format.
+  - If the game will not give UU3D an HDR render target, it falls back to
+    SDR and says so. An old profile with *Force SDR Output* turned off becomes
+    *Follow the Game*.
+  - *Force HDR On (experimental)*, the third choice: switches Unreal's own
+    HDR output on in a game that has it off or offers no HDR option (DX12,
+    or Unreal Engine 5 on DX11; Windows HDR must be on for the display). If
+    the game refuses, the status line says so and it stays SDR. *Use Windows
+    HDR calibration* (on by default there) gives the engine the display peak
+    from the Windows HDR Calibration profile: exactly on Unreal Engine 5.1
+    and later, as a choice between the 1000 and 2000 nit curves on Unreal
+    Engine 4. Leaving the setting puts the game back as it was.
+  - Hogwarts Legacy uses its own HDR output type; it is recognised.
+  - After *Force SDR* (or an SDR-only output) switched a game's HDR off,
+    choosing *Follow the Game* switches it back on without restarting the game.
+  - LeiaSR (experimental): the game's HDR goes through the LeiaSR weave. The
+    picture is scaled into the range the weaver is built for, woven, and
+    scaled back up to the display's peak. Ghosting is stronger than in SDR
+    and the weaver's crosstalk sliders help less; *Force SDR* avoids it. If
+    the weave cannot be set up, LeiaSR goes back to SDR and the status line
+    says so.
+  - *Force HDR On* on Unreal Engine 4 with DX11 (even more experimental):
+    the engine's own HDR switch only works in exclusive fullscreen there, so
+    UU3D sets HDR10 up itself - a 10-bit picture, the game's tone mapper in
+    HDR10 and the HDR10 color space on the game's swap chain. It needs the
+    game windowed or borderless (not exclusive fullscreen), recreating its
+    swap chain in 10 bits, and Windows accepting HDR10 on it; if not, the
+    status line says so and it stays SDR. If an older game stays SDR, try
+    turning on Windows 11's *Optimizations for windowed games*.
+  - Not yet: *Native Stereo Fix* on Unreal Engine 5. Windows Auto HDR is
+    neither switched on nor blocked by UU3D.
 
 ### Changed
 - **3D screenshots are saved as JPG instead of PNG.** Ctrl+F12 (or *Take 3D
@@ -117,6 +114,16 @@ bases depending on which branch produced them.
   `flat3d_screenshots` are left alone.
 
 ### Fixed
+- **DX11: a crash right after the game's swap chain was recreated (a
+  resolution or window change) while the UU3D menu was up.** The menu could
+  be drawn once more with a font texture the reset had just destroyed. It is
+  now skipped until a fresh menu frame exists. Seen in The Pathless, both as
+  a crash inside Direct3D and as one on a graphics driver thread.
+- **A window resize made while the UU3D menu was open could be lost.** With
+  the cursor over the menu, UU3D kept the game from hearing that its own
+  window had changed size or position, so the window changed and the game's
+  picture did not follow. Window size and position messages now always reach
+  the game; input is still kept from it as before.
 - **Frame Packed, full Side-by-Side and Dual Display: the UU3D menu opened
   half off the right or bottom edge, with its close button out of reach.**
   The menu was centered once, right after injection, on the middle of the

@@ -928,12 +928,14 @@ constexpr bool is_flip_model_swap_effect(uint32_t swap_effect) {
 }
 
 // Older UE4 (4.21: Star Wars Jedi: Fallen Order) still makes a blt-model swap
-// chain. Windows 11's "Optimizations for windowed games" presents such a chain
-// through the flip model without the game knowing, and DXGI then takes HDR10 on
-// it (seen with the setting on; undocumented). So the D3D11 route is let
-// through on a blt-model chain and CheckColorSpaceSupport on the 10-bit chain
-// decides (ForceOnNoHdr10 when it says no). False = a blt-model chain is
-// ForceOnBltModel and nothing is attempted.
+// chain, and DXGI took HDR10 on it all the same. Windows 11's "Optimizations
+// for windowed games" presents such a chain through the flip model without
+// the game knowing, which may be why - but the route was also reported to
+// engage with that setting off for the game, so it is not known to be needed.
+// The D3D11 route is therefore let through on a blt-model chain and
+// CheckColorSpaceSupport on the 10-bit chain decides (ForceOnNoHdr10 when it
+// says no). False = a blt-model chain is ForceOnBltModel and nothing is
+// attempted.
 inline constexpr bool kTryHdr10OnBltModelChain = true;
 
 // The D3D11 route may ask this swap chain for HDR10.
