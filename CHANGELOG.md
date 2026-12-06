@@ -103,6 +103,28 @@ bases depending on which branch produced them.
     turning on Windows 11's *Optimizations for windowed games*.
   - Not yet: *Native Stereo Fix* on Unreal Engine 5. Windows Auto HDR is
     neither switched on nor blocked by UU3D.
+- **Launcher: a 3D Output Mode override for every game.** A new dropdown in
+  the launcher (UU3DInjector), in the row under *Auto inject*: *Use profile
+  setting* (the default) or one of the output modes. The chosen mode is used
+  for every game without changing any profile, for a PC that is on another
+  display than its profiles were set up for. It applies to a running game at
+  once, and the in-game menu shows a line under *Output Mode* while it is in
+  effect; the setting there stays the profile's own.
+- **Launcher: command line switches.** All optional:
+  - `--backend=legacy` or `--backend=modern`: use that backend for this run
+    of the launcher, whatever each game's own Legacy/Modern choice is. The
+    saved choices are not changed.
+  - `--output-mode=<value>`: set the 3D Output Mode override, like picking it
+    in the dropdown (it is saved). A number 0-19, `profile` to turn it off,
+    or a name: `sbs`, `tab`, `row`, `column`, `checkerboard`, `leiasr`,
+    `fp720p60`, `fp1080p24`, `fp1080p60`, `dual`, `dualflip`, `katanga`,
+    `anaglyph`, and the anaglyph variants listed in the launcher's README.
+  - `--inject-and-exit`: inject as soon as a game is found, then close the
+    launcher once UU3D has started in the game. The game keeps running. Best
+    used with `--attach=<game exe>`, which names the game to wait for;
+    without it the launcher injects whatever its *Inject* button would.
+  - Restarting the launcher as administrator now keeps these switches
+    (`--attach` used to be dropped).
 
 ### Changed
 - **3D screenshots are saved as JPG instead of PNG.** Ctrl+F12 (or *Take 3D
@@ -112,6 +134,11 @@ bases depending on which branch produced them.
   screenshots get shared; the same shot as a JPG is about 0.65 MB, with no
   visible loss for parallel or cross viewing. Existing PNGs in
   `flat3d_screenshots` are left alone.
+- **Launcher: more settings show their names instead of numbers.** *VSync
+  Override* lists *Force 1/2*, and *HDR Output*, *Render Resolution Stage*,
+  *FoV Axis*, the crosshair activation settings, *LeiaSR Crosstalk Mode* and
+  *Frame Gen Debug Show* are dropdowns in the launcher's settings list. *HDR
+  Output* and *Frame Generation* have tooltips there.
 
 ### Fixed
 - **DX11: a crash right after the game's swap chain was recreated (a
