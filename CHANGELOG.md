@@ -51,9 +51,10 @@ bases depending on which branch produced them.
   - *Force HDR On* on Unreal Engine 4 with DX11 (even more experimental):
     the engine's own HDR switch only works in exclusive fullscreen there, so
     UU3D sets HDR10 up itself - a 10-bit picture, the game's tone mapper in
-    HDR10 and the HDR10 color space on the game's swap chain. It needs a game
-    that recreates its swap chain in 10 bits and supports HDR on it; if not,
-    the status line says so and it stays SDR.
+    HDR10 and the HDR10 color space on the game's swap chain. It needs the
+    game windowed or borderless, recreating its swap chain in 10 bits, and
+    Windows accepting HDR10 on it (older games: Windows 11's *Optimizations
+    for windowed games* on); if not, the status line says so and it stays SDR.
   - Not yet: *Native Stereo Fix* on Unreal Engine 5. Windows Auto HDR is
     neither switched on nor blocked by UU3D.
 
