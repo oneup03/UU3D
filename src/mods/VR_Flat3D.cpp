@@ -3727,8 +3727,9 @@ void VR::update_flat3d_params() {
             // real size again, on the game thread under the window hold's
             // bypass, like the borderless kick. A real window resize is the
             // one thing this is known to follow: The Pathless went from DXGI
-            // 24 to 87 on the kick at injection, and ignored a posted WM_SIZE
-            // that only carried another size. The forced resize keeps the
+            // 24 to 87 on the kick at injection. (The resize has to reach the
+            // engine with the menu open: Framework::on_message lets window
+            // geometry messages through for that.) The forced resize keeps the
             // swap chain at native throughout, and the hooks keep the step out
             // of the engine's belief and the game's resolution
             // (D3D11Hook::ignore_resize_request_for); the restore is registered
@@ -3777,8 +3778,8 @@ void VR::update_flat3d_params() {
                         !g_flat3d_native_activity.quiet_for(std::chrono::seconds(3))) {
                         return false;
                     }
-                    // The game thread is ticking: both resizes are done there, and a
-                    // shrink and its restore that run in one tick resize nothing.
+                    // The game thread is ticking: both resizes are done there, so a
+                    // stalled one would only queue the shrink and its restore together.
                     const auto last_tick = m_last_engine_tick;
                     if (last_tick.time_since_epoch().count() == 0 ||
                         std::chrono::steady_clock::now() - last_tick > std::chrono::milliseconds(250)) {
