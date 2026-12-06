@@ -199,10 +199,10 @@ or DX11 in UE5; Windows HDR must be on for the display). It gives up after three
 tries if the game stays SDR, and switching to another option hands the game its
 HDR setting back. On DX11 in UE4, where the engine's own switch only works in
 exclusive fullscreen, UU3D sets up HDR10 itself (even more experimental): this
-needs the game windowed or borderless, a swap chain Windows accepts HDR10 on
-(older games: turn on Windows 11's *Optimizations for windowed games*) and a
-game that recreates it in 10 bits; the line under the setting says so when it
-stays SDR. **Use Windows HDR Calibration** (on by default) gives the
+needs the game windowed or borderless (not exclusive fullscreen), a swap chain
+Windows accepts HDR10 on and a game that recreates it in 10 bits; the line
+under the setting says so when it stays SDR. If an older game stays SDR, try
+turning on Windows 11's *Optimizations for windowed games*. **Use Windows HDR Calibration** (on by default) gives the
 engine the display's calibrated peak and black level (UE4: the nearer of its
 1000 and 2000 nit tone curves).
 
