@@ -874,9 +874,20 @@ public:
 
     // Raw Flat3D output mode (vrmod::flat3d::Flat3DOutputMode). Returned as int
     // to avoid pulling the compositor header into VR.hpp; callers classify it.
+    // The launcher's global override wins over the profile's value without ever
+    // being written to the profile (load_flat3d_frontend_overrides).
     int32_t flat3d_output_mode_value() const {
-        return (int32_t)m_flat3d_output_mode->value();
+        const auto over = m_flat3d_output_mode_override.load(std::memory_order_relaxed);
+        return over >= 0 ? over : (int32_t)m_flat3d_output_mode->value();
     }
+    // The launcher's override of the output mode, -1 when there is none.
+    int32_t flat3d_output_mode_override() const {
+        return m_flat3d_output_mode_override.load(std::memory_order_relaxed);
+    }
+    // Reads %APPDATA%\UU3D\frontend_overrides.txt (Key=Value lines written by
+    // the launcher; "Flat3D_OutputMode=<index>"). Called on every config load,
+    // so the launcher's reload command applies a change live. VR_Flat3D.cpp.
+    void load_flat3d_frontend_overrides();
 
     // --- HDR Output (vrmod::flat3d::hdr, Flat3DHdr.hpp; VR_Flat3D.cpp) ---------
     // The option (Flat3D_HDROutput). The old Flat3D_ForceSDR toggle only feeds
@@ -1843,6 +1854,7 @@ private:
     };
 
     const ModCombo::Ptr m_flat3d_output_mode{ ModCombo::create(generate_name("Flat3D_OutputMode"), s_flat3d_output_mode_names) };
+    std::atomic<int32_t> m_flat3d_output_mode_override{-1}; // the launcher's, never saved to the profile
     const ModCombo::Ptr m_flat3d_render_scale{ ModCombo::create(generate_name("Flat3D_RenderResolution"), s_flat3d_render_scale_names, 0) };
     static const inline std::vector<std::string> s_flat3d_render_scale_stage_names{
         "Primary (r.ScreenPercentage)",
