@@ -117,8 +117,8 @@ bases depending on which branch produced them.
 - **DX11: a crash right after the game's swap chain was recreated (a
   resolution or window change) while the UU3D menu was up.** The menu could
   be drawn once more with a font texture the reset had just destroyed. It is
-  now skipped until a fresh menu frame exists. Seen in The Pathless, both as
-  a crash inside Direct3D and as one on a graphics driver thread.
+  now skipped until a fresh menu frame exists. Seen in The Pathless as a
+  crash inside Direct3D.
 - **A window resize made while the UU3D menu was open could be lost.** With
   the cursor over the menu, UU3D kept the game from hearing that its own
   window had changed size or position, so the window changed and the game's
