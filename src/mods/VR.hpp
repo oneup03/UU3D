@@ -747,7 +747,7 @@ public:
         FG_BACKEND_FAILED,    // DLL missing / FFX error latched / resources failed
         FG_METHOD_NATIVE,     // unused since Native Stereo arms (kept for the enum's order)
         FG_METHOD_AFW,
-        FG_EXTREME_COMPAT,
+        FG_EXTREME_COMPAT,    // unused since Extreme Compatibility Mode arms (kept for the enum's order)
         FG_GAME_FRAMEGEN,     // the game's own frame generation is active (flat3d_game_framegen_cause)
         FG_SCREENSHOT,        // a 3D screenshot is being captured (real pairs only)
         FG_NO_PRESENT_ON_SKIP, // Native: skipped ticks / draws do not present in this game (session latch)
@@ -793,9 +793,11 @@ public:
         return m_flat3d_framegen->value() && is_using_flat3d() && m_is_d3d12;
     }
     // The AFR cadence (plain Alternating/AFR: one eye per present, each eye's
-    // history two engine frames old) as opposed to Synced Sequential.
+    // history two engine frames old) as opposed to Synced Sequential. Extreme
+    // Compatibility Mode with Alternating is the same cadence: only the eye
+    // source differs (the real backbuffer).
     bool is_flat3d_framegen_afr_cadence() const {
-        return m_rendering_method->value() == RenderingMethod::ALTERNATING && !m_extreme_compat_mode->value();
+        return m_rendering_method->value() == RenderingMethod::ALTERNATING;
     }
     // Plain AFR with frame generation requested: the view-offset hook pushes one
     // measured eye record per draw and build_flat3d_frame_params consumes it
