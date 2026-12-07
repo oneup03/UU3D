@@ -27,6 +27,10 @@ bases depending on which branch produced them.
     eye's depth comes from a copy of the first scene pass where the source has
     one, otherwise it is rebuilt from the right eye's). It is not available
     with AFW; use Alternating or Synchronized Sequential there.
+  - Also works with *Extreme Compatibility Mode*. The HUD is part of the
+    game's picture there, so it is interpolated with the scene and smears or
+    warps while the camera moves; and since that mode renders each eye at full
+    output resolution, frame generation costs more.
   - It needs a working depth source. Motion comes from the game's DLSS inputs
     or its velocity buffer when available (Alternating and Synchronized
     Sequential need the Ghosting Fix active for that), otherwise from camera
@@ -85,6 +89,10 @@ bases depending on which branch produced them.
     and later, as a choice between the 1000 and 2000 nit curves on Unreal
     Engine 4. Leaving the setting puts the game back as it was.
   - Hogwarts Legacy uses its own HDR output type; it is recognised.
+  - With *Extreme Compatibility Mode* the game draws its HUD straight into
+    the HDR picture, so its own HDR blending of the HUD stays on there
+    (*Disable HDR Composition* no longer turns it off in that case, which gave
+    the HUD wrong colors).
   - After *Force SDR* (or an SDR-only output) switched a game's HDR off,
     choosing *Follow the Game* switches it back on without restarting the game.
   - LeiaSR (experimental): the game's HDR goes through the LeiaSR weave. The
