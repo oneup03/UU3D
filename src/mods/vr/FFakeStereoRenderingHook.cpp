@@ -45828,6 +45828,64 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
         return 2.2f;
     };
 
+    // UE5 asks the view family's RENDER TARGET how to tone-map (UE4 reads the
+    // console variables): GetDisplayColorGamut, GetDisplayOutputFormat and
+    // GetSceneHDREnabled, the three virtuals that follow GetDisplayGamma in
+    // FRenderTarget. A texture render target answers sRGB / SDR / false, so
+    // with the game in HDR the capture (the right eye) came out as an SDR
+    // picture next to a PQ left eye (Hellblade 2: measured from a raw eye
+    // dump). Like the gamma above, the capture answers what the viewport does.
+    // s_hdr_getters_base: the gamma slot once the three are hooked, else 0.
+    static uint32_t s_hdr_getters_base{0};
+    static const auto viewport_hdr_getter = +[](uint32_t slot, uint32_t max_value) -> uint32_t {
+        auto rtm = g_hook->get_render_target_manager();
+        auto viewport = rtm != nullptr ? rtm->get_viewport() : nullptr;
+
+        if (viewport == nullptr || s_hdr_getters_base == 0) {
+            return 0; // sRGB / SDR / false: what the capture answered on its own
+        }
+
+        using GetterFn = uint32_t (*)(const sdk::FRenderTarget*);
+        const auto vtable = *(GetterFn**)viewport;
+        // An enum or a bool: the low byte carries it either way.
+        const auto value = vtable[s_hdr_getters_base + slot](viewport) & 0xFFu;
+
+        static uint32_t s_last[4]{~0u, ~0u, ~0u, ~0u};
+        if (value != s_last[slot]) {
+            s_last[slot] = value;
+            static const char* const names[4]{"", "color gamut", "output format", "scene HDR"};
+            SPDLOG_INFO("[FRenderTarget] The viewport's {} is {}{} - the scene capture follows it", names[slot], value,
+                value <= max_value ? "" : " (out of range, answering 0)");
+        }
+
+        return value <= max_value ? value : 0;
+    };
+    // EDisplayColorGamut and EDisplayOutputFormat both stay below 16.
+    static auto color_gamut_fn = +[](const sdk::FRenderTarget*) -> uint32_t { return viewport_hdr_getter(1, 15); };
+    static auto output_format_fn = +[](const sdk::FRenderTarget*) -> uint32_t { return viewport_hdr_getter(2, 15); };
+    static auto scene_hdr_fn = +[](const sdk::FRenderTarget*) -> bool { return viewport_hdr_getter(3, 1) != 0; };
+    // The capture's own three answers are constants: a function that only
+    // returns zero. Anything else in those slots means another vtable layout,
+    // and nothing is hooked.
+    static const auto returns_constant_zero = [](uintptr_t fn) -> bool {
+        for (int hop = 0; hop < 2; ++hop) {
+            if (fn == 0 || IsBadReadPtr((void*)fn, 8)) {
+                return false;
+            }
+            const auto* b = (const uint8_t*)fn;
+            if (b[0] == 0xE9) { // jmp rel32 (an incremental-link or hot-patch thunk)
+                fn = fn + 5 + (intptr_t) * (const int32_t*)(b + 1);
+                continue;
+            }
+            const bool xor_ret = (b[0] == 0x33 || b[0] == 0x31 || b[0] == 0x32 || b[0] == 0x30) && b[1] == 0xC0 &&
+                                 b[2] == 0xC3;                                    // xor eax,eax / xor al,al; ret
+            const bool mov_eax_ret = b[0] == 0xB8 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0xC3;
+            const bool mov_al_ret = b[0] == 0xB0 && b[1] == 0 && b[2] == 0xC3;
+            return xor_ret || mov_eax_ret || mov_al_ret;
+        }
+        return false;
+    };
+
     static auto hook_frt = [](sdk::FRenderTarget* frt) {
         if (frt == nullptr) {
             SPDLOG_WARN("[FRenderTarget] FRenderTarget is null! Can't hook!");
@@ -45846,6 +45904,37 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
             }
 
             original_frender_target_vtable[*display_gamma_index] = (uintptr_t)gamma_increase_fn;
+
+            // UE5: the HDR getters (see viewport_hdr_getter).
+            if (g_hook->has_double_precision()) {
+                const auto base = *display_gamma_index;
+                const bool in_range = base != 0 && base + 3 < original_frender_target_vtable.size();
+                const bool layout_ok = in_range && returns_constant_zero(original_frender_target_vtable[base + 1]) &&
+                                       returns_constant_zero(original_frender_target_vtable[base + 2]) &&
+                                       returns_constant_zero(original_frender_target_vtable[base + 3]);
+
+                // A target that already carries this table (hooked before): leave it.
+                const bool already_hooked =
+                    in_range && s_hdr_getters_base == base &&
+                    original_frender_target_vtable[base + 1] == (uintptr_t)color_gamut_fn;
+
+                if (already_hooked) {
+                    // nothing to do
+                } else if (layout_ok) {
+                    original_frender_target_vtable[base + 1] = (uintptr_t)color_gamut_fn;
+                    original_frender_target_vtable[base + 2] = (uintptr_t)output_format_fn;
+                    original_frender_target_vtable[base + 3] = (uintptr_t)scene_hdr_fn;
+                    s_hdr_getters_base = base;
+                    SPDLOG_INFO("[FRenderTarget] UE5: the scene capture answers the viewport's HDR output (gamut, "
+                                "output format, scene HDR at slots {}..{})", base + 1, base + 3);
+                } else {
+                    s_hdr_getters_base = 0;
+                    SPDLOG_WARN("[FRenderTarget] UE5: the three slots after GetDisplayGamma ({}) are not the HDR "
+                                "getters of a texture render target - the capture stays SDR under an HDR game",
+                                base);
+                }
+            }
+
             vtable = original_frender_target_vtable.data();
             SPDLOG_INFO_EVERY_N_SEC(2, "[FRenderTarget] Hooked FRenderTarget!");
         } else {
