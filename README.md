@@ -186,6 +186,19 @@ stutter every few minutes. Force 1/2 paces presents on the display's vblank
 even while covered, with `t.MaxFPS` uncapped, so there is no second clock to
 beat against.
 
+**Frame Generation** (DX12) — AMD FSR 3.1 frame generation on each eye before
+the 3D image is packed, so every output mode keeps working. The game renders
+half the pairs you see; the other half are generated, and latency rises by
+about one pair interval. Works with Synchronized Sequential, Alternating,
+Native Stereo (including Native Stereo Fix) and Extreme Compatibility Mode; not
+with AFW. It needs a working **Depth Source**; moving objects use the game's
+DLSS or velocity motion vectors when available (Alternating and Synchronized
+Sequential need an active Ghosting Fix for that), otherwise camera motion only.
+The line under the checkbox shows the rendered and generated frame rate per
+eye, or why it is off. Each eye costs about 1.5-2 ms and 150 MB at 1080p, about
+5-6 ms and 430 MB at 4K. Keep `amd_fidelityfx_framegeneration_dx12.dll` in the
+main UU3D folder (the Modern backend looks for it there too).
+
 **HDR Output** — *Force SDR* (the default) switches the game's HDR output off.
 *Follow the Game* lets the game's own HDR through to the 3D output (not with
 Anaglyph or Katanga; experimental with LeiaSR, where ghosting is stronger than
@@ -561,6 +574,12 @@ output only (ignored under HDR), and 3D screenshots are captured without them.
   they were. If a title still comes up short, the manual form of the same fix
   is to pick Windowed at native in the game's video settings. Seen on *RAIN
   CODE* (UE 4.27).
+- **Frame Generation with Extreme Compatibility Mode**: the HUD is part of the
+  game's picture in that mode, not a separate layer, so it is interpolated
+  along with the scene and smears or warps while the camera moves. Under the
+  other rendering methods the HUD is drawn fresh onto every generated pair.
+  Extreme Compatibility Mode also renders each eye at full output resolution,
+  so frame generation costs more there.
 - Both UE4 (float) and UE5 (double-precision) projection paths are supported.
 - Quick sanity check: Side by Side with Separation 0 gives two identical
   halves; raise Separation and nearer-than-convergence objects show crossed
