@@ -3483,7 +3483,31 @@ void VR::update_flat3d_params() {
         // not remember it for the restore.
         const bool hdr_owned_by_uu3d = s_forced.owns(in.engine, now_ms);
 
-        if (decision.force_engine_sdr && (swapchain_hdr || engine_hdr)) {
+        // The swap chain turns HDR up to a second before the engine poll
+        // reports it. A switch-off in that gap never learned that the HDR was
+        // the game's own, so nothing was remembered and Follow the Game had
+        // nothing to bring back (Hellblade 2, HDR switched on in the game's
+        // menu under Force SDR). Ask for the poll now and give it a moment.
+        static std::chrono::steady_clock::time_point s_sdr_awaits_engine{};
+        bool hold_switch_off = false;
+
+        if (decision.force_engine_sdr && swapchain_hdr && !engine_hdr && !hdr_owned_by_uu3d) {
+            const auto now = std::chrono::steady_clock::now();
+
+            if (s_sdr_awaits_engine.time_since_epoch().count() == 0) {
+                s_sdr_awaits_engine = now;
+            }
+
+            hold_switch_off = now - s_sdr_awaits_engine < std::chrono::seconds(2);
+
+            if (hold_switch_off) {
+                m_flat3d_hdr_poll_now.store(true, std::memory_order_release);
+            }
+        } else {
+            s_sdr_awaits_engine = {};
+        }
+
+        if (decision.force_engine_sdr && (swapchain_hdr || engine_hdr) && !hold_switch_off) {
             static std::chrono::steady_clock::time_point last_sdr_nudge{};
             const auto now = std::chrono::steady_clock::now();
 
