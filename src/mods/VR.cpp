@@ -2650,7 +2650,20 @@ void VR::update_hmd_state(bool from_view_extensions, uint32_t frame_count) {
 
     // Allows games running in HDR mode to not have a black UI overlay
     if (m_disable_hdr_compositing->value()) {
-        sdk::set_cvar_data_int(L"SlateRHIRenderer", L"r.HDR.UI.CompositeMode", 0);
+        // As the game had it, read before the first write below.
+        static const std::optional<int> s_game_composite_mode =
+            sdk::get_cvar_int(L"SlateRHIRenderer", L"r.HDR.UI.CompositeMode");
+
+        // 3D Display with Extreme Compatibility Mode and the game's HDR passed
+        // through: the HUD is not captured there. The engine draws it straight
+        // into its HDR backbuffer, and that backbuffer is the eye. Its own HDR
+        // UI pass has to stay on, or the HUD's SDR colors land in the HDR
+        // picture unconverted (Hogwarts Legacy: wrong HUD colors).
+        const bool engine_composites_hud =
+            is_using_flat3d() && m_extreme_compat_mode->value() && flat3d_hdr_decision().passes_hdr();
+
+        sdk::set_cvar_data_int(L"SlateRHIRenderer", L"r.HDR.UI.CompositeMode",
+                               engine_composites_hud ? s_game_composite_mode.value_or(1) : 0);
     }
 
     if (m_disable_blur_widgets->value()) {
