@@ -81,9 +81,23 @@ bool is_dune_awakening_executable_cached();
 // resolution (the render subrect). The evaluate call does not say which.
 constexpr int kNgxDlssFlagMVLowRes = 1 << 1;
 struct Flat3DDlssFeature {
+    bool flags_known{false};
     bool mv_low_res{true};
     uint32_t out_w{0}, out_h{0};
+    // Native Stereo Fix: the game evaluates its one feature twice a frame (the
+    // primary pass = left eye, then the capture pass = right eye), so each
+    // eye's temporal history would be the other eye's picture (shimmering sky
+    // and lights). The frame's second evaluate goes to this second feature,
+    // created with the game's own parameters, instead. Released with the
+    // game's feature, or early when the game never evaluates twice a frame.
+    NVSDK_NGX_Handle* twin{nullptr};
+    uint32_t last_frame{0};
+    uint32_t evals_in_frame{0};
+    uint64_t evaluates{0};
+    uint64_t second_evaluates{0};
+    bool logged_shared{false};
 };
+constexpr uint64_t kFlat3DDlssTwinUnusedEvaluates = 900;
 std::mutex g_flat3d_dlss_features_mtx{};
 std::unordered_map<const NVSDK_NGX_Handle*, Flat3DDlssFeature> g_flat3d_dlss_features{};
 }
@@ -105,15 +119,32 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_CreateFeature(
             NVSDK_NGX_SUCCEED(InParameters->Get(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, &create_flags));
         InParameters->Get(NVSDK_NGX_Parameter_OutWidth, &out_w);
         InParameters->Get(NVSDK_NGX_Parameter_OutHeight, &out_h);
-        if (have_flags) {
-            Flat3DDlssFeature f{};
-            f.mv_low_res = (create_flags & kNgxDlssFlagMVLowRes) != 0;
-            f.out_w = out_w;
-            f.out_h = out_h;
-            {
-                std::scoped_lock lock{g_flat3d_dlss_features_mtx};
-                g_flat3d_dlss_features[*OutHandle] = f;
+        Flat3DDlssFeature f{};
+        f.flags_known = have_flags;
+        f.mv_low_res = !have_flags || (create_flags & kNgxDlssFlagMVLowRes) != 0;
+        f.out_w = out_w;
+        f.out_h = out_h;
+        // Flat3D Native Stereo Fix: a second feature for the right eye's pass
+        // (see Flat3DDlssFeature::twin), from the same parameters on the same list.
+        if (NVSDK_NGX_SUCCEED(result) && vr->is_using_flat3d() && vr->is_using_native_stereo() &&
+            vr->is_native_stereo_fix_enabled()) {
+            NVSDK_NGX_Handle* twin = nullptr;
+            const auto twin_result =
+                NVSDK_NGX_D3D12_CreateFeature_Hook.call<NVSDK_NGX_Result>(InCmdList, InFeatureID, InParameters, &twin);
+            if (NVSDK_NGX_SUCCEED(twin_result) && twin != nullptr && twin != *OutHandle) {
+                f.twin = twin;
+                spdlog::info("[Flat3D][dlss] Native Stereo Fix: second DLSS feature created for the right eye's pass");
+            } else {
+                spdlog::warn("[Flat3D][dlss] Native Stereo Fix: no second DLSS feature (result 0x{:x}) - both eyes "
+                             "share one temporal history",
+                             (uint32_t)twin_result);
             }
+        }
+        {
+            std::scoped_lock lock{g_flat3d_dlss_features_mtx};
+            g_flat3d_dlss_features[*OutHandle] = f;
+        }
+        if (have_flags) {
             spdlog::info("[Flat3D][framegen] DLSS feature created: flags=0x{:x} output {}x{}, motion vectors at the {} resolution",
                          create_flags, out_w, out_h, f.mv_low_res ? "render" : "output");
         }
@@ -128,9 +159,16 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_Handle* InHandle) {
     const auto& vr = VR::get();
     if (vr->vrNoneDLSSHandleMap.contains(InHandle))
         vr->vrNoneDLSSHandleMap.erase(InHandle);
+    NVSDK_NGX_Handle* twin = nullptr;
     {
         std::scoped_lock lock{g_flat3d_dlss_features_mtx};
-        g_flat3d_dlss_features.erase(InHandle);
+        if (const auto it = g_flat3d_dlss_features.find(InHandle); it != g_flat3d_dlss_features.end()) {
+            twin = it->second.twin;
+            g_flat3d_dlss_features.erase(it);
+        }
+    }
+    if (twin != nullptr) {
+        NVSDK_NGX_D3D12_ReleaseFeature_Hook.call<NVSDK_NGX_Result>(twin);
     }
     return result;
 }
@@ -239,7 +277,8 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
                 Flat3DDlssFeature feature{};
                 {
                     std::scoped_lock lock{g_flat3d_dlss_features_mtx};
-                    if (const auto it = g_flat3d_dlss_features.find(InFeatureHandle); it != g_flat3d_dlss_features.end()) {
+                    if (const auto it = g_flat3d_dlss_features.find(InFeatureHandle);
+                        it != g_flat3d_dlss_features.end() && it->second.flags_known) {
                         feature = it->second;
                         known = true;
                     }
@@ -406,7 +445,47 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
     }
     if (!InFeatureHandle)
         return NVSDK_NGX_Result_Success;
-    auto result = NVSDK_NGX_D3D12_EvaluateFeature_Hook.call<NVSDK_NGX_Result>(InCmdList, InFeatureHandle, InParameters, InCallback);
+    // Flat3D Native Stereo Fix: the frame's second evaluate of a feature is the
+    // right eye's pass and runs on that feature's twin (its own history).
+    const NVSDK_NGX_Handle* eval_handle = InFeatureHandle;
+    NVSDK_NGX_Handle* unused_twin = nullptr;
+    bool log_shared = false;
+    {
+        std::scoped_lock lock{g_flat3d_dlss_features_mtx};
+        if (const auto it = g_flat3d_dlss_features.find(InFeatureHandle); it != g_flat3d_dlss_features.end()) {
+            auto& f = it->second;
+            const uint32_t frame = (uint32_t)vr->get_render_frame_count();
+            if (f.evaluates != 0 && f.last_frame == frame) {
+                ++f.evals_in_frame;
+            } else {
+                f.last_frame = frame;
+                f.evals_in_frame = 1;
+            }
+            ++f.evaluates;
+            if (f.evals_in_frame >= 2) {
+                ++f.second_evaluates;
+                if (f.twin != nullptr) {
+                    eval_handle = f.twin;
+                } else if (!f.logged_shared && vr->is_using_flat3d() && vr->is_native_stereo_fix_enabled()) {
+                    f.logged_shared = true;
+                    log_shared = true;
+                }
+            } else if (f.twin != nullptr && f.second_evaluates == 0 && f.evaluates > kFlat3DDlssTwinUnusedEvaluates) {
+                unused_twin = f.twin;
+                f.twin = nullptr;
+            }
+        }
+    }
+    if (log_shared) {
+        spdlog::warn("[Flat3D][dlss] this DLSS feature is evaluated twice a frame and has no second feature "
+                     "(created before Native Stereo Fix was on) - both eyes share one temporal history until the "
+                     "game recreates it (change the resolution or the DLSS quality)");
+    }
+    if (unused_twin != nullptr) {
+        NVSDK_NGX_D3D12_ReleaseFeature_Hook.call<NVSDK_NGX_Result>(unused_twin);
+        spdlog::info("[Flat3D][dlss] second DLSS feature released (the game evaluates this feature once a frame)");
+    }
+    auto result = NVSDK_NGX_D3D12_EvaluateFeature_Hook.call<NVSDK_NGX_Result>(InCmdList, eval_handle, InParameters, InCallback);
     return result;
 }
 

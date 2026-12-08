@@ -101,90 +101,6 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
-// Other-eye object motion (InputResolver::borrow_object_motion). One thread per
-// pixel of the destination eye (the one without motion vectors of its own):
-//   1. its own camera term, exactly as the resolve pass builds it (rows x, y, w
-//      of that eye's Reproj);
-//   2. the surface point in the source eye's view of the same frame (Cross);
-//      depth there = d / w' (scaled by the near planes' ratio); the source eye
-//      sees the point when its resolved depth at that texel agrees within
-//      DepthTol (relative) - otherwise another surface covers it there;
-//   3. the source eye's object motion at that texel = its resolved vector minus
-//      its own camera term (its Reproj on its own depth); a vector of at least
-//      MinObject px (and above the half-float rounding of the stored vector) is
-//      added to the destination's camera term.
-const char* const g_borrow_hlsl = R"(
-Texture2D<float> DstDepth : register(t0);
-Texture2D<float> SrcDepth : register(t1);
-Texture2D<float2> SrcMotion : register(t2);
-RWTexture2D<float2> OutMotion : register(u0);
-cbuffer Constants : register(b0) {
-    float4 DstRx;
-    float4 DstRy;
-    float4 DstRw;
-    float4 SrcRx;
-    float4 SrcRy;
-    float4 SrcRw;
-    float4 CrossRx;
-    float4 CrossRy;
-    float4 CrossRw;
-    float4 DstProj;
-    float4 SrcProj;
-    uint Width;
-    uint Height;
-    float DstInvNear;
-    float SrcInvNear;
-    float DepthTol;
-    float MinObject;
-    uint Pad0;
-    uint Pad1;
-};
-float4 view_h(float2 uv, float4 proj, float inv_d) {
-    const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    return float4((ndc.x + proj.z) / proj.x, (ndc.y + proj.w) / proj.y, -1.0, inv_d);
-}
-bool to_pixels(float4 rx, float4 ry, float4 rw, float4 h, float2 size, out float2 p, out float w) {
-    w = dot(rw, h);
-    p = float2(0.0, 0.0);
-    if (!(w > 1e-6)) { return false; }
-    const float2 ndc = float2(dot(rx, h), dot(ry, h)) / w;
-    p = float2((ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5) * size;
-    return true;
-}
-[numthreads(8, 8, 1)]
-void cs_main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= Width || id.y >= Height) { return; }
-    const float2 size = float2((float)Width, (float)Height);
-    const float2 pix = float2(id.xy) + 0.5;
-    const float d = saturate(DstDepth.Load(int3(id.xy, 0)));
-    const float4 h = view_h(pix / size, DstProj, d * DstInvNear);
-    float2 prev;
-    float pw;
-    float2 mv = float2(0.0, 0.0);
-    if (to_pixels(DstRx, DstRy, DstRw, h, size, prev, pw)) { mv = prev - pix; }
-    float2 spix;
-    float cw;
-    if (to_pixels(CrossRx, CrossRy, CrossRw, h, size, spix, cw) && all(spix >= 0.0) && all(spix < size)) {
-        const int2 st = int2(floor(spix));
-        const float ds = saturate(SrcDepth.Load(int3(st, 0)));
-        const float expect = saturate(d / cw * (DstInvNear / SrcInvNear));
-        if (abs(ds - expect) <= DepthTol * max(ds, expect) + 1e-7) {
-            const float2 sm = SrcMotion.Load(int3(st, 0));
-            const float2 sc = float2(st) + 0.5;
-            const float4 hs = view_h(sc / size, SrcProj, ds * SrcInvNear);
-            float2 sprev;
-            float sw;
-            if (to_pixels(SrcRx, SrcRy, SrcRw, hs, size, sprev, sw)) {
-                const float2 obj = sm - (sprev - sc);
-                const float2 floor_px = max(MinObject, abs(sm) * 0.002);
-                if (any(abs(obj) >= floor_px) && all(abs(obj) < size * 4.0)) { mv += obj; }
-            }
-        }
-    }
-    OutMotion[id.xy] = mv;
-}
-)";
-
 // Reprojected eye depth (Native Stereo Fix left eye): see DepthReprojector.
 //   cs_clear: Splat = 0 (no sample).
 //   cs_splat: one thread per SOURCE texel of the source eye; h as in the resolve
@@ -285,34 +201,6 @@ struct ResolveConstants {
 };
 static_assert(sizeof(ResolveConstants) == 36 * 4, "root constant count");
 constexpr uint32_t kRootConstants = sizeof(ResolveConstants) / 4;
-
-struct BorrowConstants {
-    float dst_r[3][4];   // rows x, y, w of the destination eye's Reproj (previous clip from its current h)
-    float src_r[3][4];   // the same of the source eye
-    float cross_r[3][4]; // rows x, y, w of P_src * inverse(V_src) * V_dst (same frame)
-    float dst_proj[4];   // P00, P11, P20, P21
-    float src_proj[4];
-    uint32_t w;
-    uint32_t h;
-    float dst_inv_near;
-    float src_inv_near;
-    float depth_tol;
-    float min_object;
-    uint32_t pad[2];
-};
-static_assert(sizeof(BorrowConstants) == 52 * 4, "root constant count");
-constexpr uint32_t kBorrowRootConstants = sizeof(BorrowConstants) / 4;
-
-// Rows x, y and w of a column-major 4x4 (m[col * 4 + row]).
-template <typename T>
-void rows_xyw(const T* m, float out[3][4]) {
-    static constexpr int kRows[3]{0, 1, 3};
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            out[r][c] = (float)m[c * 4 + kRows[r]];
-        }
-    }
-}
 
 // SRV format of a motion source (float = DLSS vectors, unorm = UE velocity).
 DXGI_FORMAT motion_srv_format(DXGI_FORMAT f, bool unorm) {
@@ -1232,55 +1120,6 @@ bool InputResolver::init(ID3D12Device* device) {
         return false;
     }
 
-    // The other-eye object motion pass (borrow_object_motion). Optional: a
-    // failure here only leaves that pass off.
-    {
-        D3D12_DESCRIPTOR_RANGE br[2]{};
-        br[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        br[0].NumDescriptors = 3; // t0 dst depth, t1 source depth, t2 source motion
-        br[0].BaseShaderRegister = 0;
-        br[0].OffsetInDescriptorsFromTableStart = 0;
-        br[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-        br[1].NumDescriptors = 1; // u0 dst motion
-        br[1].BaseShaderRegister = 0;
-        br[1].OffsetInDescriptorsFromTableStart = 3;
-        D3D12_ROOT_PARAMETER bp[2]{};
-        bp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        bp[0].Constants.ShaderRegister = 0;
-        bp[0].Constants.Num32BitValues = kBorrowRootConstants;
-        bp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        bp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        bp[1].DescriptorTable.NumDescriptorRanges = 2;
-        bp[1].DescriptorTable.pDescriptorRanges = br;
-        bp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        D3D12_ROOT_SIGNATURE_DESC brs{};
-        brs.NumParameters = 2;
-        brs.pParameters = bp;
-        Microsoft::WRL::ComPtr<ID3DBlob> b_blob{}, b_err{}, b_cs{};
-        m_borrow_status = "pass unavailable (root signature, shader or PSO creation failed)";
-        if (FAILED(D3D12SerializeRootSignature(&brs, D3D_ROOT_SIGNATURE_VERSION_1, &b_blob, &b_err)) ||
-            FAILED(device->CreateRootSignature(0, b_blob->GetBufferPointer(), b_blob->GetBufferSize(),
-                                               IID_PPV_ARGS(&m_borrow_root_sig)))) {
-            log_message(LogLevel::WARN, "[Flat3D][framegen] other-eye motion pass: root signature creation failed");
-        } else if (FAILED(D3DCompile(g_borrow_hlsl, strlen(g_borrow_hlsl), "flat3d_framegen_borrow", nullptr, nullptr,
-                                     "cs_main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &b_cs, &b_err))) {
-            log_message(LogLevel::WARN, "[Flat3D][framegen] other-eye motion pass: shader compile failed: %s",
-                        b_err != nullptr ? (const char*)b_err->GetBufferPointer() : "?");
-        } else {
-            D3D12_COMPUTE_PIPELINE_STATE_DESC bpso{};
-            bpso.pRootSignature = m_borrow_root_sig.Get();
-            bpso.CS = {b_cs->GetBufferPointer(), b_cs->GetBufferSize()};
-            if (FAILED(device->CreateComputePipelineState(&bpso, IID_PPV_ARGS(&m_borrow_pso)))) {
-                log_message(LogLevel::WARN, "[Flat3D][framegen] other-eye motion pass: compute PSO creation failed");
-            } else {
-                m_borrow_status = "not used yet";
-            }
-        }
-        if (m_borrow_pso == nullptr) {
-            m_borrow_root_sig.Reset();
-        }
-    }
-
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     hd.NumDescriptors = kDescriptorSets * kDescriptorsPerSet;
@@ -1318,20 +1157,12 @@ void InputResolver::shutdown() {
     m_graveyard.clear();
     m_pso.Reset();
     m_root_sig.Reset();
-    m_borrow_pso.Reset();
-    m_borrow_root_sig.Reset();
-    m_borrow_status = "not used yet";
     m_heap.Reset();
     m_device = nullptr;
     m_ready = false;
     m_attempted = false;
     m_status = "not initialised";
     m_last_fail_logged = nullptr;
-}
-
-const char* InputResolver::borrow_status() const {
-    std::scoped_lock lock{m_mtx};
-    return m_borrow_status;
 }
 
 void InputResolver::reset_eye(int eye) {
@@ -1640,15 +1471,6 @@ bool InputResolver::resolve_eye(ID3D12GraphicsCommandList* cmd, int eye, uint32_
     out.tier = tier;
     out.frame = frame;
 
-    e.last_valid = true;
-    e.last_had_prev = have_prev;
-    e.last_frame = frame;
-    e.last_cam = cur;
-    for (int i = 0; i < 16; ++i) {
-        e.last_reproj[i] = k.reproj[i];
-    }
-    e.last_tier = tier;
-
     e.prev = cur;
     e.have_prev = true;
     m_resolves++;
@@ -1658,115 +1480,6 @@ bool InputResolver::resolve_eye(ID3D12GraphicsCommandList* cmd, int eye, uint32_
         m_status = "ready";
         m_last_fail_logged = nullptr;
     }
-    return true;
-}
-
-bool InputResolver::borrow_object_motion(ID3D12GraphicsCommandList* cmd, int dst_eye, uint32_t frame,
-                                         EyeInputs& dst_inputs) {
-    std::scoped_lock lock{m_mtx};
-    if (!m_ready || cmd == nullptr || dst_eye < 0 || dst_eye > 1) {
-        return false;
-    }
-    if (m_borrow_pso == nullptr) {
-        return false; // m_borrow_status says why since init()
-    }
-    auto& dst = m_eye[dst_eye];
-    auto& src = m_eye[1 - dst_eye];
-    if (!dst.last_valid || !src.last_valid || dst.last_frame != frame || src.last_frame != frame ||
-        dst.mv_out == nullptr || dst.depth_out == nullptr || src.mv_out == nullptr || src.depth_out == nullptr) {
-        m_borrow_status = "an eye was not resolved for this frame";
-        return false;
-    }
-    if (dst.w != src.w || dst.h != src.h || dst.w == 0 || dst.h == 0) {
-        m_borrow_status = "the eyes' input sizes differ";
-        return false;
-    }
-    if (dst.last_tier != MotionTier::CAMERA_ONLY) {
-        m_borrow_status = "the eye has motion vectors of its own";
-        return false;
-    }
-    if (src.last_tier == MotionTier::CAMERA_ONLY) {
-        m_borrow_status = "the other eye has camera-only vectors too";
-        return false;
-    }
-    if (!dst.last_had_prev || !src.last_had_prev) {
-        // First frame after a reset: no camera term to split the object motion
-        // from. The eye's dispatch is a reset (it reads no vectors), so nothing
-        // is recorded, but the tier is reported as it will be from the next
-        // frame on - it must not change one frame after every reset.
-        dst_inputs.tier = src.last_tier;
-        dst_inputs.motion_from_other_eye = true;
-        m_borrow_status = "used (reset frame: nothing to rewrite)";
-        return true;
-    }
-
-    // The destination eye's surface point in the source eye's view of the same frame.
-    M4d src_world_to_view{};
-    if (!inverse(to_d(src.last_cam.view_to_world), src_world_to_view)) {
-        m_borrow_status = "the other eye's camera matrix is singular";
-        return false;
-    }
-    const M4d cross = mul(to_d(src.last_cam.projection), mul(src_world_to_view, to_d(dst.last_cam.view_to_world)));
-
-    BorrowConstants k{};
-    rows_xyw(dst.last_reproj, k.dst_r);
-    rows_xyw(src.last_reproj, k.src_r);
-    rows_xyw(cross.m, k.cross_r);
-    const auto proj4 = [](const CameraRecord& c, float out[4]) {
-        out[0] = c.projection.m[0];         // [0][0]
-        out[1] = c.projection.m[5];         // [1][1]
-        out[2] = c.projection.m[2 * 4];     // [2][0]
-        out[3] = c.projection.m[2 * 4 + 1]; // [2][1]
-    };
-    proj4(dst.last_cam, k.dst_proj);
-    proj4(src.last_cam, k.src_proj);
-    k.w = dst.w;
-    k.h = dst.h;
-    k.dst_inv_near = 1.0f / dst.last_cam.near_m;
-    k.src_inv_near = 1.0f / src.last_cam.near_m;
-    k.depth_tol = kBorrowDepthTolerance;
-    k.min_object = kBorrowMinObjectPx;
-
-    const uint32_t set = m_set;
-    m_set = (m_set + 1) % kDescriptorSets;
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu = m_heap->GetCPUDescriptorHandleForHeapStart();
-    D3D12_GPU_DESCRIPTOR_HANDLE gpu = m_heap->GetGPUDescriptorHandleForHeapStart();
-    cpu.ptr += (SIZE_T)set * kDescriptorsPerSet * m_descriptor_size;
-    gpu.ptr += (UINT64)set * kDescriptorsPerSet * m_descriptor_size;
-    const auto at = [&](uint32_t i) {
-        D3D12_CPU_DESCRIPTOR_HANDLE h = cpu;
-        h.ptr += (SIZE_T)i * m_descriptor_size;
-        return h;
-    };
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Texture2D.MipLevels = 1;
-    srv.Format = DXGI_FORMAT_R32_FLOAT;
-    m_device->CreateShaderResourceView(dst.depth_out.Get(), &srv, at(0));
-    m_device->CreateShaderResourceView(src.depth_out.Get(), &srv, at(1));
-    srv.Format = DXGI_FORMAT_R16G16_FLOAT;
-    m_device->CreateShaderResourceView(src.mv_out.Get(), &srv, at(2));
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    uav.Format = DXGI_FORMAT_R16G16_FLOAT;
-    m_device->CreateUnorderedAccessView(dst.mv_out.Get(), nullptr, &uav, at(3));
-
-    // Every input rests in NON_PIXEL_SHADER_RESOURCE; only the output moves.
-    constexpr auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    transition(cmd, dst.mv_out.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    ID3D12DescriptorHeap* heaps[] = {m_heap.Get()};
-    cmd->SetDescriptorHeaps(1, heaps);
-    cmd->SetComputeRootSignature(m_borrow_root_sig.Get());
-    cmd->SetPipelineState(m_borrow_pso.Get());
-    cmd->SetComputeRoot32BitConstants(0, kBorrowRootConstants, &k, 0);
-    cmd->SetComputeRootDescriptorTable(1, gpu);
-    cmd->Dispatch((dst.w + 7) / 8, (dst.h + 7) / 8, 1);
-    transition(cmd, dst.mv_out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
-
-    dst_inputs.tier = src.last_tier;
-    dst_inputs.motion_from_other_eye = true;
-    m_borrow_status = "used";
     return true;
 }
 

@@ -6726,17 +6726,6 @@ void VR::on_draw_sidebar_flat3d() {
             }
         }
 
-        if (m_flat3d_framegen_debug_right_motion->should_draw_option()) {
-            m_flat3d_framegen_debug_right_motion->draw("Frame Gen Debug: Right Eye Motion");
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Debug for Frame Generation with Native Stereo Fix: where the right eye's\n"
-                                  "motion vectors come from. Borrowed from Left Eye is the normal behaviour.\n"
-                                  "Camera Only ignores moving objects. Own Vectors uses the motion vectors\n"
-                                  "the game gives DLSS for the right eye's own pass (needs DLSS on).\n"
-                                  "For comparing artifacts in the right eye.");
-            }
-        }
-
         // Advanced option: drawn (and given a tooltip) only in the advanced view.
         if (m_flat3d_framegen_probe->should_draw_option()) {
             m_flat3d_framegen_probe->draw("Frame Gen Cadence Probe");

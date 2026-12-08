@@ -106,17 +106,6 @@ public:
         // view; w == 0: the eye's half of a double-wide depth, or the whole of a
         // single-width one).
         uint32_t depth_rect_eye[2][4]{};
-        // Native: eyes whose motion vector tiers 1 / 2 may be used (with
-        // mv_tiers_allowed); a masked eye uses the camera tier and mv_masked_why
-        // says why (NSF right eye: its capture pass shares the left pass's
-        // engine inputs).
-        uint8_t mv_tier_eyes{0b11};
-        const char* mv_masked_why{""}; // static string
-        // Native: masked eyes that take the OTHER eye's object motion through
-        // depth instead (framegen::InputResolver::borrow_object_motion; NSF
-        // right eye). mv_borrowed_note: what the log / UI say when it did.
-        uint8_t mv_borrow_eyes{0};
-        const char* mv_borrowed_note{""}; // static string
         uint8_t debug_show{0};   // 0 = normal, 1 = generated frames only, 2 = real frames only
         bool debug_view{false};  // FSR debug view in the generated output
         // The Flat3D depth source of THIS present (the draw this present shows)

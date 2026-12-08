@@ -127,9 +127,6 @@ struct EyeInputs {
     float camera_forward[3]{0.0f, 0.0f, -1.0f};
     bool reset_hint{false};                             // no previous camera, or the camera jumped
     MotionTier tier{MotionTier::CAMERA_ONLY};
-    // The tier's object motion was taken from the other eye's vectors through
-    // depth (InputResolver::borrow_object_motion); tier names that eye's tier.
-    bool motion_from_other_eye{false};
     uint32_t frame{0};                                  // engine frame the inputs describe (informational)
 };
 

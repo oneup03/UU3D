@@ -1535,19 +1535,6 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
             fg_in.nsf_left_why = fg_nsf_why;
             fg_in.nsf_dlss_evaluates = fg_nsf_dlss_evals;
             fg_in.nsf_dsv_windows = dsv_tw.windows;
-            // The capture pass of the right eye has motion vectors of its own:
-            // its DLSS evaluate (view 1 of the frame) or its UE velocity pass
-            // (VelocityHarvest two_passes). Debug (temporary,
-            // VR::flat3d_framegen_debug_right_eye_motion): 2 = those (default),
-            // 0 = the left eye's object motion through the right eye's depth
-            // (InputResolver::borrow_object_motion), 1 = camera motion only.
-            const auto right_motion = vr->flat3d_framegen_debug_right_eye_motion();
-            fg_in.mv_tier_eyes = right_motion == 2 ? 0b11 : 0b01;
-            fg_in.mv_borrow_eyes = right_motion == 0 ? 0b10 : 0;
-            fg_in.mv_masked_why = "Native Stereo Fix right eye: camera motion only (its capture pass has no motion "
-                                  "vectors of its own)";
-            fg_in.mv_borrowed_note = "Native Stereo Fix right eye: moving objects from the left eye's vectors, "
-                                     "looked up through depth (its capture pass has none of its own)";
         }
         for (int v = 0; v < 2; ++v) {
             for (int i = 0; i < 4; ++i) {
