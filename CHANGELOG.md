@@ -72,7 +72,10 @@ bases depending on which branch produced them.
   - Why HDR looked washed out before: UU3D made the game render its eyes in
     8 bits and then encoded them to HDR a second time. The eyes now keep the
     game's 10-bit or floating-point HDR format, including the right eye under
-    *Native Stereo Fix* on Unreal Engine 4, and are passed through untouched.
+    *Native Stereo Fix*, and are passed through untouched. On Unreal Engine 5
+    the Native Stereo Fix capture is also tone-mapped for HDR like the game's
+    own picture (left on its own it renders SDR, so the right eye came out
+    darker and in other colors than the left).
   - The HUD, the UU3D menu and the cursor are drawn at the Windows *SDR
     content brightness* (*HUD Brightness: Auto*), or at a level you set.
   - 3D screenshots of an HDR picture are saved as a normal SDR JPG.
@@ -109,8 +112,7 @@ bases depending on which branch produced them.
     swap chain in 10 bits, and Windows accepting HDR10 on it; if not, the
     status line says so and it stays SDR. If an older game stays SDR, try
     turning on Windows 11's *Optimizations for windowed games*.
-  - Not yet: *Native Stereo Fix* on Unreal Engine 5. Windows Auto HDR is
-    neither switched on nor blocked by UU3D.
+  - Windows Auto HDR is neither switched on nor blocked by UU3D.
 - **Launcher: a 3D Output Mode override for every game.** A new dropdown in
   the launcher (UU3DInjector), in the row under *Auto inject*: *Use profile
   setting* (the default) or one of the output modes. The chosen mode is used
