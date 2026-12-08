@@ -73,8 +73,8 @@ public:
     // never patched, because UE makes thousands of these calls per frame.
     enum CopyDescriptorsGuardMode : int32_t {
         COPY_DESCRIPTORS_GUARD_OFF = 0,
-        COPY_DESCRIPTORS_GUARD_LOG = 1,              // log bad source descriptors, then copy as asked
-        COPY_DESCRIPTORS_GUARD_LOG_AND_SUBSTITUTE = 2 // log, and copy a null descriptor in place of each bad one
+        COPY_DESCRIPTORS_GUARD_LOG = 1,              // on a driver fault: log the offending descriptor, then crash as before
+        COPY_DESCRIPTORS_GUARD_LOG_AND_SUBSTITUTE = 2 // on a driver fault: log, copy a null descriptor in its place, carry on
     };
 
     bool is_hooked() {
