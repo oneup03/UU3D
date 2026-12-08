@@ -1542,8 +1542,12 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
             // The right eye takes the left eye's object motion through its own
             // depth instead (InputResolver::borrow_object_motion); camera motion
             // only when that does not apply (the left eye on the camera tier).
-            fg_in.mv_tier_eyes = 0b01;
-            fg_in.mv_borrow_eyes = vr->flat3d_framegen_debug_no_borrow() ? 0u : 0b10u;
+            // Debug (temporary, VR::flat3d_framegen_debug_right_eye_motion): 1 =
+            // camera only, 2 = the capture pass's own DLSS vectors (its evaluate
+            // is captured as view 1 of the frame).
+            const auto right_motion = vr->flat3d_framegen_debug_right_eye_motion();
+            fg_in.mv_tier_eyes = right_motion == 2 ? 0b11 : 0b01;
+            fg_in.mv_borrow_eyes = right_motion == 0 ? 0b10 : 0;
             fg_in.mv_masked_why = "Native Stereo Fix right eye: camera motion only (its capture pass has no motion "
                                   "vectors of its own)";
             fg_in.mv_borrowed_note = "Native Stereo Fix right eye: moving objects from the left eye's vectors, "

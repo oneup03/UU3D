@@ -2560,6 +2560,13 @@ void framegen_pick_motion(const Flat3DCompositorD3D12::FrameGenInput& in, uint32
                : ds.refused != 0  ? "DLSS motion vectors refused (unsupported format or region)"
                                   : "no DLSS motion vectors seen (DLSS off, or the game does not use it)";
 
+    // Native Stereo Fix right eye: the one UE velocity capture of the frame is
+    // the left pass's (VelocityHarvest first_only). Never this eye's.
+    if (in.nsf && eye == 1) {
+        p.vel_why = "Native Stereo Fix right eye: the UE velocity capture is the left pass's";
+        return;
+    }
+
     if (framegen::velocity_ring().find(frame, p.keep)) {
         use(framegen::MotionTier::UE_VELOCITY);
         // Native double-wide: the capture holds both views; this eye's half.
@@ -4034,6 +4041,26 @@ void Flat3DCompositorD3D12::record_raw_eye_dump(ID3D12GraphicsCommandList* cmd, 
         m_raw_dump_framegen = m_raw_dump_framegen || framegen_ran;
     }
 
+    // Frame generation's own inputs as the resolver left them (depth R32F
+    // reversed-Z, motion R16G16F in pixels, previous minus current): what FSR
+    // was given for each eye. They keep the last resolve's content on a
+    // present-only present. Resting in NON_PIXEL_SHADER_RESOURCE.
+    if (framegen_ran && m_fg != nullptr) {
+        constexpr auto kRest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        for (int eye = 0; eye < 2; ++eye) {
+            ID3D12Resource* const srcs[2]{m_fg->resolver.depth_texture(eye), m_fg->resolver.motion_texture(eye)};
+            ComPtr<ID3D12Resource>* const dsts[2]{&m_raw_dump_fg_depth[eye], &m_raw_dump_fg_motion[eye]};
+            for (int k = 0; k < 2; ++k) {
+                if (srcs[k] == nullptr || *dsts[k] != nullptr || !make_copy(srcs[k], *dsts[k])) {
+                    continue;
+                }
+                barrier(cmd, srcs[k], kRest, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                cmd->CopyResource(dsts[k]->Get(), srcs[k]);
+                barrier(cmd, srcs[k], D3D12_RESOURCE_STATE_COPY_SOURCE, kRest);
+            }
+        }
+    }
+
     // The Native Stereo Fix capture itself, in its own format: whether the
     // capture pass writes the same encoding as the main pass is the question.
     // Back in RENDER_TARGET (kEngineSrcColor) after the ingest.
@@ -4090,6 +4117,17 @@ bool Flat3DCompositorD3D12::save_raw_eye_dump(ID3D12CommandQueue* queue, const s
 
     if (m_raw_dump_framegen) {
         spdlog::info("[Flat3D][hdr] raw eye dump: frame generation was running - an eye may be a generated one");
+    }
+
+    for (int eye = 0; eye < 2; ++eye) {
+        if (m_raw_dump_fg_depth[eye] != nullptr) {
+            save(m_raw_dump_fg_depth[eye].Get(), eye == 0 ? L"fg_depth_L_" : L"fg_depth_R_");
+        }
+        if (m_raw_dump_fg_motion[eye] != nullptr) {
+            save(m_raw_dump_fg_motion[eye].Get(), eye == 0 ? L"fg_motion_L_" : L"fg_motion_R_");
+        }
+        m_raw_dump_fg_depth[eye].Reset();
+        m_raw_dump_fg_motion[eye].Reset();
     }
 
     m_raw_dump_eye[0].Reset();
@@ -4611,6 +4649,10 @@ void Flat3DCompositorD3D12::reset() {
     m_raw_dump_eye[0].Reset();
     m_raw_dump_eye[1].Reset();
     m_raw_dump_capture.Reset();
+    for (int eye = 0; eye < 2; ++eye) {
+        m_raw_dump_fg_depth[eye].Reset();
+        m_raw_dump_fg_motion[eye].Reset();
+    }
     // Pair textures, FFX contexts, resolver outputs: the ring contexts above have
     // waited for their work, so this is GPU idle for everything we submitted.
     framegen_release();
