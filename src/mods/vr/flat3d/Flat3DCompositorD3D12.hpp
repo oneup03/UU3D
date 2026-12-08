@@ -510,6 +510,9 @@ private:
     bool m_raw_dump_framegen{false}; // frame generation ran on a present the dump took an eye from
     ComPtr<ID3D12Resource> m_raw_dump_eye[2]{};
     ComPtr<ID3D12Resource> m_raw_dump_capture{};
+    // Frame generation's resolved inputs per eye (debug): depth and motion vectors.
+    ComPtr<ID3D12Resource> m_raw_dump_fg_depth[2]{};
+    ComPtr<ID3D12Resource> m_raw_dump_fg_motion[2]{};
 
     // HUD anchor constants (b1): per-ring-slot upload buffers, persistently
     // mapped. Depth-adaptive HUD state is refreshed per composite.

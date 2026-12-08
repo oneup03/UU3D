@@ -6726,12 +6726,14 @@ void VR::on_draw_sidebar_flat3d() {
             }
         }
 
-        if (m_flat3d_framegen_debug_no_borrow->should_draw_option()) {
-            m_flat3d_framegen_debug_no_borrow->draw("Frame Gen Debug: Right Eye Camera Motion Only");
+        if (m_flat3d_framegen_debug_right_motion->should_draw_option()) {
+            m_flat3d_framegen_debug_right_motion->draw("Frame Gen Debug: Right Eye Motion");
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Debug for Frame Generation with Native Stereo Fix: the right eye stops\n"
-                                  "borrowing the left eye's motion vectors and interpolates on camera\n"
-                                  "motion alone. For comparing artifacts in the right eye. Leave off.");
+                ImGui::SetTooltip("Debug for Frame Generation with Native Stereo Fix: where the right eye's\n"
+                                  "motion vectors come from. Borrowed from Left Eye is the normal behaviour.\n"
+                                  "Camera Only ignores moving objects. Own Vectors uses the motion vectors\n"
+                                  "the game gives DLSS for the right eye's own pass (needs DLSS on).\n"
+                                  "For comparing artifacts in the right eye.");
             }
         }
 
