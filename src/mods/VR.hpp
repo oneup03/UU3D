@@ -767,6 +767,9 @@ public:
     }
     // Debug: the NSF left-eye depth copy feeds the depth readback (see the option).
     bool flat3d_framegen_nsf_left_depth_probe() const { return m_flat3d_framegen_nsf_left_probe->value(); }
+    // Debug (temporary): the Native Stereo Fix right eye does not borrow the
+    // left eye's object motion and interpolates on camera motion alone.
+    bool flat3d_framegen_debug_no_borrow() const { return m_flat3d_framegen_debug_no_borrow->value(); }
 
     bool is_using_native_stereo() const {
         return m_rendering_method->value() == RenderingMethod::NATIVE_STEREO &&
@@ -1903,6 +1906,9 @@ private:
     const ModCombo::Ptr m_flat3d_framegen_debug_show{ ModCombo::create(generate_name("Flat3D_FrameGenDebugShow"), s_flat3d_framegen_debug_show_names, 0, true) };
     // Debug (advanced): FSR's own debug view drawn into the generated eyes.
     const ModToggle::Ptr m_flat3d_framegen_debug_view{ ModToggle::create(generate_name("Flat3D_FrameGenDebugView"), false, true) };
+    // Debug (advanced, temporary): A/B for artifacts in the generated right eye
+    // under the Native Stereo Fix (Jedi: Survivor) - see the accessor.
+    const ModToggle::Ptr m_flat3d_framegen_debug_no_borrow{ ModToggle::create(generate_name("Flat3D_FrameGenDebugNoBorrow"), false, true) };
     // A 3D screenshot capture is running (set by the D3D12 side; frame
     // generation stands down so the capture holds real pairs).
     std::atomic<bool> m_flat3d_framegen_screenshot{false};
@@ -2235,6 +2241,7 @@ public:
             *m_flat3d_framegen,
             *m_flat3d_framegen_debug_show,
             *m_flat3d_framegen_debug_view,
+            *m_flat3d_framegen_debug_no_borrow,
             *m_flat3d_framegen_probe,
             *m_flat3d_framegen_nsf_left_probe,
             *m_flat3d_hdr_output,
