@@ -1902,6 +1902,13 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
     clear_ui(cmd, ui_tex, params);
     output_pair(cmd, backbuffer, out_w, out_h, hwnd, params);
 
+    // TEMPORARY (brightness flicker hunt): the raw eye dump's burst - this
+    // present's final backbuffer and both eye caches as shown.
+    if (m_raw_dump_active && m_raw_burst_n < kRawBurstPresents) {
+        record_raw_eye_burst(cmd, backbuffer, params, eye_refresh_mask, framegen_ran, framegen_alpha_mask,
+                             present_kind, ui.have_ui, ui.have_menu, present_only && ui_layer != nullptr);
+    }
+
     // --- 4. Optional SceneDepthZ stripe readback -----------------------------
     if (params.want_depth && !m_depth_disabled && scene_depth != nullptr && nearz_uu > 0.0f) {
         const auto sd_desc = scene_depth->GetDesc();
@@ -3949,6 +3956,12 @@ void Flat3DCompositorD3D12::begin_raw_eye_dump() {
     m_raw_dump_mask = 0;
     m_raw_dump_frames = 0;
     m_raw_dump_framegen = false;
+    // TEMPORARY burst: its copies were released by the last save (or reset()).
+    m_raw_burst_n = 0;
+    m_raw_burst_alloc_tried = false;
+    for (auto& copied : m_raw_burst_copied) {
+        copied = 0;
+    }
 }
 
 void Flat3DCompositorD3D12::record_raw_eye_dump(ID3D12GraphicsCommandList* cmd, ID3D12Resource* right_eye_src,
@@ -4022,6 +4035,147 @@ void Flat3DCompositorD3D12::record_raw_eye_dump(ID3D12GraphicsCommandList* cmd, 
     }
 }
 
+namespace {
+// TEMPORARY (raw eye dump burst): a COPY_DEST copy target with src's
+// description, and whether src still has that shape (CopyResource needs
+// identical dimensions and format; a resize mid-burst must skip, not poison
+// the command list).
+bool create_burst_copy(ID3D12Device* device, ID3D12Resource* src, Microsoft::WRL::ComPtr<ID3D12Resource>& dst) {
+    auto desc = src->GetDesc();
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    desc.Alignment = 0;
+
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    if (device == nullptr || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                    IID_PPV_ARGS(&dst)))) {
+        dst.Reset();
+        return false;
+    }
+    return true;
+}
+
+bool burst_copy_fits(ID3D12Resource* src, ID3D12Resource* dst) {
+    if (src == nullptr || dst == nullptr) {
+        return false;
+    }
+    const auto s = src->GetDesc();
+    const auto d = dst->GetDesc();
+    return s.Dimension == d.Dimension && s.Width == d.Width && s.Height == d.Height &&
+           s.DepthOrArraySize == d.DepthOrArraySize && s.MipLevels == d.MipLevels && s.Format == d.Format &&
+           s.SampleDesc.Count == d.SampleDesc.Count && s.SampleDesc.Quality == d.SampleDesc.Quality;
+}
+
+const char* burst_eye_mask(uint32_t mask) {
+    switch (mask & 0b11u) {
+    case 0b01u: return "L";
+    case 0b10u: return "R";
+    case 0b11u: return "L+R";
+    default: return "none";
+    }
+}
+} // namespace
+
+void Flat3DCompositorD3D12::record_raw_eye_burst(ID3D12GraphicsCommandList* cmd, ID3D12Resource* backbuffer,
+                                                 const Flat3DFrameParams& params, uint32_t eye_refresh_mask,
+                                                 bool framegen_ran, uint32_t framegen_gen_mask, PresentKind kind,
+                                                 bool have_ui, bool have_menu, bool ui_held) {
+    const int n = m_raw_burst_n++;
+    m_raw_burst_copied[n] = 0;
+
+    // All copies up front, on the burst's first present: allocating on later
+    // presents would hitch inside the very sequence being recorded.
+    if (!m_raw_burst_alloc_tried) {
+        m_raw_burst_alloc_tried = true;
+        int failed = 0;
+        for (int i = 0; i < kRawBurstPresents; ++i) {
+            if (!create_burst_copy(m_device, backbuffer, m_raw_burst_out[i])) {
+                ++failed;
+            }
+            for (int eye = 0; eye < 2; ++eye) {
+                if (m_eye_tex[eye] == nullptr ||
+                    !create_burst_copy(m_device, m_eye_tex[eye].Get(), m_raw_burst_eye[i][eye])) {
+                    ++failed;
+                }
+            }
+        }
+        if (failed != 0) {
+            spdlog::warn("[Flat3D][burst] {} of {} copy textures could not be created - those copies are skipped",
+                         failed, kRawBurstPresents * 3);
+        }
+        if (params.mode == (int32_t)Flat3DOutputMode::KATANGA) {
+            spdlog::info("[Flat3D][burst] Katanga output: the backbuffer holds only the local left-eye preview; "
+                         "Katanga is handed the eye caches (the seqL/seqR copies)");
+        }
+    }
+
+    // (a) The final picture. Every output path of output_pair() - the repack,
+    // the LeiaSR weave and the LeiaSR HDR restore - leaves the backbuffer back
+    // in PRESENT, and nothing in composite() writes it after that.
+    if (burst_copy_fits(backbuffer, m_raw_burst_out[n].Get())) {
+        barrier(cmd, backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->CopyResource(m_raw_burst_out[n].Get(), backbuffer);
+        barrier(cmd, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+        m_raw_burst_copied[n] |= 1u;
+    }
+
+    // (b) The eye caches as this present shows them (overlays baked): output_pair()
+    // left them in PIXEL_SHADER_RESOURCE, which is where the next ingest expects them.
+    for (int eye = 0; eye < 2; ++eye) {
+        if (!burst_copy_fits(m_eye_tex[eye].Get(), m_raw_burst_eye[n][eye].Get())) {
+            continue;
+        }
+        barrier(cmd, m_eye_tex[eye].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->CopyResource(m_raw_burst_eye[n][eye].Get(), m_eye_tex[eye].Get());
+        barrier(cmd, m_eye_tex[eye].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        m_raw_burst_copied[n] |= (uint8_t)(2u << eye);
+    }
+
+    // What kind of present this was, mirroring record_overlays(): overlays bake
+    // only into the eyes refreshed this present (an unrefreshed eye keeps its
+    // previous bake), and only when some layer is wanted.
+    const bool want_ui = params.ui_enabled && have_ui;
+    const bool want_crosshair = params.crosshair_mode == 1 && have_ui;
+    const bool want_laser = params.crosshair_mode == 2;
+    const bool want_menu = !m_ss_active && have_menu;
+    const bool any_overlay = want_ui || want_crosshair || want_laser || want_menu || params.cursor_enabled;
+    const char* const kind_name = kind == PresentKind::GENERATED      ? "generated"
+                                : kind == PresentKind::PRESENT_ONLY ? "present-only"
+                                                                    : "real";
+    const auto copied = m_raw_burst_copied[n];
+
+    spdlog::info("[Flat3D][burst] {:02}: pair={} framegen={} generated_eyes={} refresh_mask={} "
+                 "engine_frame={} presenting_frame={} afr={} fresh_eye={} pair_second={} | "
+                 "overlay_baked={} ui_tex={}{} ui_enabled={} game_ui_baked={} menu={} crosshair_mode={} "
+                 "cursor={} hud_mode={} paper_white={:.1f} ui_invert_alpha={:.2f} ui_color_gate={:.2f} "
+                 "eye_space={} out_space={} | copies out={} L={} R={}",
+                 n, kind_name, framegen_ran ? "on" : "off", burst_eye_mask(framegen_gen_mask),
+                 burst_eye_mask(eye_refresh_mask), params.new_engine_frame ? "new" : "repeat",
+                 params.presenting_frame, params.afr_frame ? 1 : 0, params.afr_left_eye ? "L" : "R",
+                 params.afr_pair_second ? 1 : 0, burst_eye_mask(any_overlay ? eye_refresh_mask : 0u),
+                 have_ui ? "bound" : "none", ui_held ? " (held from the last fresh present)" : "",
+                 params.ui_enabled ? 1 : 0, burst_eye_mask(want_ui ? eye_refresh_mask : 0u), want_menu ? 1 : 0,
+                 params.crosshair_mode, params.cursor_enabled ? 1 : 0, m_hud_mode_effective, params.paper_white_nits,
+                 params.ui_invert_alpha, params.ui_color_gate, (int32_t)m_eye_colorspace, (int32_t)m_colorspace,
+                 (copied & 1u) != 0 ? "yes" : "skipped", (copied & 2u) != 0 ? "yes" : "skipped",
+                 (copied & 4u) != 0 ? "yes" : "skipped");
+}
+
+void Flat3DCompositorD3D12::release_raw_eye_burst() {
+    for (int i = 0; i < kRawBurstPresents; ++i) {
+        m_raw_burst_out[i].Reset();
+        m_raw_burst_eye[i][0].Reset();
+        m_raw_burst_eye[i][1].Reset();
+        m_raw_burst_copied[i] = 0;
+    }
+    m_raw_burst_n = 0;
+    m_raw_burst_alloc_tried = false;
+}
+
 bool Flat3DCompositorD3D12::save_raw_eye_dump(ID3D12CommandQueue* queue, const std::wstring& dir,
                                               const std::wstring& stamp) {
     m_raw_dump_active = false;
@@ -4078,6 +4232,28 @@ bool Flat3DCompositorD3D12::save_raw_eye_dump(ID3D12CommandQueue* queue, const s
         m_raw_dump_fg_depth[eye].Reset();
         m_raw_dump_fg_motion[eye].Reset();
     }
+
+    // TEMPORARY burst: consecutive presents, in present order (NN = 00..07). The
+    // copies sit in COPY_DEST like the eyes above; ScreenGrab sizes its readback
+    // from each texture's own footprint (format, size, row pitch).
+    for (int i = 0; i < m_raw_burst_n; ++i) {
+        const std::wstring idx = (i < 10 ? L"0" : L"") + std::to_wstring(i) + L"_";
+        const auto copied = m_raw_burst_copied[i];
+        if ((copied & 1u) != 0) {
+            save(m_raw_burst_out[i].Get(), (std::wstring(L"out_") + idx).c_str());
+        }
+        if ((copied & 2u) != 0) {
+            save(m_raw_burst_eye[i][0].Get(), (std::wstring(L"seqL_") + idx).c_str());
+        }
+        if ((copied & 4u) != 0) {
+            save(m_raw_burst_eye[i][1].Get(), (std::wstring(L"seqR_") + idx).c_str());
+        }
+    }
+    if (m_raw_burst_n < kRawBurstPresents) {
+        spdlog::warn("[Flat3D][burst] only {} of {} presents recorded within {} presents", m_raw_burst_n,
+                     kRawBurstPresents, m_raw_dump_frames);
+    }
+    release_raw_eye_burst();
 
     m_raw_dump_eye[0].Reset();
     m_raw_dump_eye[1].Reset();
@@ -4602,6 +4778,7 @@ void Flat3DCompositorD3D12::reset() {
         m_raw_dump_fg_depth[eye].Reset();
         m_raw_dump_fg_motion[eye].Reset();
     }
+    release_raw_eye_burst();
     // Pair textures, FFX contexts, resolver outputs: the ring contexts above have
     // waited for their work, so this is GPU idle for everything we submitted.
     framegen_release();

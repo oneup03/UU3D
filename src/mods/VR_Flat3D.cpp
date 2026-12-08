@@ -6761,7 +6761,9 @@ void VR::on_draw_sidebar_flat3d() {
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Saves both eyes as the 3D output receives them - before the HUD,\n"
                                   "in the game's own format - as DDS files in flat3d_screenshots,\n"
-                                  "plus the Native Stereo Fix capture texture.");
+                                  "plus the Native Stereo Fix capture texture.\n"
+                                  "Temporary: also 8 consecutive presents of the final output and\n"
+                                  "both eyes as shown (out_NN / seqL_NN / seqR_NN, [Flat3D][burst] log).");
             }
         }
 
