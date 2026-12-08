@@ -1,4 +1,8 @@
+#include <algorithm>
 #include <array>
+#include <filesystem>
+#include <format>
+#include <mutex>
 #include <thread>
 #include <future>
 #include <optional>
@@ -17,6 +21,7 @@
 
 #include "WindowFilter.hpp"
 #include "Framework.hpp"
+#include "mods/FrameworkConfig.hpp"
 #include "mods/GameSpecific.hpp"
 #include "render/D3D12Diagnostics.hpp"
 #include "render/ShaderOverrideRegistry.hpp"
@@ -247,6 +252,531 @@ void log_d3d12_message(D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id, con
 void CALLBACK d3d12_message_callback(D3D12_MESSAGE_CATEGORY /*category*/, D3D12_MESSAGE_SEVERITY severity,
                                      D3D12_MESSAGE_ID id, LPCSTR description, void* /*context*/) {
     log_d3d12_message(severity, id, description);
+}
+} // namespace
+
+// --- CopyDescriptors guard (debug) -------------------------------------------
+// Diagnoses a crash inside ID3D12Device::CopyDescriptors: Jedi: Survivor with
+// ray tracing faults on a null pointer in the NVIDIA driver while copying. The
+// theory under test is a SOURCE descriptor that was never written (its heap
+// slot is still zero), plausibly a ray tracing view UE4 never made for the
+// second view. Only installed when the FrameworkConfig option is on at hook
+// time (see D3D12Hook::hook).
+namespace {
+using CopyDescriptorsFn = void(WINAPI*)(ID3D12Device*,
+    UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*,
+    UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*,
+    D3D12_DESCRIPTOR_HEAP_TYPE);
+
+constexpr UINT COPY_DESCRIPTORS_HEAP_TYPE_COUNT = D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES;
+constexpr uint64_t COPY_DESCRIPTORS_FULL_LOG_CALLS = 25;
+constexpr uint32_t COPY_DESCRIPTORS_LINES_PER_CALL = 8;
+constexpr int64_t COPY_DESCRIPTORS_SUMMARY_INTERVAL_MS = 5000;
+constexpr size_t COPY_DESCRIPTORS_CALLER_FRAMES = 16;
+
+enum class BadSource : uint8_t {
+    none,
+    null_handle,
+    unreadable,
+    all_zero,
+};
+
+// Set while the guard's slow path runs on this thread: a CopyDescriptors that
+// our own D3D12 calls cause (through another layer's hook, say) goes straight
+// to the original instead of back into the guard.
+thread_local bool g_inside_copy_descriptors_guard = false;
+
+std::atomic<UINT> g_copy_descriptors_increments[COPY_DESCRIPTORS_HEAP_TYPE_COUNT]{};
+std::atomic<bool> g_copy_descriptors_increments_logged{false};
+
+// Calls with at least one bad source descriptor. The running count numbers
+// them in the log and doubles as the full-log budget.
+std::atomic<uint64_t> g_copy_descriptors_bad_calls{0};
+
+// Counts since the last summary line.
+struct CopyDescriptorsWindow {
+    std::atomic<uint64_t> calls{0};
+    std::atomic<uint64_t> descriptors{0};
+    std::atomic<uint64_t> all_zero{0};
+    std::atomic<uint64_t> null_handle{0};
+    std::atomic<uint64_t> unreadable{0};
+    std::atomic<uint64_t> substituted{0};
+    std::atomic<uint64_t> skipped{0};
+};
+
+CopyDescriptorsWindow g_copy_descriptors_window{};
+std::atomic<int64_t> g_copy_descriptors_next_summary_ms{0};
+
+// One null descriptor per heap type, each in a one-slot non-shader-visible heap
+// of our own (a CopyDescriptors source has to be CPU-only).
+struct CopyDescriptorsNulls {
+    std::mutex mutex{};
+    ID3D12Device* device{}; // not AddRef'd: the heaps keep it alive
+    ID3D12DescriptorHeap* heaps[COPY_DESCRIPTORS_HEAP_TYPE_COUNT]{};
+    bool attempted[COPY_DESCRIPTORS_HEAP_TYPE_COUNT]{};
+};
+
+CopyDescriptorsNulls g_copy_descriptors_nulls{};
+
+const char* descriptor_heap_type_name(D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    switch (type) {
+    case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV: return "CBV_SRV_UAV";
+    case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:     return "SAMPLER";
+    case D3D12_DESCRIPTOR_HEAP_TYPE_RTV:         return "RTV";
+    case D3D12_DESCRIPTOR_HEAP_TYPE_DSV:         return "DSV";
+    default:                                     return "UNKNOWN";
+    }
+}
+
+const char* bad_source_name(BadSource reason) {
+    switch (reason) {
+    case BadSource::null_handle: return "null handle";
+    case BadSource::unreadable:  return "unreadable";
+    case BadSource::all_zero:    return "all-zero slot";
+    default:                     return "ok";
+    }
+}
+
+const char* copy_descriptors_guard_mode_name(int32_t mode) {
+    switch (mode) {
+    case D3D12Hook::COPY_DESCRIPTORS_GUARD_LOG:                return "Log";
+    case D3D12Hook::COPY_DESCRIPTORS_GUARD_LOG_AND_SUBSTITUTE: return "Log and Substitute";
+    default:                                                   return "Off";
+    }
+}
+
+// Index of the first bad slot in [from, count) of one source range, or count
+// when there is none. Bad means a null handle, unreadable memory, or a slot
+// whose bytes are all zero (never written). Its own frame with nothing to
+// unwind: __try cannot share a function with C++ objects (C2712), and a fault
+// here must never reach the game. A handled fault still shows up as a
+// [FirstChance] line, because that logger sees every access violation first.
+__declspec(noinline) UINT find_bad_source_descriptor(SIZE_T start, UINT count, UINT increment, UINT from, BadSource* reason) {
+    constexpr UINT word = sizeof(uint64_t);
+
+    *reason = BadSource::none;
+
+    if (from >= count) {
+        return count;
+    }
+
+    if (start == 0) {
+        *reason = BadSource::null_handle;
+        return from;
+    }
+
+    volatile UINT current = from; // the faulting index, for the handler
+
+    __try {
+        for (UINT i = from; i < count; ++i) {
+            current = i;
+
+            const auto* bytes = reinterpret_cast<const uint8_t*>(start + (SIZE_T)i * increment);
+            UINT offset = 0;
+
+            while (offset + word <= increment && *reinterpret_cast<const uint64_t*>(bytes + offset) == 0) {
+                offset += word;
+            }
+
+            while (offset < increment && bytes[offset] == 0) {
+                ++offset;
+            }
+
+            if (offset >= increment) {
+                *reason = BadSource::all_zero;
+                return i;
+            }
+        }
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        *reason = BadSource::unreadable;
+        return current;
+    }
+
+    return count;
+}
+
+__declspec(noinline) UINT load_copy_descriptors_increments(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    UINT increments[COPY_DESCRIPTORS_HEAP_TYPE_COUNT]{};
+
+    for (UINT t = 0; t < COPY_DESCRIPTORS_HEAP_TYPE_COUNT; ++t) {
+        increments[t] = device->GetDescriptorHandleIncrementSize(static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(t));
+        g_copy_descriptors_increments[t].store(increments[t], std::memory_order_relaxed);
+    }
+
+    if (!g_copy_descriptors_increments_logged.exchange(true)) {
+        spdlog::info("[D3D12][CopyDescriptors] Descriptor increments (bytes): CBV_SRV_UAV {} SAMPLER {} RTV {} DSV {}",
+            increments[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV], increments[D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER],
+            increments[D3D12_DESCRIPTOR_HEAP_TYPE_RTV], increments[D3D12_DESCRIPTOR_HEAP_TYPE_DSV]);
+    }
+
+    return increments[type];
+}
+
+UINT copy_descriptors_increment(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    const auto increment = g_copy_descriptors_increments[type].load(std::memory_order_relaxed);
+    return increment != 0 ? increment : load_copy_descriptors_increments(device, type);
+}
+
+// Who asked for the copy, as "module + offset" like the [FirstChance] logger.
+// Our own frames (this guard, and its detour, which may be tail-called) are
+// dropped, so the list starts at the caller.
+std::string format_copy_descriptors_callers() try {
+    void* frames[COPY_DESCRIPTORS_CALLER_FRAMES + 8]{};
+    const auto captured = RtlCaptureStackBackTrace(0, (DWORD)std::size(frames), frames, nullptr);
+    const auto own_module = utility::get_module_within((void*)&format_copy_descriptors_callers);
+
+    std::string out{};
+    size_t emitted = 0;
+    bool leading = true;
+
+    for (USHORT i = 0; i < captured && emitted < COPY_DESCRIPTORS_CALLER_FRAMES; ++i) {
+        const auto address = reinterpret_cast<uintptr_t>(frames[i]);
+        const auto module = utility::get_module_within(address);
+
+        if (leading && own_module && module && *module == *own_module) {
+            continue;
+        }
+
+        leading = false;
+
+        if (!out.empty()) {
+            out += " | ";
+        }
+
+        if (module) {
+            const auto path = utility::get_module_path(*module);
+            const auto name = path ? std::filesystem::path{*path}.filename().string() : std::string{"Unknown"};
+            out += std::format("{} + {:x}", name, address - reinterpret_cast<uintptr_t>(*module));
+        } else {
+            out += std::format("{:x}", address);
+        }
+
+        ++emitted;
+    }
+
+    return out.empty() ? std::string{"(none)"} : out;
+} catch (...) {
+    return "(unavailable)";
+}
+
+void release_copy_descriptors_nulls_locked() {
+    auto& nulls = g_copy_descriptors_nulls;
+
+    for (auto& heap : nulls.heaps) {
+        if (heap != nullptr) {
+            heap->Release();
+            heap = nullptr;
+        }
+    }
+
+    std::fill(std::begin(nulls.attempted), std::end(nulls.attempted), false);
+    nulls.device = nullptr;
+}
+
+void release_copy_descriptors_nulls() {
+    std::scoped_lock _{g_copy_descriptors_nulls.mutex};
+    release_copy_descriptors_nulls_locked();
+}
+
+// This heap type's null descriptor, created on first use. {0} for RTV/DSV (a
+// bad one is simply not copied) or when creation failed. Caller holds the
+// mutex. CreateDescriptorHeap, CreateShaderResourceView and CreateSampler are
+// slots D3D12Hook never patches, and the thread-local flag turns any
+// CopyDescriptors they cause into a pass-through, so this cannot loop.
+D3D12_CPU_DESCRIPTOR_HANDLE acquire_copy_descriptors_null_locked(
+    ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT increment)
+{
+    auto& nulls = g_copy_descriptors_nulls;
+
+    // A different device: drop what we made on the old one rather than keep it
+    // alive (a device lives as long as its heaps do).
+    if (nulls.device != device) {
+        release_copy_descriptors_nulls_locked();
+        nulls.device = device;
+    }
+
+    if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        return {};
+    }
+
+    if (!nulls.attempted[type]) {
+        nulls.attempted[type] = true;
+
+        D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+        heap_desc.Type = type;
+        heap_desc.NumDescriptors = 1;
+        heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+
+        ID3D12DescriptorHeap* heap{};
+
+        if (FAILED(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&heap))) || heap == nullptr) {
+            spdlog::error("[D3D12][CopyDescriptors] Could not create a {0} heap for a null descriptor; bad {0} "
+                          "descriptors will be skipped instead", descriptor_heap_type_name(type));
+            return {};
+        }
+
+        const auto handle = heap->GetCPUDescriptorHandleForHeapStart();
+
+        if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+            srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv_desc.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(nullptr, &srv_desc, handle);
+
+            // If the driver's own null SRV is all zero as well, an all-zero source
+            // slot may be a legitimate null view, and "never written" does not
+            // follow from it.
+            BadSource reason{};
+            const bool null_is_zero = find_bad_source_descriptor(handle.ptr, 1, increment, 0, &reason) == 0 &&
+                                      reason == BadSource::all_zero;
+            spdlog::info("[D3D12][CopyDescriptors] Null SRV ready at {:x}. This driver's null SRV is {}", handle.ptr,
+                null_is_zero ? "ALL ZERO, so an all-zero source slot may be a legitimate null view"
+                             : "not all zero, so an all-zero source slot is not a null view");
+        } else {
+            D3D12_SAMPLER_DESC sampler_desc{};
+            sampler_desc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            sampler_desc.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            sampler_desc.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            sampler_desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            sampler_desc.MaxAnisotropy = 1;
+            sampler_desc.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+            sampler_desc.MaxLOD = D3D12_FLOAT32_MAX;
+            device->CreateSampler(&sampler_desc, handle);
+            spdlog::info("[D3D12][CopyDescriptors] Default sampler ready at {:x}", handle.ptr);
+        }
+
+        nulls.heaps[type] = heap;
+    }
+
+    return nulls.heaps[type] != nullptr ? nulls.heaps[type]->GetCPUDescriptorHandleForHeapStart()
+                                        : D3D12_CPU_DESCRIPTOR_HANDLE{};
+}
+
+void maybe_log_copy_descriptors_summary() {
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto due = g_copy_descriptors_next_summary_ms.load(std::memory_order_relaxed);
+
+    // One thread wins each 5 s slot.
+    if (now < due || !g_copy_descriptors_next_summary_ms.compare_exchange_strong(due, now + COPY_DESCRIPTORS_SUMMARY_INTERVAL_MS)) {
+        return;
+    }
+
+    auto& window = g_copy_descriptors_window;
+    const auto calls = window.calls.exchange(0);
+    const auto descriptors = window.descriptors.exchange(0);
+    const auto all_zero = window.all_zero.exchange(0);
+    const auto null_handle = window.null_handle.exchange(0);
+    const auto unreadable = window.unreadable.exchange(0);
+    const auto substituted = window.substituted.exchange(0);
+    const auto skipped = window.skipped.exchange(0);
+
+    spdlog::warn("[D3D12][CopyDescriptors] Summary since the last report: {} call(s) with {} bad source descriptor(s) "
+                 "(all-zero {}, null handle {}, unreadable {}); substituted {}, skipped {}; {} bad call(s) in all",
+        calls, descriptors, all_zero, null_handle, unreadable, substituted, skipped,
+        g_copy_descriptors_bad_calls.load(std::memory_order_relaxed));
+
+    if (const auto logger = spdlog::default_logger()) {
+        logger->flush();
+    }
+}
+
+// A call with at least one bad source descriptor. Logs it, then either passes
+// it on unchanged (Log) or performs it itself, descriptor by descriptor, with a
+// null descriptor in place of each bad one (Log and Substitute).
+__declspec(noinline) void guard_bad_copy_descriptors(CopyDescriptorsFn original, int32_t mode, ID3D12Device* device,
+    UINT num_dest_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* dest_starts, const UINT* dest_sizes,
+    UINT num_src_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* src_starts, const UINT* src_sizes,
+    D3D12_DESCRIPTOR_HEAP_TYPE type, UINT increment)
+{
+    struct ReentryFlag {
+        ReentryFlag() { g_inside_copy_descriptors_guard = true; }
+        ~ReentryFlag() { g_inside_copy_descriptors_guard = false; }
+    } reentry_flag{};
+
+    // A null sizes array means every range holds one descriptor.
+    const auto src_size = [&](UINT r) -> UINT { return src_sizes != nullptr ? src_sizes[r] : 1u; };
+    const auto dest_size = [&](UINT r) -> UINT { return dest_sizes != nullptr ? dest_sizes[r] : 1u; };
+    const UINT walk_dest_ranges = dest_starts != nullptr ? num_dest_ranges : 0;
+
+    uint64_t src_total = 0;
+    uint64_t dest_total = 0;
+
+    for (UINT r = 0; r < num_src_ranges; ++r) {
+        src_total += src_size(r);
+    }
+
+    for (UINT r = 0; r < walk_dest_ranges; ++r) {
+        dest_total += dest_size(r);
+    }
+
+    const auto call_number = g_copy_descriptors_bad_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    const bool full_log = call_number <= COPY_DESCRIPTORS_FULL_LOG_CALLS;
+    const auto thread_id = GetCurrentThreadId();
+    const auto callers = full_log ? format_copy_descriptors_callers() : std::string{};
+
+    // Substituting maps source k to destination k. When the totals differ
+    // (invalid per the API) there is no such mapping, so leave the call alone.
+    const bool substitute_mode = mode == D3D12Hook::COPY_DESCRIPTORS_GUARD_LOG_AND_SUBSTITUTE;
+    const bool substitute = substitute_mode && src_total == dest_total;
+
+    if (full_log && substitute_mode && !substitute) {
+        spdlog::error("[D3D12][CopyDescriptors] #{}: source total {} != destination total {}, so this call is passed "
+                      "through unchanged", call_number, src_total, dest_total);
+    }
+
+    // Held across the whole substitution so unhook cannot release a null heap
+    // while it is still a copy source. In Log mode it is only taken to create
+    // the null SRV once, whose log line says whether all-zero means unwritten.
+    std::unique_lock nulls_lock{g_copy_descriptors_nulls.mutex, std::defer_lock};
+    D3D12_CPU_DESCRIPTOR_HANDLE null_descriptor{};
+
+    if (substitute || type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+        nulls_lock.lock();
+        null_descriptor = acquire_copy_descriptors_null_locked(device, type, increment);
+
+        if (!substitute) {
+            nulls_lock.unlock();
+        }
+    }
+
+    uint64_t bad = 0;
+    uint64_t all_zero = 0;
+    uint64_t null_handle = 0;
+    uint64_t unreadable = 0;
+    uint64_t substituted = 0;
+    uint64_t skipped = 0;
+    uint32_t lines = 0;
+
+    // Source descriptor k goes to destination descriptor k, counting through
+    // the ranges on each side independently (the API's definition).
+    UINT dest_range = 0;
+    UINT dest_offset = 0;
+
+    const auto settle_dest = [&]() {
+        while (dest_range < walk_dest_ranges && dest_offset >= dest_size(dest_range)) {
+            ++dest_range;
+            dest_offset = 0;
+        }
+    };
+
+    for (UINT s = 0; s < num_src_ranges; ++s) {
+        const UINT count = src_size(s);
+        const SIZE_T src_start = src_starts[s].ptr;
+        UINT i = 0;
+
+        while (i < count) {
+            BadSource reason{};
+            const UINT next_bad = find_bad_source_descriptor(src_start, count, increment, i, &reason);
+
+            // The good run [i, next_bad), copied in pieces that stay inside one
+            // destination range.
+            while (i < next_bad) {
+                settle_dest();
+
+                if (dest_range >= walk_dest_ranges) { // only when the totals differ
+                    i = next_bad;
+                    break;
+                }
+
+                const UINT n = std::min(next_bad - i, dest_size(dest_range) - dest_offset);
+
+                if (substitute) {
+                    const D3D12_CPU_DESCRIPTOR_HANDLE src{src_start + (SIZE_T)i * increment};
+                    const D3D12_CPU_DESCRIPTOR_HANDLE dest{dest_starts[dest_range].ptr + (SIZE_T)dest_offset * increment};
+                    original(device, 1, &dest, &n, 1, &src, &n, type);
+                }
+
+                i += n;
+                dest_offset += n;
+            }
+
+            if (i >= count) {
+                break;
+            }
+
+            // Source i is bad.
+            settle_dest();
+
+            const SIZE_T src_handle = src_start + (SIZE_T)i * increment;
+            const SIZE_T dest_handle = dest_range < walk_dest_ranges
+                ? dest_starts[dest_range].ptr + (SIZE_T)dest_offset * increment
+                : 0;
+
+            ++bad;
+
+            switch (reason) {
+            case BadSource::all_zero:    ++all_zero; break;
+            case BadSource::null_handle: ++null_handle; break;
+            case BadSource::unreadable:  ++unreadable; break;
+            default: break;
+            }
+
+            if (full_log && lines < COPY_DESCRIPTORS_LINES_PER_CALL) {
+                ++lines;
+                spdlog::error("[D3D12][CopyDescriptors] #{} bad source descriptor ({}): heap {}, src range {} index {} of {}, "
+                              "src {:x} -> dst {:x}; call copies {} src / {} dst descriptors in {} / {} ranges; "
+                              "thread {}; callers: {}",
+                    call_number, bad_source_name(reason), descriptor_heap_type_name(type), s, i, count,
+                    src_handle, dest_handle, src_total, dest_total, num_src_ranges, num_dest_ranges,
+                    thread_id, callers);
+            }
+
+            if (substitute) {
+                if (null_descriptor.ptr != 0 && dest_handle != 0) {
+                    const D3D12_CPU_DESCRIPTOR_HANDLE dest{dest_handle};
+                    original(device, 1, &dest, nullptr, 1, &null_descriptor, nullptr, type);
+                    ++substituted;
+                } else {
+                    ++skipped; // RTV/DSV or no null descriptor: the destination keeps what it had
+                }
+            }
+
+            ++i;
+
+            if (dest_range < walk_dest_ranges) {
+                ++dest_offset;
+            }
+        }
+    }
+
+    if (nulls_lock.owns_lock()) {
+        nulls_lock.unlock();
+    }
+
+    if (full_log) {
+        spdlog::error("[D3D12][CopyDescriptors] #{}: {} of {} source descriptor(s) bad ({} listed); {}",
+            call_number, bad, src_total, lines,
+            substitute ? std::format("substituted {}, skipped {}", substituted, skipped)
+                       : std::string{"passing the call to the driver unchanged"});
+
+        if (const auto logger = spdlog::default_logger()) {
+            logger->flush();
+        }
+    }
+
+    auto& window = g_copy_descriptors_window;
+    window.calls.fetch_add(1, std::memory_order_relaxed);
+    window.descriptors.fetch_add(bad, std::memory_order_relaxed);
+    window.all_zero.fetch_add(all_zero, std::memory_order_relaxed);
+    window.null_handle.fetch_add(null_handle, std::memory_order_relaxed);
+    window.unreadable.fetch_add(unreadable, std::memory_order_relaxed);
+    window.substituted.fetch_add(substituted, std::memory_order_relaxed);
+    window.skipped.fetch_add(skipped, std::memory_order_relaxed);
+
+    if (!full_log) {
+        maybe_log_copy_descriptors_summary();
+    }
+
+    // Log mode (or a size mismatch): the copy goes ahead exactly as the game
+    // asked, so a crash reproduces right after the evidence reached the log.
+    if (!substitute) {
+        original(device, num_dest_ranges, dest_starts, dest_sizes, num_src_ranges, src_starts, src_sizes, type);
+    }
 }
 } // namespace
 
@@ -693,6 +1223,7 @@ bool D3D12Hook::hook() {
         m_present1_hook.reset();
         release_slot_hooks();
         m_set_pipeline_state_hook_generation.fetch_add(1, std::memory_order_release);
+        m_copy_descriptors_hook_generation.fetch_add(1, std::memory_order_release);
         m_swapchain_hook.reset();
 
         m_is_phase_1 = true;
@@ -781,6 +1312,47 @@ bool D3D12Hook::hook() {
                 m_create_depth_stencil_view_hook_lookup,
                 depth_stencil_view_slots
             );
+        }
+
+        // Debug only. UE calls CopyDescriptors thousands of times per frame, so
+        // the slot is not patched at all unless the guard is on at this hook. The
+        // first hook runs before mods load config.txt, which is why FrameworkConfig
+        // reads the saved value itself until then. Its own try: a failure here
+        // must not take the rest of the D3D12 hook down with it.
+        try {
+            const auto copy_descriptors_guard_mode = std::clamp<int32_t>(
+                FrameworkConfig::get()->get_copy_descriptors_guard_mode_for_hook(),
+                COPY_DESCRIPTORS_GUARD_OFF, COPY_DESCRIPTORS_GUARD_LOG_AND_SUBSTITUTE);
+            s_copy_descriptors_guard_mode.store(copy_descriptors_guard_mode, std::memory_order_release);
+
+            if (copy_descriptors_guard_mode != COPY_DESCRIPTORS_GUARD_OFF) {
+                std::unordered_set<uintptr_t> copy_descriptors_slots{};
+
+                add_unique_pointer_hook(
+                    device,
+                    COPY_DESCRIPTORS_VTABLE_INDEX,
+                    reinterpret_cast<void*>(&D3D12Hook::copy_descriptors),
+                    m_copy_descriptors_hooks,
+                    m_copy_descriptors_hook_lookup,
+                    copy_descriptors_slots
+                );
+
+                for (auto* iface : device_interfaces) {
+                    add_unique_pointer_hook(
+                        iface,
+                        COPY_DESCRIPTORS_VTABLE_INDEX,
+                        reinterpret_cast<void*>(&D3D12Hook::copy_descriptors),
+                        m_copy_descriptors_hooks,
+                        m_copy_descriptors_hook_lookup,
+                        copy_descriptors_slots
+                    );
+                }
+
+                spdlog::info("[D3D12][CopyDescriptors] Guard on, mode {} ({} vtable slot(s) hooked)",
+                    copy_descriptors_guard_mode_name(copy_descriptors_guard_mode), m_copy_descriptors_hooks.size());
+            }
+        } catch (const std::exception& e) {
+            spdlog::error("[D3D12][CopyDescriptors] Could not install the guard: {}", e.what());
         }
 
         const std::array<IUnknown*, 9> pipeline_stream_interfaces{
@@ -930,6 +1502,8 @@ bool D3D12Hook::unhook() {
     m_present1_hook.reset();
     release_slot_hooks();
     m_set_pipeline_state_hook_generation.fetch_add(1, std::memory_order_release);
+    m_copy_descriptors_hook_generation.fetch_add(1, std::memory_order_release);
+    release_copy_descriptors_nulls();
     m_depth_stencil_observer.store(nullptr, std::memory_order_release);
     m_swapchain_hook.reset();
 
@@ -956,6 +1530,8 @@ void D3D12Hook::release_slot_hooks() {
         reinterpret_cast<void*>(&D3D12Hook::resource_barrier), "ResourceBarrier");
     release_restorable_slot_hooks(m_clear_depth_stencil_view_cmd_hooks, m_clear_depth_stencil_view_cmd_hook_lookup,
         reinterpret_cast<void*>(&D3D12Hook::clear_depth_stencil_view_cmd), "ClearDepthStencilView");
+    release_restorable_slot_hooks(m_copy_descriptors_hooks, m_copy_descriptors_hook_lookup,
+        reinterpret_cast<void*>(&D3D12Hook::copy_descriptors), "CopyDescriptors");
 }
 
 PointerHook* D3D12Hook::find_create_graphics_pipeline_state_hook(void* slot) const {
@@ -1012,6 +1588,14 @@ PointerHook* D3D12Hook::find_clear_depth_stencil_view_cmd_hook(void* slot) const
     }
 
     return m_clear_depth_stencil_view_cmd_hooks.empty() ? nullptr : m_clear_depth_stencil_view_cmd_hooks.front().get();
+}
+
+PointerHook* D3D12Hook::find_copy_descriptors_hook(void* slot) {
+    if (const auto it = m_copy_descriptors_hook_lookup.find(reinterpret_cast<uintptr_t>(slot)); it != m_copy_descriptors_hook_lookup.end()) {
+        return it->second;
+    }
+
+    return m_copy_descriptors_hooks.empty() ? nullptr : m_copy_descriptors_hooks.front().get();
 }
 
 thread_local int32_t g_present_depth = 0;
@@ -1485,6 +2069,74 @@ void WINAPI D3D12Hook::clear_depth_stencil_view_cmd(ID3D12GraphicsCommandList* c
     if (const auto cb = s_on_raw_clear_depth_stencil_view.load(std::memory_order_acquire); cb != nullptr) {
         cb(command_list, dsv, flags, depth, stencil, num_rects, rects);
     }
+}
+
+// CopyDescriptors guard (see the namespace above guard_bad_copy_descriptors).
+// Only patched in when the guard was on at hook time. Fast path: one scan of
+// the source slots, then the original with the original arguments.
+void WINAPI D3D12Hook::copy_descriptors(ID3D12Device* device,
+    UINT num_dest_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* dest_range_starts, const UINT* dest_range_sizes,
+    UINT num_src_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* src_range_starts, const UINT* src_range_sizes,
+    D3D12_DESCRIPTOR_HEAP_TYPE heap_type)
+{
+    const auto slot = &(*(void***)device)[COPY_DESCRIPTORS_VTABLE_INDEX];
+
+    // Per-thread cache of the original, as in set_pipeline_state: this is one
+    // of the hottest calls a UE renderer makes.
+    struct OriginalCache {
+        void* slot{};
+        uint64_t generation{};
+        CopyDescriptorsFn original{};
+    };
+
+    static thread_local OriginalCache cache{};
+    const auto generation = m_copy_descriptors_hook_generation.load(std::memory_order_acquire);
+
+    if (cache.slot != slot || cache.generation != generation || cache.original == nullptr) {
+        auto* hook = find_copy_descriptors_hook(slot);
+        cache.slot = slot;
+        cache.generation = generation;
+        cache.original = hook != nullptr ? hook->get_original<CopyDescriptorsFn>() : nullptr;
+    }
+
+    auto original = cache.original;
+
+    // Our record can be gone while a call is in flight during a re-hook; the
+    // slot then already holds the function we replaced.
+    if (original == nullptr) {
+        original = reinterpret_cast<CopyDescriptorsFn>(*slot);
+
+        if (original == &D3D12Hook::copy_descriptors) {
+            return;
+        }
+    }
+
+    const auto mode = s_copy_descriptors_guard_mode.load(std::memory_order_relaxed);
+
+    if (mode == COPY_DESCRIPTORS_GUARD_OFF || g_inside_copy_descriptors_guard || src_range_starts == nullptr ||
+        static_cast<UINT>(heap_type) >= COPY_DESCRIPTORS_HEAP_TYPE_COUNT) {
+        original(device, num_dest_ranges, dest_range_starts, dest_range_sizes,
+            num_src_ranges, src_range_starts, src_range_sizes, heap_type);
+        return;
+    }
+
+    if (const auto increment = copy_descriptors_increment(device, heap_type); increment != 0) {
+        for (UINT r = 0; r < num_src_ranges; ++r) {
+            const UINT count = src_range_sizes != nullptr ? src_range_sizes[r] : 1u;
+            BadSource reason{};
+
+            if (find_bad_source_descriptor(src_range_starts[r].ptr, count, increment, 0, &reason) < count) {
+                guard_bad_copy_descriptors(original, mode, device,
+                    num_dest_ranges, dest_range_starts, dest_range_sizes,
+                    num_src_ranges, src_range_starts, src_range_sizes,
+                    heap_type, increment);
+                return;
+            }
+        }
+    }
+
+    original(device, num_dest_ranges, dest_range_starts, dest_range_sizes,
+        num_src_ranges, src_range_starts, src_range_sizes, heap_type);
 }
 
 void WINAPI D3D12Hook::set_pipeline_state(ID3D12GraphicsCommandList* command_list, ID3D12PipelineState* pipeline_state) {

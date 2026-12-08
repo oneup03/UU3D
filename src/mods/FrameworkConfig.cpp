@@ -26,6 +26,18 @@ void FrameworkConfig::draw_main() {
             spdlog::set_level((spdlog::level::level_enum)m_log_level->value());   
         }
     }
+
+    m_copy_descriptors_guard->draw("CopyDescriptors Guard (debug)");
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Takes effect at the next injection.\n"
+                          "For diagnosing a crash inside ID3D12Device::CopyDescriptors\n"
+                          "(seen in Star Wars Jedi: Survivor with ray tracing enabled).\n"
+                          "Log: logs each source descriptor that was never written (all zero),\n"
+                          "with the code that asked for the copy, then copies as asked.\n"
+                          "Log and Substitute: also copies a null descriptor in place of each\n"
+                          "bad one, so the game can keep running.\n"
+                          "Costs performance: every descriptor copy is checked. Leave Off otherwise.");
+    }
 }
 
 void FrameworkConfig::draw_themes() {
@@ -67,6 +79,30 @@ void FrameworkConfig::on_config_load(const utility::Config& cfg, bool set_defaul
     if (m_log_level->value() >= 0 && m_log_level->value() <= spdlog::level::level_enum::n_levels) {
         spdlog::set_level((spdlog::level::level_enum)m_log_level->value());   
     }
+
+    m_config_loaded = true;
+}
+
+int32_t FrameworkConfig::get_copy_descriptors_guard_mode_for_hook() const {
+    const auto max_mode = static_cast<int32_t>(s_copy_descriptors_guard_modes.size()) - 1;
+
+    if (m_config_loaded) {
+        return std::clamp<int32_t>(m_copy_descriptors_guard->value(), 0, max_mode);
+    }
+
+    // Framework hooks D3D12 from the hook monitor before the first Present,
+    // and mods only load config.txt on that Present. Read the one key directly.
+    try {
+        const utility::Config cfg{Framework::get_persistent_dir("config.txt").string()};
+
+        if (const auto mode = cfg.get<int32_t>(m_copy_descriptors_guard->get_config_name()); mode.has_value()) {
+            return std::clamp<int32_t>(*mode, 0, max_mode);
+        }
+    } catch (...) {
+        // Unreadable or malformed: stay Off.
+    }
+
+    return 0;
 }
 
 void FrameworkConfig::on_config_save(utility::Config& cfg) {

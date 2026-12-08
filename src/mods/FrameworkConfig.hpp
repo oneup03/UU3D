@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 
 #include <spdlog/common.h>
 #include "Mod.hpp"
@@ -22,6 +23,7 @@ public:
             *m_log_level,
             *m_always_show_cursor,
             *m_font_size,
+            *m_copy_descriptors_guard,
         };
     }
 
@@ -97,6 +99,11 @@ public:
         return (spdlog::level::level_enum)m_log_level->value();
     }
 
+    // D3D12Hook::CopyDescriptorsGuardMode, read by D3D12Hook::hook(). The first
+    // hook runs before mods load config.txt, so until then this reads the
+    // saved value from the file itself.
+    int32_t get_copy_descriptors_guard_mode_for_hook() const;
+
 private:
     static const inline std::vector<std::string> s_imgui_themes {
         "Default Dark",
@@ -114,6 +121,13 @@ private:
         return log_levels;
     };
     
+    // Indexes match D3D12Hook::CopyDescriptorsGuardMode.
+    static const inline std::vector<std::string> s_copy_descriptors_guard_modes {
+        "Off",
+        "Log",
+        "Log and Substitute",
+    };
+
     ModKey::Ptr m_menu_key{ ModKey::create(generate_name("MenuKey"), VK_INSERT) };
     ModToggle::Ptr m_menu_open{ ModToggle::create(generate_name("MenuOpen"), true) };
     ModToggle::Ptr m_remember_menu_state{ ModToggle::create(generate_name("RememberMenuState"), false) };
@@ -127,4 +141,7 @@ private:
     
     ModKey::Ptr m_show_cursor_key{ ModKey::create(generate_name("ShowCursorKey")) };
     ModInt32::Ptr m_font_size{ModInt32::create(generate_name("FontSize"), 24)};
+    ModCombo::Ptr m_copy_descriptors_guard{ ModCombo::create(generate_name("CopyDescriptorsGuard"), s_copy_descriptors_guard_modes, 0) };
+
+    std::atomic<bool> m_config_loaded{false};
 };
