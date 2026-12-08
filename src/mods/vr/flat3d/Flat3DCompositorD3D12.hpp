@@ -275,12 +275,19 @@ public:
     // present that refreshes it (AFR takes two). Once raw_eye_dump_complete(),
     // the caller saves with save_raw_eye_dump() after composite() on the same
     // queue (blocking: one-shot debug only).
+    // TEMPORARY (brightness flicker hunt): the dump also takes a burst of
+    // kRawBurstPresents consecutive presents, starting with the one it begins
+    // on - the final backbuffer after the compose and both eye caches as shown
+    // (overlays baked) - and is complete only once that burst is in too (the
+    // frame budget still bounds it).
     void begin_raw_eye_dump();
     bool raw_eye_dump_complete() const {
-        return m_raw_dump_active && (m_raw_dump_mask == 0b11u || m_raw_dump_frames >= kScreenshotMaxFrames);
+        return m_raw_dump_active && ((m_raw_dump_mask == 0b11u && m_raw_burst_n >= kRawBurstPresents) ||
+                                     m_raw_dump_frames >= kScreenshotMaxFrames);
     }
     // Writes eye_L_<stamp>.dds, eye_R_<stamp>.dds and eye_R_capture_<stamp>.dds
-    // into dir and logs each file's format and size. Ends the dump.
+    // into dir and logs each file's format and size, then the burst as
+    // out_NN_<stamp>.dds, seqL_NN_<stamp>.dds and seqR_NN_<stamp>.dds. Ends the dump.
     bool save_raw_eye_dump(ID3D12CommandQueue* queue, const std::wstring& dir, const std::wstring& stamp);
 
 private:
@@ -290,6 +297,13 @@ private:
     // composite() stage of the raw eye dump, right after the eyes are ingested.
     void record_raw_eye_dump(ID3D12GraphicsCommandList* cmd, ID3D12Resource* right_eye_src,
                              const Flat3DFrameParams& params, uint32_t eye_refresh_mask, bool framegen_ran);
+    // TEMPORARY: one burst entry, after output_pair() (backbuffer in PRESENT,
+    // eyes in PIXEL_SHADER_RESOURCE); logs a [Flat3D][burst] line.
+    void record_raw_eye_burst(ID3D12GraphicsCommandList* cmd, ID3D12Resource* backbuffer,
+                              const Flat3DFrameParams& params, uint32_t eye_refresh_mask, bool framegen_ran,
+                              uint32_t framegen_gen_mask, PresentKind kind, bool have_ui, bool have_menu,
+                              bool ui_held);
+    void release_raw_eye_burst();
     // eye_refresh_mask: bit N set = eye N's scene content was refreshed this
     // present; overlays bake only into refreshed eyes (persistent caches —
     // re-baking translucent UI onto an unrefreshed eye ratchets its opacity).
@@ -502,6 +516,14 @@ private:
     // Frame generation's resolved inputs per eye (debug): depth and motion vectors.
     ComPtr<ID3D12Resource> m_raw_dump_fg_depth[2]{};
     ComPtr<ID3D12Resource> m_raw_dump_fg_motion[2]{};
+    // TEMPORARY burst (see begin_raw_eye_dump): copies in COPY_DEST, allocated on
+    // the burst's first present, released after saving and in reset().
+    static constexpr int kRawBurstPresents = 8;
+    int m_raw_burst_n{0};
+    bool m_raw_burst_alloc_tried{false};
+    ComPtr<ID3D12Resource> m_raw_burst_out[kRawBurstPresents]{};
+    ComPtr<ID3D12Resource> m_raw_burst_eye[kRawBurstPresents][2]{};
+    uint8_t m_raw_burst_copied[kRawBurstPresents]{}; // bit 0 = out, 1 = left, 2 = right
 
     // HUD anchor constants (b1): per-ring-slot upload buffers, persistently
     // mapped. Depth-adaptive HUD state is refreshed per composite.
