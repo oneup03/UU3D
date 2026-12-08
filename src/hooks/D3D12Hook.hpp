@@ -67,6 +67,16 @@ public:
     static inline std::atomic<RawClearDepthStencilViewFn> s_on_raw_clear_depth_stencil_view{nullptr};
     static inline std::atomic<RawCreateDepthStencilViewFn> s_on_raw_create_depth_stencil_view{nullptr};
 
+    // Debug guard around ID3D12Device::CopyDescriptors (FrameworkConfig
+    // "CopyDescriptors Guard (debug)"), for a driver crash inside that call
+    // (Jedi: Survivor with ray tracing). Decided in hook(): with Off the slot is
+    // never patched, because UE makes thousands of these calls per frame.
+    enum CopyDescriptorsGuardMode : int32_t {
+        COPY_DESCRIPTORS_GUARD_OFF = 0,
+        COPY_DESCRIPTORS_GUARD_LOG = 1,              // log bad source descriptors, then copy as asked
+        COPY_DESCRIPTORS_GUARD_LOG_AND_SUBSTITUTE = 2 // log, and copy a null descriptor in place of each bad one
+    };
+
     bool is_hooked() {
         return m_hooked;
     }
@@ -312,6 +322,11 @@ protected:
     static inline std::atomic<uint64_t> m_set_pipeline_state_hook_generation{1};
     static inline std::unordered_map<uintptr_t, PointerHook*> m_resource_barrier_hook_lookup{};
     static inline std::unordered_map<uintptr_t, PointerHook*> m_clear_depth_stencil_view_cmd_hook_lookup{};
+    // CopyDescriptors guard: only populated when the guard is on at hook time.
+    static inline std::vector<std::unique_ptr<PointerHook>> m_copy_descriptors_hooks{};
+    static inline std::unordered_map<uintptr_t, PointerHook*> m_copy_descriptors_hook_lookup{};
+    static inline std::atomic<uint64_t> m_copy_descriptors_hook_generation{1};
+    static inline std::atomic<int32_t> s_copy_descriptors_guard_mode{COPY_DESCRIPTORS_GUARD_OFF};
     std::atomic<D3D12DepthStencilObserver*> m_depth_stencil_observer{nullptr};
     std::unique_ptr<VtableHook> m_swapchain_hook{};
     //std::unique_ptr<FunctionHook> m_create_swap_chain_hook{};
@@ -334,6 +349,10 @@ protected:
     static void WINAPI resource_barrier(ID3D12GraphicsCommandList* command_list, UINT count, const D3D12_RESOURCE_BARRIER* barriers);
     static void WINAPI clear_depth_stencil_view_cmd(ID3D12GraphicsCommandList* command_list, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
         D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT num_rects, const D3D12_RECT* rects);
+    static void WINAPI copy_descriptors(ID3D12Device* device,
+        UINT num_dest_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* dest_range_starts, const UINT* dest_range_sizes,
+        UINT num_src_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* src_range_starts, const UINT* src_range_sizes,
+        D3D12_DESCRIPTOR_HEAP_TYPE heap_type);
     static HRESULT WINAPI resize_buffers(IDXGISwapChain3* swap_chain, UINT buffer_count, UINT width, UINT height, DXGI_FORMAT new_format, UINT swap_chain_flags);
     static HRESULT WINAPI resize_target(IDXGISwapChain3* swap_chain, const DXGI_MODE_DESC* new_target_parameters);
     static HRESULT WINAPI set_color_space1(IDXGISwapChain3* swap_chain, DXGI_COLOR_SPACE_TYPE color_space);
@@ -346,6 +365,7 @@ protected:
     PointerHook* find_set_pipeline_state_hook(void* slot) const;
     PointerHook* find_resource_barrier_hook(void* slot) const;
     PointerHook* find_clear_depth_stencil_view_cmd_hook(void* slot) const;
+    static PointerHook* find_copy_descriptors_hook(void* slot);
 
     // Teardown for the vtable-slot hooks. Keeps any hook another patcher in this
     // process has chained on top of, because our detour is still inside their
