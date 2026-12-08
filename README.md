@@ -589,9 +589,6 @@ output only (ignored under HDR), and 3D screenshots are captured without them.
     game that has no HDR settings, Unreal Engine 4 uses a fixed 1000 or 2000
     nit curve that UU3D cannot tune, which can look washed out or too bright;
     use *Force SDR* if it does.
-  - *Native Stereo Fix* on Unreal Engine 5 does not handle HDR yet: the right
-    eye can come out at a different brightness from the left. Use *Force SDR*
-    or another rendering method there.
   - Windows Auto HDR is neither switched on nor blocked by UU3D: under *Force
     SDR* a game that Windows Auto HDR applies to still gets it.
 - Both UE4 (float) and UE5 (double-precision) projection paths are supported.
