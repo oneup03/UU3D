@@ -50,11 +50,9 @@
 //   cam + span * (ue - cam), span = 2 for AFR and 1 for Synced Sequential
 //   (both eyes of a pair share one tick) and Native Stereo (both eyes every
 //   engine frame). Static pixels are unaffected.
-//   Other-eye object motion (Native Stereo Fix right eye): that eye's scene
-//   pass leaves no motion source of its own, so after both eyes are resolved
-//   InputResolver::borrow_object_motion adds the LEFT eye's object motion
-//   (its tier 1 / 2 vector minus its camera term), looked up through the right
-//   eye's depth, to the right eye's camera term.
+//   Native Stereo Fix: each eye has motion vectors of its own - the right
+//   eye's capture pass has its own DLSS evaluate (view 1 of the frame) or its
+//   own UE velocity capture; an eye with neither uses the camera tier.
 //   Native Stereo renders both views every frame into one double-wide target:
 //   one DLSS evaluate per view (captures keyed by frame AND view, the view
 //   named by the subrect position: left at x = 0, right at x >= its width) and
@@ -407,8 +405,8 @@ public:
     // depth.state. Outputs rest in NON_PIXEL_SHADER_RESOURCE.
     // Changes the command list's descriptor heaps, compute root signature and
     // PSO: REBIND after. Descriptor sets rotate through kDescriptorSets, so the
-    // caller must not keep more than kDescriptorSets / 3 frames (two eyes each
-    // and one borrow_object_motion) in flight.
+    // caller must not keep more than kDescriptorSets / 2 frames (two eyes each)
+    // in flight.
     // Returns false (nothing recorded, out untouched) when not ready, the
     // camera is missing or the source is unusable; status() says why.
     // motion (optional): a tier 1 / tier 2 source for this eye's frame; null or
@@ -416,35 +414,6 @@ public:
     // (an unusable motion source falls back to the camera tier, status() notes it).
     bool resolve_eye(ID3D12GraphicsCommandList* cmd, int eye, uint32_t frame, const DepthSource& depth,
                      uint32_t out_w, uint32_t out_h, EyeInputs& out, const MotionInput* motion = nullptr);
-
-    // Object motion of the OTHER eye for an eye whose scene pass has no motion
-    // vectors of its own (Native Stereo Fix right eye: its capture pass reuses
-    // the left pass's pooled velocity / DLSS inputs). Call after resolve_eye()
-    // of BOTH eyes for `frame` (same output size), before dst_eye's dispatch.
-    // dst_eye must have been resolved on the camera tier, the other (source)
-    // eye on tier 1 / 2. One thread per dst pixel:
-    //   - its surface point (own depth) is projected into the source eye's view
-    //     of the same frame (Cross = P_src * inverse(V_src) * V_dst);
-    //   - the point counts as seen by the source eye when the source eye's
-    //     depth at that texel agrees (kBorrowDepthTolerance, relative);
-    //   - object motion there = the source eye's resolved vector minus the
-    //     source eye's own camera term at that texel; when it is at least
-    //     kBorrowMinObjectPx it is added to dst's camera term (which is exact
-    //     for dst's own camera pair, so static pixels keep the camera tier's
-    //     vectors and a moving object keeps its motion relative to the scene;
-    //     the change of its disparity with depth is neglected).
-    //   Occluded / off-screen / static points keep dst's camera term.
-    // Rewrites motion_texture(dst_eye) and sets dst_inputs.tier to the source
-    // eye's tier and dst_inputs.motion_from_other_eye. On the first frame after
-    // a reset (an eye without a previous camera: that dispatch reads no
-    // vectors) it only reports the tier, so the tier does not change one frame
-    // later. Returns false (nothing recorded, dst_inputs untouched) when it
-    // does not apply; borrow_status() says why. Same REBIND obligation as
-    // resolve_eye; uses one descriptor set.
-    bool borrow_object_motion(ID3D12GraphicsCommandList* cmd, int dst_eye, uint32_t frame, EyeInputs& dst_inputs);
-    const char* borrow_status() const; // ASCII static string, never null
-    static constexpr float kBorrowDepthTolerance = 0.05f;
-    static constexpr float kBorrowMinObjectPx = 0.5f;
 
     // Forget the previous camera of eye (0/1, -1 = both): the next resolve has
     // reset_hint set and zero motion.
@@ -455,9 +424,7 @@ public:
     ID3D12Resource* motion_texture(int eye) const;
 
     static constexpr uint32_t kDescriptorSets = 24;
-    // resolve: t0 depth, t1 motion source, u0 depth, u1 motion;
-    // borrow: t0 dst depth, t1 source depth, t2 source motion, u0 dst motion
-    static constexpr uint32_t kDescriptorsPerSet = 4;
+    static constexpr uint32_t kDescriptorsPerSet = 4; // t0 depth, t1 motion source, u0 depth, u1 motion
 
 private:
     struct EyeState {
@@ -468,15 +435,6 @@ private:
         bool have_prev{false};
         CameraRecord prev{};
         double prev_speed_mps{-1.0}; // camera speed over the step before (< 0: unknown), for the cut test
-        // The last resolve of this eye (borrow_object_motion): its frame, the
-        // camera it used, whether it had a previous camera, the previous-camera
-        // reprojection it gave the shader and the tier it wrote.
-        bool last_valid{false};
-        bool last_had_prev{false};
-        uint32_t last_frame{0};
-        CameraRecord last_cam{};
-        float last_reproj[16]{};
-        MotionTier last_tier{MotionTier::CAMERA_ONLY};
     };
 
     bool ensure_outputs(EyeState& e, uint32_t w, uint32_t h);
@@ -490,10 +448,6 @@ private:
     ID3D12Device* m_device{nullptr}; // not owned
     Microsoft::WRL::ComPtr<ID3D12RootSignature> m_root_sig{};
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_pso{};
-    // borrow_object_motion (optional: a failure only disables that pass)
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> m_borrow_root_sig{};
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_borrow_pso{};
-    const char* m_borrow_status{"not used yet"};
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_heap{};
     uint32_t m_descriptor_size{0};
     uint32_t m_set{0};
