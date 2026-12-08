@@ -6726,6 +6726,15 @@ void VR::on_draw_sidebar_flat3d() {
             }
         }
 
+        if (m_flat3d_framegen_debug_no_borrow->should_draw_option()) {
+            m_flat3d_framegen_debug_no_borrow->draw("Frame Gen Debug: Right Eye Camera Motion Only");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Debug for Frame Generation with Native Stereo Fix: the right eye stops\n"
+                                  "borrowing the left eye's motion vectors and interpolates on camera\n"
+                                  "motion alone. For comparing artifacts in the right eye. Leave off.");
+            }
+        }
+
         // Advanced option: drawn (and given a tooltip) only in the advanced view.
         if (m_flat3d_framegen_probe->should_draw_option()) {
             m_flat3d_framegen_probe->draw("Frame Gen Cadence Probe");
