@@ -303,11 +303,12 @@ public:
         // Native Stereo: both views live side by side in the velocity target.
         // The whole target is copied; the present side crops each eye's half.
         bool both_views{false};
-        // Native Stereo Fix: the two scene passes of a frame reuse one pooled
-        // velocity target, the capture pass (right eye) second. Keep the first
-        // capture of the frame (the primary pass, left eye) instead of
-        // re-capturing the later transition of the same target.
-        bool first_only{false};
+        // Native Stereo Fix: a frame has two scene passes, each with a velocity
+        // pass of its own (usually one pooled target used twice), the capture
+        // pass (right eye) second. The frame's first capture is kept as view 0
+        // (left eye), the next transition of the same shape and state pair as
+        // view 1 (right eye); anything later in the frame is ignored.
+        bool two_passes{false};
     };
     void configure(const Config& c);
     bool enabled() const { return m_enabled.load(std::memory_order_relaxed); }
@@ -341,6 +342,9 @@ private:
     uint32_t m_frame{0};
     uint64_t m_frame_serial{0};
     ID3D12Resource* m_frame_resource{nullptr}; // identity only, never dereferenced
+    // two_passes: captures taken this frame and the first one's shape / states.
+    uint32_t m_frame_passes{0};
+    uint64_t m_frame_shape{0};
 };
 VelocityHarvest& velocity_harvest();
 

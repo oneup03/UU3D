@@ -1915,7 +1915,7 @@ private:
         "Camera Only",
         "Own Vectors (capture pass)",
     };
-    const ModCombo::Ptr m_flat3d_framegen_debug_right_motion{ ModCombo::create(generate_name("Flat3D_FrameGenDebugRightEyeMotion"), s_flat3d_framegen_debug_right_motion_names, 0, true) };
+    const ModCombo::Ptr m_flat3d_framegen_debug_right_motion{ ModCombo::create(generate_name("Flat3D_FrameGenDebugRightEyeMotion"), s_flat3d_framegen_debug_right_motion_names, 2, true) };
     // A 3D screenshot capture is running (set by the D3D12 side; frame
     // generation stands down so the capture holds real pairs).
     std::atomic<bool> m_flat3d_framegen_screenshot{false};
