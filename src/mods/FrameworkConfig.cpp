@@ -32,11 +32,11 @@ void FrameworkConfig::draw_main() {
         ImGui::SetTooltip("Takes effect at the next injection.\n"
                           "For diagnosing a crash inside ID3D12Device::CopyDescriptors\n"
                           "(seen in Star Wars Jedi: Survivor with ray tracing enabled).\n"
-                          "Log: logs each source descriptor that was never written (all zero),\n"
-                          "with the code that asked for the copy, then copies as asked.\n"
-                          "Log and Substitute: also copies a null descriptor in place of each\n"
-                          "bad one, so the game can keep running.\n"
-                          "Costs performance: every descriptor copy is checked. Leave Off otherwise.");
+                          "Log: when the driver faults inside the copy, logs the descriptor that\n"
+                          "makes it fault, with the code that asked for the copy, then lets the\n"
+                          "crash happen.\n"
+                          "Log and Substitute: puts a null descriptor in its place and carries on.\n"
+                          "Costs a little performance while on. Leave Off otherwise.");
     }
 }
 

@@ -257,11 +257,14 @@ void CALLBACK d3d12_message_callback(D3D12_MESSAGE_CATEGORY /*category*/, D3D12_
 
 // --- CopyDescriptors guard (debug) -------------------------------------------
 // Diagnoses a crash inside ID3D12Device::CopyDescriptors: Jedi: Survivor with
-// ray tracing faults on a null pointer in the NVIDIA driver while copying. The
-// theory under test is a SOURCE descriptor that was never written (its heap
-// slot is still zero), plausibly a ray tracing view UE4 never made for the
-// second view. Only installed when the FrameworkConfig option is on at hook
-// time (see D3D12Hook::hook).
+// ray tracing faults on a null pointer in the NVIDIA driver while copying.
+// Descriptor contents cannot say which one is at fault (a legitimate null SRV
+// is all zero on NVIDIA), so the guard catches the fault itself: the copy runs
+// under SEH, and when the driver faults the call is logged and repeated one
+// descriptor at a time to find the copies that fault. Carrying on after a
+// fault inside the driver is a gamble - it may leave a driver lock held or its
+// state half updated - which is accepted for a debug tool. Only installed when
+// the FrameworkConfig option is on at hook time (see D3D12Hook::hook).
 namespace {
 using CopyDescriptorsFn = void(WINAPI*)(ID3D12Device*,
     UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*,
@@ -269,19 +272,15 @@ using CopyDescriptorsFn = void(WINAPI*)(ID3D12Device*,
     D3D12_DESCRIPTOR_HEAP_TYPE);
 
 constexpr UINT COPY_DESCRIPTORS_HEAP_TYPE_COUNT = D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES;
-constexpr uint64_t COPY_DESCRIPTORS_FULL_LOG_CALLS = 25;
-constexpr uint32_t COPY_DESCRIPTORS_LINES_PER_CALL = 8;
+constexpr uint64_t COPY_DESCRIPTORS_FULL_LOG_FAULTS = 25;
+constexpr size_t COPY_DESCRIPTORS_DISTINCT_SLOTS = 24;
+constexpr uint32_t COPY_DESCRIPTORS_POSITIONS_PER_SLOT = 8;
+constexpr uint32_t COPY_DESCRIPTORS_OFFENDER_LINES = 16;
+constexpr UINT COPY_DESCRIPTORS_MAX_SLOT_BYTES = 128;
 constexpr int64_t COPY_DESCRIPTORS_SUMMARY_INTERVAL_MS = 5000;
 constexpr size_t COPY_DESCRIPTORS_CALLER_FRAMES = 16;
 
-enum class BadSource : uint8_t {
-    none,
-    null_handle,
-    unreadable,
-    all_zero,
-};
-
-// Set while the guard's slow path runs on this thread: a CopyDescriptors that
+// Set while the guard's fault path runs on this thread: a CopyDescriptors that
 // our own D3D12 calls cause (through another layer's hook, say) goes straight
 // to the original instead of back into the guard.
 thread_local bool g_inside_copy_descriptors_guard = false;
@@ -289,17 +288,15 @@ thread_local bool g_inside_copy_descriptors_guard = false;
 std::atomic<UINT> g_copy_descriptors_increments[COPY_DESCRIPTORS_HEAP_TYPE_COUNT]{};
 std::atomic<bool> g_copy_descriptors_increments_logged{false};
 
-// Calls with at least one bad source descriptor. The running count numbers
-// them in the log and doubles as the full-log budget.
-std::atomic<uint64_t> g_copy_descriptors_bad_calls{0};
+// Calls whose copy faulted. The running count numbers them in the log and
+// doubles as the full-log budget.
+std::atomic<uint64_t> g_copy_descriptors_faults{0};
 
 // Counts since the last summary line.
 struct CopyDescriptorsWindow {
-    std::atomic<uint64_t> calls{0};
-    std::atomic<uint64_t> descriptors{0};
-    std::atomic<uint64_t> all_zero{0};
-    std::atomic<uint64_t> null_handle{0};
-    std::atomic<uint64_t> unreadable{0};
+    std::atomic<uint64_t> faults{0};
+    std::atomic<uint64_t> offenders{0};  // single-descriptor copies that faulted on their own
+    std::atomic<uint64_t> unresolved{0}; // faulting calls where no single copy faulted
     std::atomic<uint64_t> substituted{0};
     std::atomic<uint64_t> skipped{0};
 };
@@ -318,6 +315,22 @@ struct CopyDescriptorsNulls {
 
 CopyDescriptorsNulls g_copy_descriptors_nulls{};
 
+// What the exception record said, copied out in the filter (the record is
+// gone by the time the handler runs).
+struct CopyDescriptorsFault {
+    DWORD code{};
+    uintptr_t address{};      // the faulting instruction
+    bool has_data{};
+    ULONG_PTR access{};       // 0 read, 1 write, 8 execute
+    uintptr_t data_address{}; // what it tried to touch
+};
+
+enum class SlotRead : uint8_t {
+    ok,
+    null_handle,
+    unreadable,
+};
+
 const char* descriptor_heap_type_name(D3D12_DESCRIPTOR_HEAP_TYPE type) {
     switch (type) {
     case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV: return "CBV_SRV_UAV";
@@ -325,15 +338,6 @@ const char* descriptor_heap_type_name(D3D12_DESCRIPTOR_HEAP_TYPE type) {
     case D3D12_DESCRIPTOR_HEAP_TYPE_RTV:         return "RTV";
     case D3D12_DESCRIPTOR_HEAP_TYPE_DSV:         return "DSV";
     default:                                     return "UNKNOWN";
-    }
-}
-
-const char* bad_source_name(BadSource reason) {
-    switch (reason) {
-    case BadSource::null_handle: return "null handle";
-    case BadSource::unreadable:  return "unreadable";
-    case BadSource::all_zero:    return "all-zero slot";
-    default:                     return "ok";
     }
 }
 
@@ -345,56 +349,78 @@ const char* copy_descriptors_guard_mode_name(int32_t mode) {
     }
 }
 
-// Index of the first bad slot in [from, count) of one source range, or count
-// when there is none. Bad means a null handle, unreadable memory, or a slot
-// whose bytes are all zero (never written). Its own frame with nothing to
-// unwind: __try cannot share a function with C++ objects (C2712), and a fault
-// here must never reach the game. A handled fault still shows up as a
-// [FirstChance] line, because that logger sees every access violation first.
-__declspec(noinline) UINT find_bad_source_descriptor(SIZE_T start, UINT count, UINT increment, UINT from, BadSource* reason) {
-    constexpr UINT word = sizeof(uint64_t);
+bool is_guarded_exception_code(DWORD code) {
+    return code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR;
+}
 
-    *reason = BadSource::none;
+int capture_copy_descriptors_fault(const EXCEPTION_POINTERS* info, CopyDescriptorsFault* fault) {
+    const auto* record = info->ExceptionRecord;
 
-    if (from >= count) {
-        return count;
+    if (!is_guarded_exception_code(record->ExceptionCode)) {
+        return EXCEPTION_CONTINUE_SEARCH;
     }
 
-    if (start == 0) {
-        *reason = BadSource::null_handle;
-        return from;
+    fault->code = record->ExceptionCode;
+    fault->address = reinterpret_cast<uintptr_t>(record->ExceptionAddress);
+    fault->has_data = record->NumberParameters >= 2;
+
+    if (fault->has_data) {
+        fault->access = record->ExceptionInformation[0];
+        fault->data_address = record->ExceptionInformation[1];
     }
 
-    volatile UINT current = from; // the faulting index, for the handler
+    return EXCEPTION_EXECUTE_HANDLER;
+}
 
+// Runs the copy, catching only access violations and in-page errors, which
+// are described in *fault. True when the copy completed. The __try helpers
+// below get their own frames with nothing to unwind: __try cannot share a
+// function with C++ objects (C2712). x64 SEH is table driven, so the __try
+// costs nothing unless something faults. The first-chance logger still prints
+// its own [FirstChance] lines for a caught fault, since it sees it first.
+__declspec(noinline) bool copy_descriptors_guarded(CopyDescriptorsFn original, ID3D12Device* device,
+    UINT num_dest_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* dest_starts, const UINT* dest_sizes,
+    UINT num_src_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* src_starts, const UINT* src_sizes,
+    D3D12_DESCRIPTOR_HEAP_TYPE type, CopyDescriptorsFault* fault)
+{
     __try {
-        for (UINT i = from; i < count; ++i) {
-            current = i;
+        original(device, num_dest_ranges, dest_starts, dest_sizes, num_src_ranges, src_starts, src_sizes, type);
+        return true;
+    } __except (capture_copy_descriptors_fault(GetExceptionInformation(), fault)) {
+        return false;
+    }
+}
 
-            const auto* bytes = reinterpret_cast<const uint8_t*>(start + (SIZE_T)i * increment);
-            UINT offset = 0;
+__declspec(noinline) bool read_memory_guarded(SIZE_T address, size_t size, void* out) {
+    __try {
+        memcpy(out, reinterpret_cast<const void*>(address), size);
+        return true;
+    } __except (is_guarded_exception_code(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
 
-            while (offset + word <= increment && *reinterpret_cast<const uint64_t*>(bytes + offset) == 0) {
-                offset += word;
-            }
-
-            while (offset < increment && bytes[offset] == 0) {
-                ++offset;
-            }
-
-            if (offset >= increment) {
-                *reason = BadSource::all_zero;
-                return i;
-            }
-        }
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
-                    ? EXCEPTION_EXECUTE_HANDLER
-                    : EXCEPTION_CONTINUE_SEARCH) {
-        *reason = BadSource::unreadable;
-        return current;
+SlotRead read_descriptor_slot(SIZE_T handle, UINT size, uint8_t* out) {
+    if (handle == 0) {
+        return SlotRead::null_handle;
     }
 
-    return count;
+    return read_memory_guarded(handle, size, out) ? SlotRead::ok : SlotRead::unreadable;
+}
+
+// Copies one of the game's argument arrays out under SEH: a bad array is one
+// way the copy can fault, and the fault path must not fault on it again. A
+// null array leaves the copy empty (for the sizes arrays that means 1 each).
+template <typename T>
+bool snapshot_argument_array(const T* array, UINT count, std::vector<T>& out) {
+    out.clear();
+
+    if (array == nullptr || count == 0) {
+        return true;
+    }
+
+    out.resize(count);
+    return read_memory_guarded(reinterpret_cast<SIZE_T>(array), count * sizeof(T), out.data());
 }
 
 __declspec(noinline) UINT load_copy_descriptors_increments(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type) {
@@ -419,9 +445,21 @@ UINT copy_descriptors_increment(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE
     return increment != 0 ? increment : load_copy_descriptors_increments(device, type);
 }
 
-// Who asked for the copy, as "module + offset" like the [FirstChance] logger.
-// Our own frames (this guard, and its detour, which may be tail-called) are
-// dropped, so the list starts at the caller.
+// "module + offset", like the [FirstChance] logger, or a bare address.
+std::string format_code_address(uintptr_t address) try {
+    if (const auto module = utility::get_module_within(address)) {
+        const auto path = utility::get_module_path(*module);
+        const auto name = path ? std::filesystem::path{*path}.filename().string() : std::string{"Unknown"};
+        return std::format("{} + {:x}", name, address - reinterpret_cast<uintptr_t>(*module));
+    }
+
+    return std::format("{:x}", address);
+} catch (...) {
+    return "(unavailable)";
+}
+
+// Who asked for the copy. Our own frames (this guard, and its detour, which
+// may be tail-called) are dropped, so the list starts at the caller.
 std::string format_copy_descriptors_callers() try {
     void* frames[COPY_DESCRIPTORS_CALLER_FRAMES + 8]{};
     const auto captured = RtlCaptureStackBackTrace(0, (DWORD)std::size(frames), frames, nullptr);
@@ -433,10 +471,11 @@ std::string format_copy_descriptors_callers() try {
 
     for (USHORT i = 0; i < captured && emitted < COPY_DESCRIPTORS_CALLER_FRAMES; ++i) {
         const auto address = reinterpret_cast<uintptr_t>(frames[i]);
-        const auto module = utility::get_module_within(address);
 
-        if (leading && own_module && module && *module == *own_module) {
-            continue;
+        if (leading && own_module) {
+            if (const auto module = utility::get_module_within(address); module && *module == *own_module) {
+                continue;
+            }
         }
 
         leading = false;
@@ -445,20 +484,51 @@ std::string format_copy_descriptors_callers() try {
             out += " | ";
         }
 
-        if (module) {
-            const auto path = utility::get_module_path(*module);
-            const auto name = path ? std::filesystem::path{*path}.filename().string() : std::string{"Unknown"};
-            out += std::format("{} + {:x}", name, address - reinterpret_cast<uintptr_t>(*module));
-        } else {
-            out += std::format("{:x}", address);
-        }
-
+        out += format_code_address(address);
         ++emitted;
     }
 
     return out.empty() ? std::string{"(none)"} : out;
 } catch (...) {
     return "(unavailable)";
+}
+
+std::string format_copy_descriptors_fault(const CopyDescriptorsFault& fault) try {
+    const char* what = fault.code == EXCEPTION_ACCESS_VIOLATION ? "access violation" : "in-page error";
+
+    if (!fault.has_data) {
+        return std::format("{} at {}", what, format_code_address(fault.address));
+    }
+
+    const char* access = fault.access == 0 ? "reading" : fault.access == 1 ? "writing" : fault.access == 8 ? "executing" : "touching";
+    return std::format("{} {} {:x} at {}", what, access, fault.data_address, format_code_address(fault.address));
+} catch (...) {
+    return "(unavailable)";
+}
+
+std::string format_slot(SlotRead state, const uint8_t* bytes, UINT size) {
+    static constexpr char digits[] = "0123456789abcdef";
+
+    switch (state) {
+    case SlotRead::null_handle: return "(null handle)";
+    case SlotRead::unreadable:  return "(unreadable)";
+    default: break;
+    }
+
+    // Bytes in memory order, a wider gap every 8 (pointer fields are 8-byte LE).
+    std::string out{};
+    out.reserve(size * 3 + size / 8);
+
+    for (UINT b = 0; b < size; ++b) {
+        if (b != 0) {
+            out += (b % 8 == 0) ? "  " : " ";
+        }
+
+        out += digits[bytes[b] >> 4];
+        out += digits[bytes[b] & 0xf];
+    }
+
+    return out;
 }
 
 void release_copy_descriptors_nulls_locked() {
@@ -480,14 +550,12 @@ void release_copy_descriptors_nulls() {
     release_copy_descriptors_nulls_locked();
 }
 
-// This heap type's null descriptor, created on first use. {0} for RTV/DSV (a
-// bad one is simply not copied) or when creation failed. Caller holds the
+// This heap type's null descriptor, created on first use. {0} for RTV/DSV (an
+// offender is simply not copied) or when creation failed. Caller holds the
 // mutex. CreateDescriptorHeap, CreateShaderResourceView and CreateSampler are
 // slots D3D12Hook never patches, and the thread-local flag turns any
 // CopyDescriptors they cause into a pass-through, so this cannot loop.
-D3D12_CPU_DESCRIPTOR_HANDLE acquire_copy_descriptors_null_locked(
-    ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT increment)
-{
+D3D12_CPU_DESCRIPTOR_HANDLE acquire_copy_descriptors_null_locked(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     auto& nulls = g_copy_descriptors_nulls;
 
     // A different device: drop what we made on the old one rather than keep it
@@ -512,8 +580,8 @@ D3D12_CPU_DESCRIPTOR_HANDLE acquire_copy_descriptors_null_locked(
         ID3D12DescriptorHeap* heap{};
 
         if (FAILED(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&heap))) || heap == nullptr) {
-            spdlog::error("[D3D12][CopyDescriptors] Could not create a {0} heap for a null descriptor; bad {0} "
-                          "descriptors will be skipped instead", descriptor_heap_type_name(type));
+            spdlog::error("[D3D12][CopyDescriptors] Could not create a {0} heap for a null descriptor; {0} "
+                          "offenders will be skipped instead", descriptor_heap_type_name(type));
             return {};
         }
 
@@ -526,16 +594,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE acquire_copy_descriptors_null_locked(
             srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             srv_desc.Texture2D.MipLevels = 1;
             device->CreateShaderResourceView(nullptr, &srv_desc, handle);
-
-            // If the driver's own null SRV is all zero as well, an all-zero source
-            // slot may be a legitimate null view, and "never written" does not
-            // follow from it.
-            BadSource reason{};
-            const bool null_is_zero = find_bad_source_descriptor(handle.ptr, 1, increment, 0, &reason) == 0 &&
-                                      reason == BadSource::all_zero;
-            spdlog::info("[D3D12][CopyDescriptors] Null SRV ready at {:x}. This driver's null SRV is {}", handle.ptr,
-                null_is_zero ? "ALL ZERO, so an all-zero source slot may be a legitimate null view"
-                             : "not all zero, so an all-zero source slot is not a null view");
+            spdlog::info("[D3D12][CopyDescriptors] Null SRV ready at {:x}", handle.ptr);
         } else {
             D3D12_SAMPLER_DESC sampler_desc{};
             sampler_desc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -567,179 +626,247 @@ void maybe_log_copy_descriptors_summary() {
     }
 
     auto& window = g_copy_descriptors_window;
-    const auto calls = window.calls.exchange(0);
-    const auto descriptors = window.descriptors.exchange(0);
-    const auto all_zero = window.all_zero.exchange(0);
-    const auto null_handle = window.null_handle.exchange(0);
-    const auto unreadable = window.unreadable.exchange(0);
+    const auto faults = window.faults.exchange(0);
+    const auto offenders = window.offenders.exchange(0);
+    const auto unresolved = window.unresolved.exchange(0);
     const auto substituted = window.substituted.exchange(0);
     const auto skipped = window.skipped.exchange(0);
 
-    spdlog::warn("[D3D12][CopyDescriptors] Summary since the last report: {} call(s) with {} bad source descriptor(s) "
-                 "(all-zero {}, null handle {}, unreadable {}); substituted {}, skipped {}; {} bad call(s) in all",
-        calls, descriptors, all_zero, null_handle, unreadable, substituted, skipped,
-        g_copy_descriptors_bad_calls.load(std::memory_order_relaxed));
+    spdlog::warn("[D3D12][CopyDescriptors] Summary since the last report: {} faulting call(s), {} offending descriptor(s), "
+                 "{} call(s) with no single offender; substituted {}, skipped {}; {} faulting call(s) in all",
+        faults, offenders, unresolved, substituted, skipped, g_copy_descriptors_faults.load(std::memory_order_relaxed));
 
     if (const auto logger = spdlog::default_logger()) {
         logger->flush();
     }
 }
 
-// A call with at least one bad source descriptor. Logs it, then either passes
-// it on unchanged (Log) or performs it itself, descriptor by descriptor, with a
-// null descriptor in place of each bad one (Log and Substitute).
-__declspec(noinline) void guard_bad_copy_descriptors(CopyDescriptorsFn original, int32_t mode, ID3D12Device* device,
+// The full report of a faulting call: the fault, who asked, and the raw source
+// slots. Hundreds of sources are mostly the same null slot, so each distinct
+// slot content is printed once, with the range:index positions that hold it.
+// src_starts/src_sizes are the guarded copies; dump_src_ranges is 0 when they
+// could not be made.
+void log_copy_descriptors_fault(uint64_t fault_number, int32_t mode, D3D12_DESCRIPTOR_HEAP_TYPE type,
+    const CopyDescriptorsFault& fault, UINT num_dest_ranges, uint64_t dest_total, UINT num_src_ranges,
+    UINT dump_src_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* src_starts, const UINT* src_sizes, uint64_t src_total,
+    UINT increment, UINT slot_bytes) try
+{
+    spdlog::error("[D3D12][CopyDescriptors] #{} the copy faulted: {}; heap {}, {} src / {} dst descriptors in {} / {} "
+                  "ranges; thread {}; mode {}; callers: {}",
+        fault_number, format_copy_descriptors_fault(fault), descriptor_heap_type_name(type), src_total, dest_total,
+        num_src_ranges, num_dest_ranges, GetCurrentThreadId(), copy_descriptors_guard_mode_name(mode),
+        format_copy_descriptors_callers());
+
+    if (dump_src_ranges == 0 || src_starts == nullptr || increment == 0) {
+        return;
+    }
+
+    struct DistinctSlot {
+        SlotRead state{};
+        uint8_t bytes[COPY_DESCRIPTORS_MAX_SLOT_BYTES]{};
+        uint64_t count{};
+        uint32_t listed{};
+        std::string positions{};
+    };
+
+    std::vector<DistinctSlot> distinct{};
+    distinct.reserve(COPY_DESCRIPTORS_DISTINCT_SLOTS);
+    uint64_t not_shown = 0;
+    uint8_t bytes[COPY_DESCRIPTORS_MAX_SLOT_BYTES]{};
+
+    for (UINT s = 0; s < dump_src_ranges; ++s) {
+        const UINT count = src_sizes != nullptr ? src_sizes[s] : 1u;
+        const SIZE_T start = src_starts[s].ptr;
+
+        for (UINT i = 0; i < count; ++i) {
+            const auto state = read_descriptor_slot(start != 0 ? start + (SIZE_T)i * increment : 0, slot_bytes, bytes);
+
+            auto it = std::find_if(distinct.begin(), distinct.end(), [&](const DistinctSlot& slot) {
+                return slot.state == state && (state != SlotRead::ok || memcmp(slot.bytes, bytes, slot_bytes) == 0);
+            });
+
+            if (it == distinct.end()) {
+                if (distinct.size() >= COPY_DESCRIPTORS_DISTINCT_SLOTS) {
+                    ++not_shown;
+                    continue;
+                }
+
+                auto& added = distinct.emplace_back();
+                added.state = state;
+                memcpy(added.bytes, bytes, slot_bytes);
+                it = distinct.end() - 1;
+            }
+
+            ++it->count;
+
+            if (it->listed < COPY_DESCRIPTORS_POSITIONS_PER_SLOT) {
+                it->positions += std::format("{}{}:{}", it->listed != 0 ? ", " : "", s, i);
+                ++it->listed;
+            }
+        }
+    }
+
+    for (size_t d = 0; d < distinct.size(); ++d) {
+        const auto& slot = distinct[d];
+        spdlog::error("[D3D12][CopyDescriptors] #{} src content {}/{}: {} descriptor(s) at range:index {}{}: {}",
+            fault_number, d + 1, distinct.size(), slot.count, slot.positions,
+            slot.count > slot.listed ? ", ..." : "", format_slot(slot.state, slot.bytes, slot_bytes));
+    }
+
+    if (not_shown != 0) {
+        spdlog::error("[D3D12][CopyDescriptors] #{} {} more source descriptor(s) hold other contents (over {} distinct, not shown)",
+            fault_number, not_shown, COPY_DESCRIPTORS_DISTINCT_SLOTS);
+    }
+} catch (...) {
+    // Logging must never turn the fault into a C++ exception inside the game.
+}
+
+// Repeats a faulting call one descriptor at a time, each copy under SEH, to
+// find the copies that fault, logging as it goes (the first 25 faults in full,
+// then summaries). In Log and Substitute mode it also writes a null descriptor
+// in place of each offender, which completes the call. Works from guarded
+// copies of the argument arrays: a bad array is one way the copy can fault.
+void probe_copy_descriptors_fault(CopyDescriptorsFn original, int32_t mode, ID3D12Device* device,
     UINT num_dest_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* dest_starts, const UINT* dest_sizes,
     UINT num_src_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* src_starts, const UINT* src_sizes,
-    D3D12_DESCRIPTOR_HEAP_TYPE type, UINT increment)
+    D3D12_DESCRIPTOR_HEAP_TYPE type, const CopyDescriptorsFault& fault)
 {
-    struct ReentryFlag {
-        ReentryFlag() { g_inside_copy_descriptors_guard = true; }
-        ~ReentryFlag() { g_inside_copy_descriptors_guard = false; }
-    } reentry_flag{};
+    // Counts past these are garbage, not something to allocate for or walk
+    // (D3D12 heaps hold at most about a million descriptors).
+    constexpr UINT max_ranges = 1u << 16;
+    constexpr uint64_t max_descriptors = 1u << 21;
 
-    // A null sizes array means every range holds one descriptor.
-    const auto src_size = [&](UINT r) -> UINT { return src_sizes != nullptr ? src_sizes[r] : 1u; };
-    const auto dest_size = [&](UINT r) -> UINT { return dest_sizes != nullptr ? dest_sizes[r] : 1u; };
-    const UINT walk_dest_ranges = dest_starts != nullptr ? num_dest_ranges : 0;
+    std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> src_start_copy{};
+    std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> dest_start_copy{};
+    std::vector<UINT> src_size_copy{};
+    std::vector<UINT> dest_size_copy{};
+
+    const bool arrays_ok = num_src_ranges <= max_ranges && num_dest_ranges <= max_ranges &&
+        (num_src_ranges == 0 || src_starts != nullptr) && (num_dest_ranges == 0 || dest_starts != nullptr) &&
+        snapshot_argument_array(src_starts, num_src_ranges, src_start_copy) &&
+        snapshot_argument_array(src_sizes, num_src_ranges, src_size_copy) &&
+        snapshot_argument_array(dest_starts, num_dest_ranges, dest_start_copy) &&
+        snapshot_argument_array(dest_sizes, num_dest_ranges, dest_size_copy);
+
+    // An empty sizes copy stands for a null sizes array: one descriptor per range.
+    const auto src_size = [&](UINT r) -> UINT { return !src_size_copy.empty() ? src_size_copy[r] : 1u; };
+    const auto dest_size = [&](UINT r) -> UINT { return !dest_size_copy.empty() ? dest_size_copy[r] : 1u; };
 
     uint64_t src_total = 0;
     uint64_t dest_total = 0;
 
-    for (UINT r = 0; r < num_src_ranges; ++r) {
+    for (UINT r = 0; arrays_ok && r < num_src_ranges; ++r) {
         src_total += src_size(r);
     }
 
-    for (UINT r = 0; r < walk_dest_ranges; ++r) {
+    for (UINT r = 0; arrays_ok && r < num_dest_ranges; ++r) {
         dest_total += dest_size(r);
     }
 
-    const auto call_number = g_copy_descriptors_bad_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    const bool full_log = call_number <= COPY_DESCRIPTORS_FULL_LOG_CALLS;
-    const auto thread_id = GetCurrentThreadId();
-    const auto callers = full_log ? format_copy_descriptors_callers() : std::string{};
+    const bool arguments_ok = arrays_ok && src_total <= max_descriptors && dest_total <= max_descriptors;
+    const UINT walk_src_ranges = arguments_ok ? num_src_ranges : 0;
+    const UINT walk_dest_ranges = arguments_ok ? num_dest_ranges : 0;
 
-    // Substituting maps source k to destination k. When the totals differ
-    // (invalid per the API) there is no such mapping, so leave the call alone.
-    const bool substitute_mode = mode == D3D12Hook::COPY_DESCRIPTORS_GUARD_LOG_AND_SUBSTITUTE;
-    const bool substitute = substitute_mode && src_total == dest_total;
+    const auto fault_number = g_copy_descriptors_faults.fetch_add(1, std::memory_order_relaxed) + 1;
+    const bool full_log = fault_number <= COPY_DESCRIPTORS_FULL_LOG_FAULTS;
+    const bool substitute = mode == D3D12Hook::COPY_DESCRIPTORS_GUARD_LOG_AND_SUBSTITUTE;
+    const UINT increment = copy_descriptors_increment(device, type);
+    const UINT slot_bytes = std::min(increment, COPY_DESCRIPTORS_MAX_SLOT_BYTES);
 
-    if (full_log && substitute_mode && !substitute) {
-        spdlog::error("[D3D12][CopyDescriptors] #{}: source total {} != destination total {}, so this call is passed "
-                      "through unchanged", call_number, src_total, dest_total);
+    // On disk before probing: calling into a driver that just faulted may
+    // fault again, or hang on a lock it never released.
+    if (full_log) {
+        log_copy_descriptors_fault(fault_number, mode, type, fault, num_dest_ranges, dest_total, num_src_ranges,
+            walk_src_ranges, src_start_copy.data(), src_size_copy.empty() ? nullptr : src_size_copy.data(),
+            src_total, increment, slot_bytes);
+
+        if (!arguments_ok) {
+            spdlog::error("[D3D12][CopyDescriptors] #{} the argument arrays are unreadable or implausible ({} src ranges "
+                          "at {:x} sizes {:x}, {} dst ranges at {:x} sizes {:x}), so there is nothing to probe",
+                fault_number, num_src_ranges, reinterpret_cast<uintptr_t>(src_starts), reinterpret_cast<uintptr_t>(src_sizes),
+                num_dest_ranges, reinterpret_cast<uintptr_t>(dest_starts), reinterpret_cast<uintptr_t>(dest_sizes));
+        }
+
+        if (const auto logger = spdlog::default_logger()) {
+            logger->flush();
+        }
     }
 
-    // Held across the whole substitution so unhook cannot release a null heap
-    // while it is still a copy source. In Log mode it is only taken to create
-    // the null SRV once, whose log line says whether all-zero means unwritten.
+    // Find the offenders: source descriptor k goes to destination descriptor
+    // k, counting through the ranges on each side independently (the API's
+    // definition), one guarded single copy each.
+    uint64_t offenders = 0;
+    uint64_t substituted = 0;
+    uint64_t skipped = 0;
+    uint32_t offender_lines = 0;
+    bool dest_ran_out = false;
+
+    // Held from the first substitution to the end, so unhook cannot release a
+    // null heap while it is still a copy source.
     std::unique_lock nulls_lock{g_copy_descriptors_nulls.mutex, std::defer_lock};
     D3D12_CPU_DESCRIPTOR_HANDLE null_descriptor{};
 
-    if (substitute || type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-        nulls_lock.lock();
-        null_descriptor = acquire_copy_descriptors_null_locked(device, type, increment);
-
-        if (!substitute) {
-            nulls_lock.unlock();
-        }
-    }
-
-    uint64_t bad = 0;
-    uint64_t all_zero = 0;
-    uint64_t null_handle = 0;
-    uint64_t unreadable = 0;
-    uint64_t substituted = 0;
-    uint64_t skipped = 0;
-    uint32_t lines = 0;
-
-    // Source descriptor k goes to destination descriptor k, counting through
-    // the ranges on each side independently (the API's definition).
     UINT dest_range = 0;
     UINT dest_offset = 0;
+    uint8_t src_bytes[COPY_DESCRIPTORS_MAX_SLOT_BYTES]{};
+    uint8_t dest_bytes[COPY_DESCRIPTORS_MAX_SLOT_BYTES]{};
 
-    const auto settle_dest = [&]() {
-        while (dest_range < walk_dest_ranges && dest_offset >= dest_size(dest_range)) {
-            ++dest_range;
-            dest_offset = 0;
-        }
-    };
-
-    for (UINT s = 0; s < num_src_ranges; ++s) {
+    for (UINT s = 0; s < walk_src_ranges && increment != 0 && !dest_ran_out; ++s) {
         const UINT count = src_size(s);
-        const SIZE_T src_start = src_starts[s].ptr;
-        UINT i = 0;
+        const SIZE_T src_start = src_start_copy[s].ptr;
 
-        while (i < count) {
-            BadSource reason{};
-            const UINT next_bad = find_bad_source_descriptor(src_start, count, increment, i, &reason);
-
-            // The good run [i, next_bad), copied in pieces that stay inside one
-            // destination range.
-            while (i < next_bad) {
-                settle_dest();
-
-                if (dest_range >= walk_dest_ranges) { // only when the totals differ
-                    i = next_bad;
-                    break;
-                }
-
-                const UINT n = std::min(next_bad - i, dest_size(dest_range) - dest_offset);
-
-                if (substitute) {
-                    const D3D12_CPU_DESCRIPTOR_HANDLE src{src_start + (SIZE_T)i * increment};
-                    const D3D12_CPU_DESCRIPTOR_HANDLE dest{dest_starts[dest_range].ptr + (SIZE_T)dest_offset * increment};
-                    original(device, 1, &dest, &n, 1, &src, &n, type);
-                }
-
-                i += n;
-                dest_offset += n;
+        for (UINT i = 0; i < count; ++i) {
+            // Step past exhausted (or empty) destination ranges.
+            while (dest_range < walk_dest_ranges && dest_offset >= dest_size(dest_range)) {
+                ++dest_range;
+                dest_offset = 0;
             }
 
-            if (i >= count) {
+            if (dest_range >= walk_dest_ranges) { // more sources than destinations: an invalid call
+                dest_ran_out = true;
                 break;
             }
 
-            // Source i is bad.
-            settle_dest();
+            const D3D12_CPU_DESCRIPTOR_HANDLE src{src_start != 0 ? src_start + (SIZE_T)i * increment : 0};
+            const D3D12_CPU_DESCRIPTOR_HANDLE dest{dest_start_copy[dest_range].ptr + (SIZE_T)dest_offset * increment};
+            ++dest_offset;
 
-            const SIZE_T src_handle = src_start + (SIZE_T)i * increment;
-            const SIZE_T dest_handle = dest_range < walk_dest_ranges
-                ? dest_starts[dest_range].ptr + (SIZE_T)dest_offset * increment
-                : 0;
+            const bool log_this = full_log && offender_lines < COPY_DESCRIPTORS_OFFENDER_LINES;
+            const auto dest_state = log_this ? read_descriptor_slot(dest.ptr, slot_bytes, dest_bytes) : SlotRead::unreadable;
 
-            ++bad;
+            CopyDescriptorsFault single{};
 
-            switch (reason) {
-            case BadSource::all_zero:    ++all_zero; break;
-            case BadSource::null_handle: ++null_handle; break;
-            case BadSource::unreadable:  ++unreadable; break;
-            default: break;
+            if (copy_descriptors_guarded(original, device, 1, &dest, nullptr, 1, &src, nullptr, type, &single)) {
+                continue;
             }
 
-            if (full_log && lines < COPY_DESCRIPTORS_LINES_PER_CALL) {
-                ++lines;
-                spdlog::error("[D3D12][CopyDescriptors] #{} bad source descriptor ({}): heap {}, src range {} index {} of {}, "
-                              "src {:x} -> dst {:x}; call copies {} src / {} dst descriptors in {} / {} ranges; "
-                              "thread {}; callers: {}",
-                    call_number, bad_source_name(reason), descriptor_heap_type_name(type), s, i, count,
-                    src_handle, dest_handle, src_total, dest_total, num_src_ranges, num_dest_ranges,
-                    thread_id, callers);
+            ++offenders;
+
+            if (log_this) {
+                ++offender_lines;
+                const auto src_state = read_descriptor_slot(src.ptr, slot_bytes, src_bytes);
+                spdlog::error("[D3D12][CopyDescriptors] #{} offender: src range {} index {} of {}, src {:x} -> dst {:x} "
+                              "faults on its own ({}); src slot: {}; dst slot before: {}",
+                    fault_number, s, i, count, src.ptr, dest.ptr, format_copy_descriptors_fault(single),
+                    format_slot(src_state, src_bytes, slot_bytes), format_slot(dest_state, dest_bytes, slot_bytes));
             }
 
-            if (substitute) {
-                if (null_descriptor.ptr != 0 && dest_handle != 0) {
-                    const D3D12_CPU_DESCRIPTOR_HANDLE dest{dest_handle};
-                    original(device, 1, &dest, nullptr, 1, &null_descriptor, nullptr, type);
-                    ++substituted;
-                } else {
-                    ++skipped; // RTV/DSV or no null descriptor: the destination keeps what it had
-                }
+            if (!substitute) {
+                continue;
             }
 
-            ++i;
+            if (!nulls_lock.owns_lock()) {
+                nulls_lock.lock();
+                null_descriptor = acquire_copy_descriptors_null_locked(device, type);
+            }
 
-            if (dest_range < walk_dest_ranges) {
-                ++dest_offset;
+            CopyDescriptorsFault null_fault{};
+
+            if (null_descriptor.ptr != 0 &&
+                copy_descriptors_guarded(original, device, 1, &dest, nullptr, 1, &null_descriptor, nullptr, type, &null_fault)) {
+                ++substituted;
+            } else {
+                ++skipped; // RTV/DSV, no null descriptor, or the null copy faulted too: the destination keeps what it had
             }
         }
     }
@@ -749,10 +876,13 @@ __declspec(noinline) void guard_bad_copy_descriptors(CopyDescriptorsFn original,
     }
 
     if (full_log) {
-        spdlog::error("[D3D12][CopyDescriptors] #{}: {} of {} source descriptor(s) bad ({} listed); {}",
-            call_number, bad, src_total, lines,
-            substitute ? std::format("substituted {}, skipped {}", substituted, skipped)
-                       : std::string{"passing the call to the driver unchanged"});
+        spdlog::error("[D3D12][CopyDescriptors] #{}: {}{}; {}", fault_number,
+            offenders != 0 ? std::format("{} of {} single-descriptor copies fault", offenders, src_total)
+                           : std::string{"no single-descriptor copy faults on its own (a race with another thread, "
+                                         "or the fault needs the whole call)"},
+            dest_ran_out ? "; the destination ranges ran out before the source ranges (invalid call)" : "",
+            substitute ? std::format("substituted {}, skipped {}, returning to the game", substituted, skipped)
+                       : std::string{"re-running the original call unguarded, so the crash happens as before"});
 
         if (const auto logger = spdlog::default_logger()) {
             logger->flush();
@@ -760,23 +890,95 @@ __declspec(noinline) void guard_bad_copy_descriptors(CopyDescriptorsFn original,
     }
 
     auto& window = g_copy_descriptors_window;
-    window.calls.fetch_add(1, std::memory_order_relaxed);
-    window.descriptors.fetch_add(bad, std::memory_order_relaxed);
-    window.all_zero.fetch_add(all_zero, std::memory_order_relaxed);
-    window.null_handle.fetch_add(null_handle, std::memory_order_relaxed);
-    window.unreadable.fetch_add(unreadable, std::memory_order_relaxed);
+    window.faults.fetch_add(1, std::memory_order_relaxed);
+    window.offenders.fetch_add(offenders, std::memory_order_relaxed);
+    window.unresolved.fetch_add(offenders == 0 ? 1 : 0, std::memory_order_relaxed);
     window.substituted.fetch_add(substituted, std::memory_order_relaxed);
     window.skipped.fetch_add(skipped, std::memory_order_relaxed);
 
     if (!full_log) {
         maybe_log_copy_descriptors_summary();
     }
+}
 
-    // Log mode (or a size mismatch): the copy goes ahead exactly as the game
-    // asked, so a crash reproduces right after the evidence reached the log.
-    if (!substitute) {
+// The original faulted. Probes and logs the call (above); then Log re-runs it
+// unguarded with the original arguments, so the game crashes where it would
+// have without the guard, with the evidence already on disk (the probe has
+// written the descriptors that copy fine; writing them again is harmless).
+// Log and Substitute has completed the call in the probe and returns.
+__declspec(noinline) void handle_copy_descriptors_fault(CopyDescriptorsFn original, int32_t mode, ID3D12Device* device,
+    UINT num_dest_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* dest_starts, const UINT* dest_sizes,
+    UINT num_src_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* src_starts, const UINT* src_sizes,
+    D3D12_DESCRIPTOR_HEAP_TYPE type, const CopyDescriptorsFault& fault)
+{
+    struct ReentryFlag {
+        ReentryFlag() { g_inside_copy_descriptors_guard = true; }
+        ~ReentryFlag() { g_inside_copy_descriptors_guard = false; }
+    } reentry_flag{};
+
+    try {
+        probe_copy_descriptors_fault(original, mode, device, num_dest_ranges, dest_starts, dest_sizes,
+            num_src_ranges, src_starts, src_sizes, type, fault);
+    } catch (...) {
+        // Never let a C++ exception out into the game's renderer.
+    }
+
+    if (mode != D3D12Hook::COPY_DESCRIPTORS_GUARD_LOG_AND_SUBSTITUTE) {
         original(device, num_dest_ranges, dest_starts, dest_sizes, num_src_ranges, src_starts, src_sizes, type);
     }
+}
+
+// Always on, independent of the guard: a removed or hung device otherwise only
+// surfaces at whichever call happens to fail next. Once per device.
+const char* known_hresult_name(HRESULT hr) {
+    switch (hr) {
+    case S_OK:                             return "S_OK";
+    case DXGI_ERROR_DEVICE_REMOVED:        return "DXGI_ERROR_DEVICE_REMOVED";
+    case DXGI_ERROR_DEVICE_HUNG:           return "DXGI_ERROR_DEVICE_HUNG";
+    case DXGI_ERROR_DEVICE_RESET:          return "DXGI_ERROR_DEVICE_RESET";
+    case DXGI_ERROR_DRIVER_INTERNAL_ERROR: return "DXGI_ERROR_DRIVER_INTERNAL_ERROR";
+    case DXGI_ERROR_INVALID_CALL:          return "DXGI_ERROR_INVALID_CALL";
+    default:                               return nullptr;
+    }
+}
+
+std::string format_hresult(HRESULT hr) {
+    const auto name = known_hresult_name(hr);
+    return name != nullptr ? std::format("{} (0x{:08x})", name, static_cast<uint32_t>(hr))
+                           : std::format("0x{:08x}", static_cast<uint32_t>(hr));
+}
+
+void log_present_device_lost_once(IDXGISwapChain3* swap_chain, HRESULT result) try {
+    if (result != DXGI_ERROR_DEVICE_REMOVED && result != DXGI_ERROR_DEVICE_HUNG &&
+        result != DXGI_ERROR_DEVICE_RESET && result != DXGI_ERROR_DRIVER_INTERNAL_ERROR) {
+        return;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D12Device> device{};
+
+    if (swap_chain != nullptr) {
+        swap_chain->GetDevice(IID_PPV_ARGS(&device));
+    }
+
+    static std::mutex mutex{};
+    static std::unordered_set<uintptr_t> logged_devices{};
+
+    {
+        std::scoped_lock _{mutex};
+
+        if (!logged_devices.insert(reinterpret_cast<uintptr_t>(device.Get())).second) {
+            return;
+        }
+    }
+
+    spdlog::error("[D3D12] Present failed with {}; GetDeviceRemovedReason = {}", format_hresult(result),
+        device != nullptr ? format_hresult(device->GetDeviceRemovedReason()) : std::string{"(no device)"});
+
+    if (const auto logger = spdlog::default_logger()) {
+        logger->flush();
+    }
+} catch (...) {
+    // A diagnostic must never throw into the Present path.
 }
 } // namespace
 
@@ -1720,6 +1922,8 @@ HRESULT D3D12Hook::present_internal(IDXGISwapChain3* swap_chain, UINT sync_inter
                 spdlog::error("Present failed: {:x}", result);
             }
 
+            log_present_device_lost_once(swap_chain, result);
+
             return result;
         }
 
@@ -1823,6 +2027,8 @@ HRESULT D3D12Hook::present_internal(IDXGISwapChain3* swap_chain, UINT sync_inter
         if (result != S_OK) {
             spdlog::error("Present failed: {:x}", result);
         }
+
+        log_present_device_lost_once(swap_chain, result);
     } else {
         d3d12->m_ignore_next_present = false;
     }
@@ -2071,9 +2277,10 @@ void WINAPI D3D12Hook::clear_depth_stencil_view_cmd(ID3D12GraphicsCommandList* c
     }
 }
 
-// CopyDescriptors guard (see the namespace above guard_bad_copy_descriptors).
-// Only patched in when the guard was on at hook time. Fast path: one scan of
-// the source slots, then the original with the original arguments.
+// CopyDescriptors guard (see the namespace above handle_copy_descriptors_fault).
+// Only patched in when the guard was on at hook time. Fast path: the original,
+// with the original arguments, inside a __try that costs nothing until the
+// driver faults.
 void WINAPI D3D12Hook::copy_descriptors(ID3D12Device* device,
     UINT num_dest_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* dest_range_starts, const UINT* dest_range_sizes,
     UINT num_src_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* src_range_starts, const UINT* src_range_sizes,
@@ -2113,30 +2320,24 @@ void WINAPI D3D12Hook::copy_descriptors(ID3D12Device* device,
 
     const auto mode = s_copy_descriptors_guard_mode.load(std::memory_order_relaxed);
 
-    if (mode == COPY_DESCRIPTORS_GUARD_OFF || g_inside_copy_descriptors_guard || src_range_starts == nullptr ||
+    if (mode == COPY_DESCRIPTORS_GUARD_OFF || g_inside_copy_descriptors_guard ||
         static_cast<UINT>(heap_type) >= COPY_DESCRIPTORS_HEAP_TYPE_COUNT) {
         original(device, num_dest_ranges, dest_range_starts, dest_range_sizes,
             num_src_ranges, src_range_starts, src_range_sizes, heap_type);
         return;
     }
 
-    if (const auto increment = copy_descriptors_increment(device, heap_type); increment != 0) {
-        for (UINT r = 0; r < num_src_ranges; ++r) {
-            const UINT count = src_range_sizes != nullptr ? src_range_sizes[r] : 1u;
-            BadSource reason{};
+    CopyDescriptorsFault fault{};
 
-            if (find_bad_source_descriptor(src_range_starts[r].ptr, count, increment, 0, &reason) < count) {
-                guard_bad_copy_descriptors(original, mode, device,
-                    num_dest_ranges, dest_range_starts, dest_range_sizes,
-                    num_src_ranges, src_range_starts, src_range_sizes,
-                    heap_type, increment);
-                return;
-            }
-        }
+    if (copy_descriptors_guarded(original, device, num_dest_ranges, dest_range_starts, dest_range_sizes,
+            num_src_ranges, src_range_starts, src_range_sizes, heap_type, &fault)) {
+        return;
     }
 
-    original(device, num_dest_ranges, dest_range_starts, dest_range_sizes,
-        num_src_ranges, src_range_starts, src_range_sizes, heap_type);
+    handle_copy_descriptors_fault(original, mode, device,
+        num_dest_ranges, dest_range_starts, dest_range_sizes,
+        num_src_ranges, src_range_starts, src_range_sizes,
+        heap_type, fault);
 }
 
 void WINAPI D3D12Hook::set_pipeline_state(ID3D12GraphicsCommandList* command_list, ID3D12PipelineState* pipeline_state) {
