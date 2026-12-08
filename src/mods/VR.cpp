@@ -74,6 +74,18 @@
 namespace {
 bool is_stalker2_executable_cached();
 bool is_dune_awakening_executable_cached();
+
+// Flat3D frame generation: what each DLSS feature was created with. A feature
+// created without MVLowRes takes its motion vectors at the OUTPUT resolution
+// (the whole output-sized texture is valid); with it they are at the render
+// resolution (the render subrect). The evaluate call does not say which.
+constexpr int kNgxDlssFlagMVLowRes = 1 << 1;
+struct Flat3DDlssFeature {
+    bool mv_low_res{true};
+    uint32_t out_w{0}, out_h{0};
+};
+std::mutex g_flat3d_dlss_features_mtx{};
+std::unordered_map<const NVSDK_NGX_Handle*, Flat3DDlssFeature> g_flat3d_dlss_features{};
 }
 
 NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_CreateFeature(
@@ -86,6 +98,25 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_CreateFeature(
     spdlog::info("hk_NVSDK_NGX_D3D12_CreateFeature 0x{0:x} flag:0x{0:x}", (INT64)result, (INT64)flag);
     if ((InFeatureID != NVSDK_NGX_Feature_SuperSampling && InFeatureID != NVSDK_NGX_Feature_RayReconstruction)) {
         vr->vrNoneDLSSHandleMap[*OutHandle] = InFeatureID;
+    } else if (OutHandle != nullptr && *OutHandle != nullptr && InParameters != nullptr) {
+        int create_flags = 0;
+        unsigned int out_w = 0, out_h = 0;
+        const bool have_flags =
+            NVSDK_NGX_SUCCEED(InParameters->Get(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, &create_flags));
+        InParameters->Get(NVSDK_NGX_Parameter_OutWidth, &out_w);
+        InParameters->Get(NVSDK_NGX_Parameter_OutHeight, &out_h);
+        if (have_flags) {
+            Flat3DDlssFeature f{};
+            f.mv_low_res = (create_flags & kNgxDlssFlagMVLowRes) != 0;
+            f.out_w = out_w;
+            f.out_h = out_h;
+            {
+                std::scoped_lock lock{g_flat3d_dlss_features_mtx};
+                g_flat3d_dlss_features[*OutHandle] = f;
+            }
+            spdlog::info("[Flat3D][framegen] DLSS feature created: flags=0x{:x} output {}x{}, motion vectors at the {} resolution",
+                         create_flags, out_w, out_h, f.mv_low_res ? "render" : "output");
+        }
     }
     return result;
 }
@@ -97,6 +128,10 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_Handle* InHandle) {
     const auto& vr = VR::get();
     if (vr->vrNoneDLSSHandleMap.contains(InHandle))
         vr->vrNoneDLSSHandleMap.erase(InHandle);
+    {
+        std::scoped_lock lock{g_flat3d_dlss_features_mtx};
+        g_flat3d_dlss_features.erase(InHandle);
+    }
     return result;
 }
 
@@ -183,15 +218,46 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
             InParameters->Get("DLSS.Input.Depth.Subrect.Base.Y", &depth_y);
             InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &render_w);
             InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &render_h);
-            // Region of a texture: the reported size, else the rest of the texture
+            // Region of a texture: the given size, else the rest of the texture
             // (an integration that sets no subrect evaluates the whole input).
-            const auto region = [&](const D3D12_RESOURCE_DESC& d, uint32_t x, uint32_t y, uint32_t out[4]) {
+            const auto region = [&](const D3D12_RESOURCE_DESC& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                    uint32_t out[4]) {
                 const uint32_t tw = (uint32_t)d.Width, th = d.Height;
                 out[0] = x < tw ? x : 0;
                 out[1] = y < th ? y : 0;
-                out[2] = std::min<uint32_t>(render_w != 0 ? render_w : tw, tw - out[0]);
-                out[3] = std::min<uint32_t>(render_h != 0 ? render_h : th, th - out[1]);
+                out[2] = std::min<uint32_t>(w != 0 ? w : tw, tw - out[0]);
+                out[3] = std::min<uint32_t>(h != 0 ? h : th, th - out[1]);
             };
+            // Motion vectors at the output resolution (a feature created without
+            // MVLowRes): their region is the output size, not the render subrect.
+            // A feature created before the hooks were in place is judged by its
+            // textures: vectors the size of the output and not of the depth input.
+            uint32_t mv_w = render_w, mv_h = render_h;
+            const char* mv_res = "render";
+            if (motionVectors != nullptr) {
+                bool known = false;
+                Flat3DDlssFeature feature{};
+                {
+                    std::scoped_lock lock{g_flat3d_dlss_features_mtx};
+                    if (const auto it = g_flat3d_dlss_features.find(InFeatureHandle); it != g_flat3d_dlss_features.end()) {
+                        feature = it->second;
+                        known = true;
+                    }
+                }
+                const auto md = motionVectors->GetDesc();
+                const auto od = output != nullptr ? output->GetDesc() : D3D12_RESOURCE_DESC{};
+                bool hires = known && !feature.mv_low_res;
+                if (!known && output != nullptr && depth != nullptr) {
+                    const auto dd = depth->GetDesc();
+                    hires = md.Width == od.Width && md.Height == od.Height &&
+                            (md.Width != dd.Width || md.Height != dd.Height) && render_w != 0 && render_w < md.Width;
+                }
+                if (hires) {
+                    mv_w = feature.out_w != 0 ? feature.out_w : (uint32_t)od.Width;
+                    mv_h = feature.out_h != 0 ? feature.out_h : od.Height;
+                    mv_res = known ? "output" : "output (judged by the texture sizes)";
+                }
+            }
             // Which view of the frame this evaluate is (-1 = the frame's only
             // one). Native Stereo evaluates once per view: named by the subrect
             // position (the left view at x = 0, the right one at x >= half its
@@ -224,7 +290,7 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
             }
             if (depth != nullptr) {
                 uint32_t r[4]{};
-                region(depth->GetDesc(), depth_x, depth_y, r);
+                region(depth->GetDesc(), depth_x, depth_y, render_w, render_h, r);
                 for (int i = 0; i < 4; ++i) {
                     vr->fg_dlss_depth_rect[i].store(r[i], std::memory_order_relaxed);
                 }
@@ -247,20 +313,25 @@ NVSDK_NGX_Result hk_NVSDK_NGX_D3D12_EvaluateFeature(
             auto& ring = vrmod::flat3d::framegen::dlss_mv_ring();
             if (ring.enabled() && motionVectors != nullptr && view != -2) {
                 uint32_t r[4]{};
-                region(motionVectors->GetDesc(), mv_x, mv_y, r);
+                region(motionVectors->GetDesc(), mv_x, mv_y, mv_w, mv_h, r);
                 // DLSS inputs are evaluated in NON_PIXEL_SHADER_RESOURCE (same
                 // assumption as the depth copy above). NSF: the first evaluate of
                 // the frame (left eye) is kept, a later one is the capture pass.
                 ring.capture(InCmdList, motionVectors, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, r[0], r[1], r[2],
                              r[3], (uint32_t)render_frame_count, mvScale, view);
-                static bool s_logged = false;
-                if (!s_logged) {
-                    s_logged = true;
+                // Logged when the region changes (a few times at most).
+                static uint64_t s_logged_key = 0;
+                static int s_logged_count = 0;
+                const uint64_t log_key = ((uint64_t)r[2] << 40) ^ ((uint64_t)r[3] << 20) ^ ((uint64_t)r[0] << 10) ^ r[1] ^
+                                         ((uint64_t)render_w << 50);
+                if (log_key != s_logged_key && s_logged_count < 8) {
+                    s_logged_key = log_key;
+                    ++s_logged_count;
                     const auto md = motionVectors->GetDesc();
                     spdlog::info("[Flat3D][framegen] DLSS motion vectors: {}x{} fmt={} view region {},{} {}x{} "
-                                 "scale {:.3f},{:.3f} (render subrect {}x{}, depth base {},{})",
+                                 "scale {:.3f},{:.3f} at the {} resolution (render subrect {}x{}, depth base {},{})",
                                  (uint32_t)md.Width, md.Height, (uint32_t)md.Format, r[0], r[1], r[2], r[3], mvScale[0],
-                                 mvScale[1], render_w, render_h, depth_x, depth_y);
+                                 mvScale[1], mv_res, render_w, render_h, depth_x, depth_y);
                 }
             }
         }

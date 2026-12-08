@@ -788,13 +788,13 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         flat3d::framegen::VelocityHarvest::Config hc{};
         hc.enabled = fg_mv_tiers && !dlss_recent;
         // NSF: each scene pass renders one view at the eye size (the left pass
-        // first, its velocity is the one kept); Native: both views side by side
+        // first; one velocity capture per pass); Native: both views side by side
         // in one double-wide target.
         hc.target_w = fg_nsf ? eye_w : (uint32_t)dw_desc.Width;
         hc.target_h = dw_desc.Height;
         hc.eyes_in_target = (single_width_src || fg_nsf) ? 1 : 2;
         hc.both_views = fg_native && !fg_nsf;
-        hc.first_only = fg_nsf;
+        hc.two_passes = fg_nsf;
         flat3d::framegen::velocity_harvest().configure(hc);
     } else if (dlss_ring.enabled() || flat3d::framegen::velocity_harvest().enabled()) {
         dlss_ring.set_enabled(false);
@@ -1535,15 +1535,12 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
             fg_in.nsf_left_why = fg_nsf_why;
             fg_in.nsf_dlss_evaluates = fg_nsf_dlss_evals;
             fg_in.nsf_dsv_windows = dsv_tw.windows;
-            // The capture pass of the right eye reuses the left pass's DLSS /
-            // velocity inputs (one pooled target, the later pass overwrites it)
-            // and no capture-pass velocity target of its own was identified.
-            // The right eye takes the left eye's object motion through its own
-            // depth instead (InputResolver::borrow_object_motion); camera motion
-            // only when that does not apply (the left eye on the camera tier).
-            // Debug (temporary, VR::flat3d_framegen_debug_right_eye_motion): 1 =
-            // camera only, 2 = the capture pass's own DLSS vectors (its evaluate
-            // is captured as view 1 of the frame).
+            // The capture pass of the right eye has motion vectors of its own:
+            // its DLSS evaluate (view 1 of the frame) or its UE velocity pass
+            // (VelocityHarvest two_passes). Debug (temporary,
+            // VR::flat3d_framegen_debug_right_eye_motion): 2 = those (default),
+            // 0 = the left eye's object motion through the right eye's depth
+            // (InputResolver::borrow_object_motion), 1 = camera motion only.
             const auto right_motion = vr->flat3d_framegen_debug_right_eye_motion();
             fg_in.mv_tier_eyes = right_motion == 2 ? 0b11 : 0b01;
             fg_in.mv_borrow_eyes = right_motion == 0 ? 0b10 : 0;

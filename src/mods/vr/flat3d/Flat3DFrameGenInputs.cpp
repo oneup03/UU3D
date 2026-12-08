@@ -1065,26 +1065,42 @@ void VelocityHarvest::on_barriers(ID3D12GraphicsCommandList* cmd, uint32_t count
 
         bool other_resource = false;
         bool already_first = false;
+        int view = -1;
         {
             std::scoped_lock lock{m_mtx};
             // One velocity target per frame: the first one matched this frame
             // (UE's velocity pass ends early in the frame). A later transition of
-            // the SAME target re-captures it (the more complete copy) unless
-            // first_only (Native Stereo Fix: that later transition is the capture
-            // pass of the other eye); another same-shaped target in that frame (a
-            // post-process buffer) is ignored.
+            // the SAME target re-captures it (the more complete copy); another
+            // same-shaped target in that frame (a post-process buffer) is ignored.
+            // two_passes (Native Stereo Fix): the first match is the primary
+            // pass (view 0, left eye); the next transition with the same shape
+            // and state pair is the capture pass's velocity (view 1, right eye),
+            // on the same pooled target or another one; later ones are ignored.
             const uint64_t serial = present_serial();
             const bool same_frame = m_frame_valid && m_frame == frame && m_frame_serial == serial;
-            if (match && same_frame && m_frame_resource != b.Transition.pResource) {
+            const uint64_t shape = ((uint64_t)desc.Width << 44) ^ ((uint64_t)desc.Height << 28) ^
+                                   ((uint64_t)desc.Format << 20) ^ ((uint64_t)before << 10) ^ (uint64_t)after;
+            if (match && same_frame && cfg.two_passes) {
+                if (m_frame_passes == 1 && shape == m_frame_shape) {
+                    m_frame_passes = 2;
+                    view = 1;
+                } else if (m_frame_resource != b.Transition.pResource) {
+                    other_resource = true;
+                    ++m_census.other_targets;
+                } else {
+                    already_first = true;
+                }
+            } else if (match && same_frame && m_frame_resource != b.Transition.pResource) {
                 other_resource = true;
                 ++m_census.other_targets;
-            } else if (match && same_frame && cfg.first_only) {
-                already_first = true;
             } else if (match) {
                 m_frame_valid = true;
                 m_frame = frame;
                 m_frame_serial = serial;
                 m_frame_resource = b.Transition.pResource;
+                m_frame_passes = 1;
+                m_frame_shape = shape;
+                view = cfg.two_passes ? 0 : -1;
             }
             if (match) {
                 ++m_census.extent_matches;
@@ -1100,7 +1116,8 @@ void VelocityHarvest::on_barriers(ID3D12GraphicsCommandList* cmd, uint32_t count
             // (16 lines at most), so a log shows what this game transitions.
             const uint64_t key = ((uint64_t)desc.Width << 40) ^ ((uint64_t)desc.Height << 24) ^
                                  ((uint64_t)desc.Format << 16) ^ ((uint64_t)before << 8) ^ (uint64_t)after ^
-                                 (match ? (other_resource ? 0x2ull : already_first ? 0x3ull : 0x1ull) << 62 : 0ull);
+                                 (match ? (other_resource ? 0x2ull : already_first ? 0x3ull : 0x1ull) << 62 : 0ull) ^
+                                 (view == 1 ? 1ull << 61 : 0ull);
             if (m_logged < kCensusLines &&
                 std::find(m_logged_keys, m_logged_keys + m_logged, key) == m_logged_keys + m_logged) {
                 m_logged_keys[m_logged++] = key;
@@ -1114,7 +1131,9 @@ void VelocityHarvest::on_barriers(ID3D12GraphicsCommandList* cmd, uint32_t count
                         cfg.target_w, cfg.target_h, (uint32_t)cfg.eyes_in_target,
                         !match            ? (!aspect_ok ? "rejected (aspect)" : "rejected (size)")
                         : other_resource  ? "ignored (another target already captured this frame)"
-                        : already_first   ? "ignored (first capture of the frame kept - the later pass is the other eye)"
+                        : already_first   ? "ignored (both scene passes of the frame already captured)"
+                        : view == 1       ? "captured (second scene pass - right eye)"
+                        : view == 0       ? "captured (first scene pass - left eye)"
                         : cfg.both_views  ? "captured (both views copied)"
                                           : "captured (view region copied)");
         }
@@ -1123,7 +1142,7 @@ void VelocityHarvest::on_barriers(ID3D12GraphicsCommandList* cmd, uint32_t count
         }
 
         const float one[2]{1.0f, 1.0f};
-        velocity_ring().capture(cmd, b.Transition.pResource, after, 0, 0, vw, vh, frame, one, -1, cfg.first_only);
+        velocity_ring().capture(cmd, b.Transition.pResource, after, 0, 0, vw, vh, frame, one, view, cfg.two_passes);
     }
 }
 

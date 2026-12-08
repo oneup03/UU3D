@@ -2560,14 +2560,9 @@ void framegen_pick_motion(const Flat3DCompositorD3D12::FrameGenInput& in, uint32
                : ds.refused != 0  ? "DLSS motion vectors refused (unsupported format or region)"
                                   : "no DLSS motion vectors seen (DLSS off, or the game does not use it)";
 
-    // Native Stereo Fix right eye: the one UE velocity capture of the frame is
-    // the left pass's (VelocityHarvest first_only). Never this eye's.
-    if (in.nsf && eye == 1) {
-        p.vel_why = "Native Stereo Fix right eye: the UE velocity capture is the left pass's";
-        return;
-    }
-
-    if (framegen::velocity_ring().find(frame, p.keep)) {
+    // Native Stereo Fix: one UE velocity capture per scene pass (view 0 = the
+    // primary pass, left eye; view 1 = the capture pass, right eye).
+    if (framegen::velocity_ring().find(frame, p.keep, in.nsf ? eye : -1)) {
         use(framegen::MotionTier::UE_VELOCITY);
         // Native double-wide: the capture holds both views; this eye's half.
         if (in.native && !in.nsf && eye >= 0 && p.keep.w >= 2) {
