@@ -128,6 +128,10 @@ public:
         const char* depth_tag{"none"};    // one-word log token (static string)
         const char* method{"none"};       // one-word rendering method token for the log (static string)
         uint64_t timestamp_hz{0};         // command queue timestamp frequency (0 = no GPU timing)
+        // The queue the compositor's command lists execute on (D3D12Hook's, the
+        // one d3d12::CommandContext::execute uses). Even Frame Pacing calibrates
+        // its GPU timestamps against it. Null = no GPU completion times.
+        ID3D12CommandQueue* queue{nullptr};
         // Motion vector tiers 1 / 2 (the game's DLSS vectors, UE's velocity) are
         // usable: the engine keeps one view history per eye (ghosting fix
         // active). Otherwise UE's motion of an eye references the OTHER eye's
@@ -406,6 +410,15 @@ private:
     void framegen_harvest_timestamps(uint32_t slot);
     void framegen_publish(const FrameGenInput& in);
 
+    // Even Frame Pacing, GPU side (see m_pace_gpu). pace_gpu_record: right
+    // before the command list of a Native frame generation present closes, a
+    // timestamp into this slot (creates the query heap on first use, refreshes
+    // the clock calibration). pace_gpu_harvest: after the slot's fence wait,
+    // reads it back and feeds m_pacer.on_gpu_done(). pace_gpu_release: reset().
+    void pace_gpu_record(ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12CommandQueue* queue);
+    void pace_gpu_harvest(uint32_t slot);
+    void pace_gpu_release();
+
     void read_depth_slot(uint32_t slot, float nearz_uu, float* out_center_uu, float* out_nearest_uu);
     // Builds the SbS resource (LeiaSR input) at DISPLAY resolution from the
     // two eye textures via the repack shader (upscale + eye swap + ghost
@@ -631,6 +644,36 @@ private:
     bool m_coverage_copied[kRing]{};
     float m_coverage_ema{0.0f};
     bool m_coverage_disabled{false}; // a failed close permanently disables it
+
+    // Even Frame Pacing, GPU side: when the GPU finished the command list of
+    // each Native frame generation present (the generated pair follows the
+    // scene's heavy command lists, so it flips well after Present is called;
+    // the real pair flips at once). One timestamp per ring slot at the end of
+    // composite()'s command list, read back when the slot comes around again
+    // (fence-safe, same as depth), converted into the steady_clock seconds the
+    // pacer gets and fed to m_pacer.on_gpu_done(). Nothing exists or is recorded
+    // until the first such present; any creation failure disables it for the
+    // session (one warning), and the pacer then paces on present times only.
+    struct PaceGpuSlot {
+        bool written{false};    // a timestamp was resolved into this slot's readback
+        bool fed{false};        // framegen_pacing_presented attached the present's data below
+        PresentKind kind{PresentKind::REAL};
+        bool generating{false}; // m_pace.generating of that present
+        double t_present_s{0.0}; // when Present was called (after the hold)
+        uint64_t seq{0};         // FramePacer::last_seq() of that present
+    };
+    ComPtr<ID3D12QueryHeap> m_pace_ts_heap{};      // kRing timestamps
+    ComPtr<ID3D12Resource> m_pace_ts_readback{};   // kRing * 8 bytes, COPY_DEST
+    PaceGpuSlot m_pace_gpu[kRing]{};
+    int m_pace_gpu_slot{-1};      // the slot the last composite() recorded into (-1 = none)
+    uint64_t m_pace_ts_hz{0};     // the queue's timestamp frequency
+    bool m_pace_ts_failed{false}; // sticky for the session: present times only
+    // GPU ticks -> steady_clock seconds: m_pace_cal_gpu_ticks happened at
+    // m_pace_cal_cpu_s. Refreshed every 2 s; a failed refresh keeps the old one.
+    bool m_pace_cal_valid{false};
+    uint64_t m_pace_cal_gpu_ticks{0};
+    double m_pace_cal_cpu_s{0.0};
+    double m_pace_cal_tried_s{-1.0}; // steady seconds of the last attempt (< 0 = never)
 
     // Side-by-side scratch (LeiaSR input, display-res). PSR between uses.
     ComPtr<ID3D12Resource> m_sbs_tex{};

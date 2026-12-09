@@ -1796,6 +1796,7 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
     // Native frame generation present (set below).
     m_pace = {};
     m_raw_burst_this_present = -1;
+    m_pace_gpu_slot = -1;
 
     if (!m_ready || double_wide == nullptr || backbuffer == nullptr) {
         return false;
@@ -1831,6 +1832,10 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
     if (out_ui_coverage != nullptr) {
         *out_ui_coverage = m_coverage_ema;
     }
+
+    // Even Frame Pacing: when the GPU finished this slot's last Native frame
+    // generation present (idle since the fence wait above).
+    pace_gpu_harvest(slot);
 
     auto* cmd = ctx.cmd_list.Get();
 
@@ -2049,8 +2054,19 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         }
     }
 
+    // Even Frame Pacing: a Native frame generation present marks when the GPU
+    // finishes it (the last command of the list). Nothing on any other present.
+    if (framegen_ran && framegen != nullptr && framegen->native) {
+        pace_gpu_record(cmd, slot, framegen->queue);
+    }
+
     ctx.has_commands = true;
     ctx.execute();
+
+    if (m_pace_gpu_slot >= 0 && ctx.last_close_failed) {
+        m_pace_gpu[slot].written = false;
+        m_pace_gpu_slot = -1;
+    }
 
     // Resilience: if a frame containing the depth readback failed to close,
     // permanently disable depth sampling for the session (auto-convergence /
@@ -2114,7 +2130,155 @@ double Flat3DCompositorD3D12::framegen_pacing_hold(double now_s) const {
 
 void Flat3DCompositorD3D12::framegen_pacing_presented(double now_s, double held_s) {
     m_pacer.on_present(now_s, m_pace.kind, m_pace.generating, held_s);
+
+    // The timestamp this present recorded (if any) learns what it was: read back
+    // a few presents later, it is matched to this present by its sequence number.
+    if (m_pace_gpu_slot >= 0 && m_pace_gpu_slot < (int)kRing) {
+        auto& g = m_pace_gpu[m_pace_gpu_slot];
+        if (g.written) {
+            g.kind = m_pace.kind;
+            g.generating = m_pace.generating;
+            g.t_present_s = now_s;
+            g.seq = m_pacer.last_seq();
+            g.fed = true;
+        }
+    }
+    m_pace_gpu_slot = -1;
     m_pace = {};
+}
+
+namespace {
+double pace_steady_seconds(std::chrono::steady_clock::time_point t) {
+    // The pacer's time base (D3D12Component_Flat3D.cpp: flat3d_steady_seconds).
+    return std::chrono::duration<double>(t.time_since_epoch()).count();
+}
+} // namespace
+
+void Flat3DCompositorD3D12::pace_gpu_record(ID3D12GraphicsCommandList* cmd, uint32_t slot,
+                                            ID3D12CommandQueue* queue) {
+    if (m_pace_ts_failed || m_device == nullptr) {
+        return;
+    }
+
+    // Created on the first Native frame generation present.
+    if (m_pace_ts_heap == nullptr || m_pace_ts_readback == nullptr) {
+        const char* why = nullptr;
+        UINT64 hz = 0;
+        if (queue == nullptr) {
+            why = "no command queue";
+        } else if (FAILED(queue->GetTimestampFrequency(&hz)) || hz == 0) {
+            why = "GetTimestampFrequency failed";
+        } else {
+            D3D12_QUERY_HEAP_DESC qd{};
+            qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+            qd.Count = kRing;
+
+            D3D12_HEAP_PROPERTIES rb_heap{};
+            rb_heap.Type = D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC rb{};
+            rb.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rb.Width = kRing * sizeof(uint64_t);
+            rb.Height = 1;
+            rb.DepthOrArraySize = 1;
+            rb.MipLevels = 1;
+            rb.SampleDesc.Count = 1;
+            rb.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+            if (FAILED(m_device->CreateQueryHeap(&qd, IID_PPV_ARGS(&m_pace_ts_heap)))) {
+                why = "query heap creation failed";
+            } else if (FAILED(m_device->CreateCommittedResource(&rb_heap, D3D12_HEAP_FLAG_NONE, &rb,
+                                                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                IID_PPV_ARGS(&m_pace_ts_readback)))) {
+                why = "readback buffer creation failed";
+            }
+        }
+        if (why != nullptr) {
+            m_pace_ts_failed = true;
+            m_pace_ts_heap.Reset();
+            m_pace_ts_readback.Reset();
+            spdlog::warn("[Flat3D][pace] GPU timestamps unavailable ({}) - pacing on present times only", why);
+            return;
+        }
+        m_pace_ts_hz = hz;
+        for (auto& g : m_pace_gpu) {
+            g = {};
+        }
+    }
+
+    // Clock calibration (GPU ticks -> steady_clock seconds): at first use and
+    // every 2 s. GetClockCalibration gives the GPU tick and the QPC value of the
+    // same instant; sampling QPC and steady_clock right after maps that QPC
+    // value into steady_clock seconds. A failed refresh keeps the old one.
+    const double now_s = pace_steady_seconds(std::chrono::steady_clock::now());
+    if (queue != nullptr && (m_pace_cal_tried_s < 0.0 || now_s - m_pace_cal_tried_s >= 2.0)) {
+        m_pace_cal_tried_s = now_s;
+        UINT64 gpu_ticks = 0;
+        UINT64 cpu_qpc = 0;
+        LARGE_INTEGER qpc_freq{};
+        if (SUCCEEDED(queue->GetClockCalibration(&gpu_ticks, &cpu_qpc)) && QueryPerformanceFrequency(&qpc_freq) &&
+            qpc_freq.QuadPart > 0) {
+            LARGE_INTEGER qpc_now{};
+            QueryPerformanceCounter(&qpc_now);
+            const double steady_now_s = pace_steady_seconds(std::chrono::steady_clock::now());
+            m_pace_cal_gpu_ticks = gpu_ticks;
+            m_pace_cal_cpu_s = steady_now_s - (double)((int64_t)qpc_now.QuadPart - (int64_t)cpu_qpc) /
+                                                  (double)qpc_freq.QuadPart;
+            m_pace_cal_valid = true;
+        }
+    }
+
+    cmd->EndQuery(m_pace_ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot);
+    cmd->ResolveQueryData(m_pace_ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot, 1, m_pace_ts_readback.Get(),
+                          (UINT64)slot * sizeof(uint64_t));
+    m_pace_gpu[slot] = {};
+    m_pace_gpu[slot].written = true;
+    m_pace_gpu_slot = (int)slot;
+}
+
+void Flat3DCompositorD3D12::pace_gpu_harvest(uint32_t slot) {
+    auto& g = m_pace_gpu[slot];
+    if (!g.written) {
+        return;
+    }
+    const PaceGpuSlot s = g;
+    g = {};
+
+    if (m_pace_ts_readback == nullptr || m_pace_ts_hz == 0) {
+        return;
+    }
+
+    uint64_t ticks = 0;
+    bool have = false;
+    void* data = nullptr;
+    const D3D12_RANGE range{(SIZE_T)slot * sizeof(uint64_t), (SIZE_T)(slot + 1) * sizeof(uint64_t)};
+    if (SUCCEEDED(m_pace_ts_readback->Map(0, &range, &data)) && data != nullptr) {
+        ticks = *(const uint64_t*)((const uint8_t*)data + (size_t)slot * sizeof(uint64_t));
+        have = true;
+        const D3D12_RANGE no_write{0, 0};
+        m_pace_ts_readback->Unmap(0, &no_write);
+    }
+
+    if (!have || !s.fed || !m_pace_cal_valid) {
+        return;
+    }
+
+    const double t_gpu_done_s =
+        m_pace_cal_cpu_s + (double)(int64_t)(ticks - m_pace_cal_gpu_ticks) / (double)m_pace_ts_hz;
+    m_pacer.on_gpu_done(s.seq, s.kind, s.generating, s.t_present_s, t_gpu_done_s);
+}
+
+void Flat3DCompositorD3D12::pace_gpu_release() {
+    m_pace_ts_heap.Reset();
+    m_pace_ts_readback.Reset();
+    for (auto& g : m_pace_gpu) {
+        g = {};
+    }
+    m_pace_gpu_slot = -1;
+    m_pace_ts_hz = 0;
+    m_pace_cal_valid = false;
+    m_pace_cal_gpu_ticks = 0;
+    m_pace_cal_cpu_s = 0.0;
+    m_pace_cal_tried_s = -1.0;
 }
 
 bool Flat3DCompositorD3D12::ensure_framegen_targets() {
@@ -3326,9 +3490,14 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         };
 
         // Native cadence: Even Frame Pacing - the smoothed generated -> real and
-        // real -> generated intervals, the average hold per real present in the
-        // window, and the option (off / on / on-waiting = not enough stable pairs
-        // yet). Measured with the option off too.
+        // real -> generated intervals of the Present calls, the average hold per
+        // real present in the window, and the option (off / on / on-waiting = not
+        // enough stable pairs yet); then the same two intervals between the times
+        // the presents can reach the display (the later of the Present call and
+        // the GPU finishing the present's command list) and the GPU lag (GPU done
+        // after the Present call) of the generated / real present ("shown=n/a"
+        // until one is measured, or without GPU timestamps). Measured with the
+        // option off too.
         std::string pace_tag{};
         std::string pace_text{};
         {
@@ -3339,8 +3508,19 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                 const double hold = pw.avg_hold_s() * 1000.0;
                 const bool waiting = in.even_pacing && !m_pacer.ready();
                 const char* mode = !in.even_pacing ? "off" : waiting ? "on-waiting" : "on";
-                char b[160];
-                snprintf(b, sizeof(b), " pace=gen>real:%.1fms,real>gen:%.1fms,hold:%.1fms(%s)", g2r, r2g, hold, mode);
+                const bool gpu = m_pacer.has_gpu();
+                const double gpu_g2r = m_pacer.gpu_gen_to_real() * 1000.0;
+                const double gpu_r2g = m_pacer.gpu_real_to_gen() * 1000.0;
+                char b[320];
+                char g[128];
+                if (gpu) {
+                    snprintf(g, sizeof(g), " shown=gen>real:%.1fms,real>gen:%.1fms,gpu_lag:%.1f/%.1fms", gpu_g2r,
+                             gpu_r2g, m_pacer.lag_gen() * 1000.0, m_pacer.lag_real() * 1000.0);
+                } else {
+                    snprintf(g, sizeof(g), " shown=n/a");
+                }
+                snprintf(b, sizeof(b), " pace=gen>real:%.1fms,real>gen:%.1fms,hold:%.1fms(%s)%s", g2r, r2g, hold, mode,
+                         g);
                 pace_tag = b;
                 const char* ui_mode = !in.even_pacing ? "Even Frame Pacing off"
                                     : waiting         ? "waiting for a steady cadence"
@@ -3349,6 +3529,12 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                          "Frame pacing: generated to real %.1f ms, real to generated %.1f ms, hold %.1f ms (%s)", g2r,
                          r2g, hold, ui_mode);
                 pace_text = b;
+                if (gpu) {
+                    snprintf(b, sizeof(b),
+                             ". On screen (from GPU timing): generated to real %.1f ms, real to generated %.1f ms.",
+                             gpu_g2r, gpu_r2g);
+                    pace_text += b;
+                }
             }
         }
 
@@ -4837,6 +5023,11 @@ void Flat3DCompositorD3D12::reset() {
         m_raw_dump_fg_motion[eye].Reset();
     }
     release_raw_eye_burst();
+    // Even Frame Pacing: the timestamps (GPU idle, the ring waited above) and
+    // the pacer's state; its present sequence keeps counting.
+    pace_gpu_release();
+    m_pacer.reset();
+    m_pace = {};
     // Pair textures, FFX contexts, resolver outputs: the ring contexts above have
     // waited for their work, so this is GPU idle for everything we submitted.
     framegen_release();

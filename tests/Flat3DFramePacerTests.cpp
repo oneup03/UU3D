@@ -2,10 +2,12 @@
 // held to half a pair period after the generated one. Replays synthetic
 // cadences: a steady one where the hold does not move the pair period (not GPU
 // bound), one where every held millisecond lengthens it (GPU bound), the caps,
-// and every case that must not hold.
+// every case that must not hold, and the GPU lag compensation (when the GPU
+// finishes each present, fed a few presents late by sequence number).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <iostream>
 #include <string>
 #include "mods/vr/flat3d/Flat3DFramePacer.hpp"
@@ -46,6 +48,46 @@ struct Sim {
     int pairs{0};
     int first_held_pair{-1};
     int generated_holds{0}; // a non-zero hold asked for a GENERATED present
+    // GPU completion: when gpu, the generated pair finishes on the GPU
+    // lag_gen_ms after its Present call (the scene's command lists are ahead
+    // of it); the real pair's command list is submitted BEFORE its hold and
+    // takes lag_real_ms once the GPU is free of the generated pair, so a held
+    // real present is usually done on the GPU before its Present call.
+    // on_gpu_done() learns each completion gpu_delay presents later.
+    bool gpu{false};
+    double lag_gen_ms{0.0};
+    double lag_real_ms{0.0};
+    double gpu_free{0.0}; // when the GPU finished the last generated pair
+    size_t gpu_delay{3};
+    struct Pending {
+        uint64_t seq;
+        PresentKind kind;
+        double t_present;
+        double t_gpu;
+    };
+    std::deque<Pending> pending{};
+
+    // tp: the Present call (after the hold); submit: when the command list
+    // went to the GPU (before the hold).
+    void present(double tp, PresentKind kind, double held, double submit) {
+        p.on_present(tp, kind, true, held);
+        if (!gpu) {
+            return;
+        }
+        double t_gpu = 0.0;
+        if (kind == PresentKind::GENERATED) {
+            t_gpu = submit + lag_gen_ms / 1000.0;
+            gpu_free = t_gpu;
+        } else {
+            t_gpu = std::max(submit, gpu_free) + lag_real_ms / 1000.0;
+        }
+        pending.push_back({p.last_seq(), kind, tp, t_gpu});
+        while (pending.size() > gpu_delay) {
+            const auto s = pending.front();
+            pending.pop_front();
+            p.on_gpu_done(s.seq, s.kind, true, s.t_present, s.t_gpu);
+        }
+    }
 
     // One pair: the generated present at t, the present-only present g2r_ms
     // later (held by the pacer), the next generated present r2g_ms after the
@@ -56,7 +98,7 @@ struct Sim {
         if (p.hold_for(tg, PresentKind::GENERATED, true, enabled) != 0.0) {
             ++generated_holds;
         }
-        p.on_present(tg, PresentKind::GENERATED, true, 0.0);
+        present(tg, PresentKind::GENERATED, 0.0, tg);
         if (last_po >= 0.0) {
             r2g = tg - last_po;
         }
@@ -65,7 +107,7 @@ struct Sim {
         const double period_before = p.period();
         const double h = p.hold_for(natural, PresentKind::PRESENT_ONLY, true, enabled);
         const double tp = natural + h;
-        p.on_present(tp, PresentKind::PRESENT_ONLY, true, h);
+        present(tp, PresentKind::PRESENT_ONLY, h, natural);
 
         hold = h;
         g2r = tp - tg;
@@ -90,6 +132,25 @@ struct Sim {
 
 bool near(double a, double b, double tol) {
     return std::abs(a - b) <= tol;
+}
+
+// n GPU samples of each kind with constant lags (seconds), attributed to the
+// latest present (accepted: not from before a reset).
+void feed_lags(FramePacer& p, double lag_gen, double lag_real, uint32_t n = FramePacer::kLagSamples) {
+    for (uint32_t i = 0; i < n; ++i) {
+        p.on_gpu_done(p.last_seq(), PresentKind::GENERATED, true, 1.0, 1.0 + lag_gen);
+        p.on_gpu_done(p.last_seq(), PresentKind::PRESENT_ONLY, true, 1.0, 1.0 + lag_real);
+    }
+}
+
+// A pacer that has learned cadence g2r_ms / r2g_ms (not GPU bound) and just
+// took a generated present at *t_gen.
+Sim learned(double g2r_ms, double r2g_ms, double* t_gen) {
+    Sim s{};
+    s.run(100, g2r_ms, r2g_ms, false);
+    s.p.on_present(s.t, PresentKind::GENERATED, true);
+    *t_gen = s.t;
+    return s;
 }
 
 // The measured Jedi Survivor cadence (generated -> real 12 ms, real ->
@@ -129,30 +190,55 @@ void test_gpu_bound(Checker& c) {
     c.expect(near(s.g2r, s.r2g, 0.0005), "gpu bound: balanced (" + ms(s.g2r) + " / " + ms(s.r2g) + ")");
     c.expect(near(s.hold, 0.008, 0.0003), "gpu bound: settles at an 8 ms hold (" + ms(s.hold) + ")");
     c.expect(near(s.p.period(), 0.040, 0.0005), "gpu bound: P settles at 40 ms (" + ms(s.p.period()) + ")");
-    c.expect(s.max_hold <= FramePacer::kMaxHoldS + 1e-12, "gpu bound: never over 10 ms");
-    c.expect(s.max_hold_frac <= FramePacer::kMaxHoldFrac + 1e-9, "gpu bound: never over 0.4 P");
+    c.expect(s.max_hold <= FramePacer::kMaxHoldS + 1e-12, "gpu bound: never over 25 ms");
+    c.expect(s.max_hold_frac <= FramePacer::kMaxHoldFrac + 1e-9, "gpu bound: never over 0.6 P");
 
-    // Very uneven (generated -> real 4 ms of a 32 ms pair): balancing would
-    // need a 24 ms hold (P 56 ms). The cap holds it at 10 ms, P at 42 ms.
+    // Uneven (generated -> real 4 ms of a 32 ms pair): balancing needs a 24 ms
+    // hold (P 56 ms), within the caps.
     Sim u{};
     u.run(600, 4.0, 28.0, true);
-    c.expect(near(u.hold, FramePacer::kMaxHoldS, 1e-9), "gpu bound, uneven: at the 10 ms cap (" + ms(u.hold) + ")");
-    c.expect(u.max_hold <= FramePacer::kMaxHoldS + 1e-12, "gpu bound, uneven: never over the cap");
-    c.expect(u.p.period() <= 0.042 + 0.0005, "gpu bound, uneven: P bounded at 42 ms (" + ms(u.p.period()) + ")");
-    c.expect(near(u.g2r, 0.014, 0.0005) && near(u.r2g, 0.028, 0.0005),
-             "gpu bound, uneven: 14 / 28 ms at the cap (" + ms(u.g2r) + " / " + ms(u.r2g) + ")");
+    c.expect(near(u.hold, 0.024, 0.0005), "gpu bound, uneven: settles at a 24 ms hold (" + ms(u.hold) + ")");
+    c.expect(near(u.g2r, u.r2g, 0.0005), "gpu bound, uneven: balanced (" + ms(u.g2r) + " / " + ms(u.r2g) + ")");
+
+    // Very uneven (2 ms of a 52 ms pair): balancing would need a 48 ms hold
+    // (P 100 ms). The cap holds it at 25 ms, P at 77 ms.
+    Sim v{};
+    v.run(600, 2.0, 50.0, true);
+    c.expect(near(v.hold, FramePacer::kMaxHoldS, 1e-9), "gpu bound, very uneven: at the 25 ms cap (" + ms(v.hold) + ")");
+    c.expect(v.max_hold <= FramePacer::kMaxHoldS + 1e-12, "gpu bound, very uneven: never over the cap");
+    c.expect(v.max_hold_frac <= FramePacer::kMaxHoldFrac + 1e-9, "gpu bound, very uneven: never over 0.6 P");
+    c.expect(v.p.period() <= 0.077 + 0.0005, "gpu bound, very uneven: P bounded at 77 ms (" + ms(v.p.period()) + ")");
+    c.expect(near(v.g2r, 0.027, 0.0005) && near(v.r2g, 0.050, 0.0005),
+             "gpu bound, very uneven: 27 / 50 ms at the cap (" + ms(v.g2r) + " / " + ms(v.r2g) + ")");
 }
 
 void test_caps(Checker& c) {
-    // 0.4 P: a 16 ms pair, generated -> real 1 ms: 7 ms wanted, 6.4 ms allowed.
-    Sim s{};
-    s.run(100, 1.0, 15.0, false);
-    c.expect(near(s.hold, 0.4 * 0.016, 1e-9), "cap: 0.4 P (" + ms(s.hold) + ")");
-
-    // 10 ms: a 64 ms pair, generated -> real 4 ms: 28 ms wanted.
+    // Without a lag compensation the wanted hold stays below P / 2, so only the
+    // absolute cap can bind. 25 ms: a 64 ms pair, generated -> real 4 ms: 28 ms wanted.
     Sim l{};
     l.run(100, 4.0, 60.0, false);
-    c.expect(near(l.hold, FramePacer::kMaxHoldS, 1e-9), "cap: 10 ms (" + ms(l.hold) + ")");
+    c.expect(near(l.hold, FramePacer::kMaxHoldS, 1e-9), "cap: 25 ms (" + ms(l.hold) + ")");
+    c.expect(near(l.hold, (std::min)(FramePacer::kMaxHoldS, FramePacer::kMaxHoldFrac * l.p.period()), 1e-9),
+             "cap: 25 ms is below 0.6 P here");
+
+    // 0.6 P: a 16 ms pair, generated -> real 1 ms, the generated pair 5 ms later
+    // on the GPU than the real one: 7 + 5 = 12 ms wanted, 9.6 ms allowed.
+    {
+        double tg = 0.0;
+        Sim s = learned(1.0, 15.0, &tg);
+        feed_lags(s.p, 0.006, 0.001);
+        const double h = s.p.hold_for(tg + 0.001, PresentKind::PRESENT_ONLY, true, true);
+        c.expect(near(h, 0.6 * s.p.period(), 1e-9), "cap: 0.6 P (" + ms(h) + ")");
+    }
+
+    // 25 ms with a compensation: a 64 ms pair, 4 ms, +10 ms lag difference: 38 ms wanted.
+    {
+        double tg = 0.0;
+        Sim s = learned(4.0, 60.0, &tg);
+        feed_lags(s.p, 0.012, 0.002);
+        const double h = s.p.hold_for(tg + 0.004, PresentKind::PRESENT_ONLY, true, true);
+        c.expect(near(h, FramePacer::kMaxHoldS, 1e-9), "cap: 25 ms with the lag compensation (" + ms(h) + ")");
+    }
 
     // Already even: nothing under 0.3 ms is held.
     Sim e{};
@@ -275,6 +361,222 @@ void test_period_band(Checker& c) {
     c.expect(near(s.hold, FramePacer::kMaxHoldS, 1e-9), "new frame rate: holding (at the cap)");
 }
 
+// The hold moves by lag_generated - lag_real once both lags have 8 samples.
+void test_lag_compensation(Checker& c) {
+    // Fed by hand: 12 / 20 ms (4 ms hold), the generated pair 5 ms after its
+    // Present on the GPU, the real one 1 ms: 4 + 4 = 8 ms.
+    {
+        double tg = 0.0;
+        Sim s = learned(12.0, 20.0, &tg);
+        const auto hold = [&] { return s.p.hold_for(tg + 0.012, PresentKind::PRESENT_ONLY, true, true); };
+        c.expect(near(hold(), 0.004, 1e-9), "lag: 4 ms before any GPU sample (" + ms(hold()) + ")");
+        feed_lags(s.p, 0.005, 0.001, FramePacer::kLagSamples - 1);
+        c.expect(!s.p.lag_ready() && near(hold(), 0.004, 1e-9),
+                 "lag: no compensation with 7 samples (" + ms(hold()) + ")");
+        feed_lags(s.p, 0.005, 0.001, 1);
+        c.expect(s.p.lag_ready(), "lag: ready with 8 samples of each");
+        c.expect(near(s.p.lag_gen(), 0.005, 1e-9) && near(s.p.lag_real(), 0.001, 1e-9), "lag: both lags measured");
+        c.expect(near(hold(), 0.008, 1e-9), "lag: hold shifted by 4 ms (" + ms(hold()) + ")");
+    }
+
+    // 8 generated samples alone are not enough.
+    {
+        double tg = 0.0;
+        Sim s = learned(12.0, 20.0, &tg);
+        for (uint32_t i = 0; i < 20; ++i) {
+            s.p.on_gpu_done(s.p.last_seq(), PresentKind::GENERATED, true, 1.0, 1.005);
+        }
+        c.expect(!s.p.lag_ready() &&
+                     near(s.p.hold_for(tg + 0.012, PresentKind::PRESENT_ONLY, true, true), 0.004, 1e-9),
+                 "lag: one kind alone does not compensate");
+    }
+
+    // Replayed (samples three presents late): the generated pair is done on
+    // the GPU 5 ms after its Present call, the real pair's 1 ms of work is
+    // submitted before the hold and so is done before its Present call (lag 0).
+    // The real present is held until 16 ms after the generated pair is SHOWN:
+    // presents 21 / 11 ms, shown 16 / 16 ms.
+    {
+        Sim s{};
+        s.gpu = true;
+        s.lag_gen_ms = 5.0;
+        s.lag_real_ms = 1.0;
+        s.run(300, 12.0, 20.0, false);
+        c.expect(near(s.hold, 0.009, 0.0002), "lag replay: a 9 ms hold (" + ms(s.hold) + ")");
+        c.expect(near(s.g2r, 0.021, 0.0002) && near(s.r2g, 0.011, 0.0002),
+                 "lag replay: presents 21 / 11 ms (" + ms(s.g2r) + " / " + ms(s.r2g) + ")");
+        c.expect(near(s.p.lag_gen(), 0.005, 0.0001) && near(s.p.lag_real(), 0.0, 0.0001),
+                 "lag replay: lags 5 / 0 ms (" + ms(s.p.lag_gen()) + " / " + ms(s.p.lag_real()) + ")");
+        c.expect(s.p.has_gpu(), "lag replay: GPU intervals measured");
+        c.expect(near(s.p.gpu_gen_to_real(), 0.016, 0.0003) && near(s.p.gpu_real_to_gen(), 0.016, 0.0003),
+                 "lag replay: shown 16 / 16 ms (" + ms(s.p.gpu_gen_to_real()) + " / " +
+                     ms(s.p.gpu_real_to_gen()) + ")");
+    }
+
+    // The same with the option off: nothing is held, and the log shows what the
+    // display gets. The real pair's Present call comes 12 ms after the generated
+    // one but is shown only 7 ms after it (5 ms lag against 0): 7 / 25 ms.
+    {
+        Sim s{};
+        s.enabled = false;
+        s.gpu = true;
+        s.lag_gen_ms = 5.0;
+        s.lag_real_ms = 0.0;
+        s.run(300, 12.0, 20.0, false);
+        c.expect(s.max_hold == 0.0, "lag replay (off): never held");
+        c.expect(near(s.p.gpu_gen_to_real(), 0.007, 0.0003) && near(s.p.gpu_real_to_gen(), 0.025, 0.0003),
+                 "lag replay (off): shown 7 / 25 ms (" + ms(s.p.gpu_gen_to_real()) + " / " +
+                     ms(s.p.gpu_real_to_gen()) + ")");
+    }
+
+    // The GPU is still on the generated pair when the real one is submitted
+    // (done 15 ms after its Present call, the real present comes at 12 ms):
+    // unheld, the real pair is shown right behind it. Held 19 ms (below the
+    // 0.6 P = 19.2 ms cap) it is shown 16 ms after the generated pair.
+    {
+        Sim s{};
+        s.gpu = true;
+        s.lag_gen_ms = 15.0;
+        s.lag_real_ms = 1.0;
+        s.run(400, 12.0, 20.0, false);
+        c.expect(near(s.hold, 0.019, 0.0003), "lag replay (busy GPU): a 19 ms hold (" + ms(s.hold) + ")");
+        c.expect(near(s.p.gpu_gen_to_real(), 0.016, 0.0004) && near(s.p.gpu_real_to_gen(), 0.016, 0.0004),
+                 "lag replay (busy GPU): shown 16 / 16 ms (" + ms(s.p.gpu_gen_to_real()) + " / " +
+                     ms(s.p.gpu_real_to_gen()) + ")");
+    }
+
+    // A negative difference (the real pair later on the GPU) shortens the hold.
+    {
+        double tg = 0.0;
+        Sim s = learned(12.0, 20.0, &tg);
+        feed_lags(s.p, 0.0, 0.002);
+        const double h = s.p.hold_for(tg + 0.012, PresentKind::PRESENT_ONLY, true, true);
+        c.expect(near(h, 0.002, 1e-9), "lag: a later real pair shortens the hold (" + ms(h) + ")");
+    }
+
+    // The compensation is clamped to +P / 2: 16 / 16 ms (P 32 ms, no hold), a
+    // 30 ms lag difference counts as 16 ms (a 16 ms hold, below 0.6 P = 19.2 ms).
+    {
+        double tg = 0.0;
+        Sim s = learned(16.0, 16.0, &tg);
+        feed_lags(s.p, 0.032, 0.002);
+        const double h = s.p.hold_for(tg + 0.016, PresentKind::PRESENT_ONLY, true, true);
+        c.expect(near(h, 0.016, 1e-9), "lag: compensation clamped to P / 2 (" + ms(h) + ")");
+        // (The -P / 2 clamp cannot show in a hold: P / 2 - P / 2 - (now - t_generated) <= 0.)
+    }
+}
+
+// Which GPU samples count.
+void test_gpu_samples(Checker& c) {
+    // A sample of a present from before a reset is ignored; one after is not.
+    {
+        Sim s{};
+        s.run(20, 12.0, 20.0, false);
+        const uint64_t before = s.p.last_seq();
+        s.p.reset();
+        s.p.on_gpu_done(before, PresentKind::GENERATED, true, 1.0, 1.005);
+        c.expect(s.p.lag_gen() == 0.0, "gpu: a sample from before the reset is ignored");
+        s.p.on_present(s.t, PresentKind::GENERATED, true);
+        s.p.on_gpu_done(s.p.last_seq(), PresentKind::GENERATED, true, 1.0, 1.005);
+        c.expect(near(s.p.lag_gen(), 0.005, 1e-12), "gpu: a sample after the reset counts");
+        // A reset inside on_present (a REAL present) also voids the earlier ones.
+        const uint64_t earlier = s.p.last_seq();
+        s.p.on_present(s.t + 0.016, PresentKind::REAL, true);
+        s.p.on_gpu_done(earlier, PresentKind::GENERATED, true, 1.0, 1.005);
+        c.expect(s.p.lag_gen() == 0.0, "gpu: a sample from before a REAL present is ignored");
+    }
+
+    // Not generating, or a REAL present: ignored.
+    {
+        FramePacer p{};
+        p.on_gpu_done(1, PresentKind::GENERATED, false, 1.0, 1.005);
+        p.on_gpu_done(2, PresentKind::REAL, true, 1.0, 1.005);
+        c.expect(p.lag_gen() == 0.0 && p.lag_real() == 0.0, "gpu: not generating / REAL ignored");
+    }
+
+    // Intervals only between consecutive sequence numbers, in the right order.
+    {
+        FramePacer p{};
+        const auto feed = [&](uint64_t seq, PresentKind kind, double t_gpu) {
+            p.on_gpu_done(seq, kind, true, t_gpu - 0.001, t_gpu);
+        };
+        c.expect(!p.has_gpu(), "gpu intervals: none at first");
+        feed(1, PresentKind::GENERATED, 1.000);
+        feed(2, PresentKind::PRESENT_ONLY, 1.010);
+        c.expect(near(p.gpu_gen_to_real(), 0.010, 1e-9) && p.has_gpu(), "gpu intervals: generated -> real");
+        feed(3, PresentKind::GENERATED, 1.030);
+        c.expect(near(p.gpu_real_to_gen(), 0.020, 1e-9), "gpu intervals: real -> generated");
+        feed(5, PresentKind::PRESENT_ONLY, 1.040); // seq 4 missing
+        c.expect(near(p.gpu_gen_to_real(), 0.010, 1e-9), "gpu intervals: not across a missing present");
+        feed(6, PresentKind::PRESENT_ONLY, 1.050); // real -> real
+        c.expect(near(p.gpu_gen_to_real(), 0.010, 1e-9) && near(p.gpu_real_to_gen(), 0.020, 1e-9),
+                 "gpu intervals: not between two real presents");
+        feed(7, PresentKind::GENERATED, 1.060);
+        c.expect(near(p.gpu_real_to_gen(), 0.019, 1e-9), "gpu intervals: EMA of real -> generated");
+        p.on_gpu_done(8, PresentKind::REAL, true, 1.069, 1.070);
+        feed(9, PresentKind::PRESENT_ONLY, 1.080);
+        c.expect(near(p.gpu_gen_to_real(), 0.010, 1e-9), "gpu intervals: not across a REAL present");
+        feed(10, PresentKind::GENERATED, 1.090);
+        feed(11, PresentKind::PRESENT_ONLY, 1.090 - 0.001); // negative interval
+        c.expect(near(p.gpu_gen_to_real(), 0.010, 1e-9), "gpu intervals: a negative interval is ignored");
+        p.reset();
+        c.expect(!p.has_gpu() && p.gpu_gen_to_real() == 0.0 && p.gpu_real_to_gen() == 0.0,
+                 "gpu intervals: cleared by a reset");
+    }
+
+    // A held present whose command list the GPU finished before its Present
+    // call is shown at the Present call, not at the GPU completion.
+    {
+        FramePacer p{};
+        p.on_gpu_done(1, PresentKind::GENERATED, true, 1.000, 1.005);    // shown 1.005
+        p.on_gpu_done(2, PresentKind::PRESENT_ONLY, true, 1.021, 1.013); // done 8 ms before its Present
+        c.expect(near(p.gpu_gen_to_real(), 0.016, 1e-9) && p.lag_real() == 0.0,
+                 "gpu intervals: a held present is shown at its Present call (" + ms(p.gpu_gen_to_real()) + ")");
+    }
+
+    // Lag range: GPU done before the Present call counts as a lag of 0 (a held
+    // present); more than 100 ms either way is rejected.
+    {
+        FramePacer p{};
+        p.on_gpu_done(1, PresentKind::GENERATED, true, 1.0, 1.004);
+        c.expect(near(p.lag_gen(), 0.004, 1e-12), "lag range: first sample");
+        p.on_gpu_done(2, PresentKind::GENERATED, true, 1.0, 1.0 - 0.003);
+        c.expect(near(p.lag_gen(), 0.0036, 1e-12), "lag range: -3 ms counts as 0 (" + ms(p.lag_gen()) + ")");
+        p.on_gpu_done(3, PresentKind::GENERATED, true, 1.0, 1.101);
+        c.expect(near(p.lag_gen(), 0.0036, 1e-12), "lag range: 101 ms rejected");
+        p.on_gpu_done(4, PresentKind::GENERATED, true, 1.0, 1.0 - 0.101);
+        c.expect(near(p.lag_gen(), 0.0036, 1e-12), "lag range: -101 ms rejected");
+        // 2 generated samples counted so far: 6 more, then 8 real ones.
+        for (uint64_t i = 0; i < 6; ++i) {
+            p.on_gpu_done(10 + i, PresentKind::GENERATED, true, 1.0, 1.0 - 0.0015);
+        }
+        for (uint64_t i = 0; i < FramePacer::kLagSamples - 1; ++i) {
+            p.on_gpu_done(20 + i, PresentKind::PRESENT_ONLY, true, 1.0, 1.0 - 0.001);
+        }
+        p.on_gpu_done(30, PresentKind::PRESENT_ONLY, true, 1.0, 1.2); // rejected, not counted
+        c.expect(!p.lag_ready(), "lag range: a rejected sample is not counted");
+        p.on_gpu_done(31, PresentKind::PRESENT_ONLY, true, 1.0, 1.0 - 0.020); // held 20 ms: accepted as 0
+        c.expect(p.lag_ready() && p.lag_real() == 0.0, "lag range: a held present's sample is counted");
+        p.reset();
+        c.expect(!p.lag_ready() && p.lag_gen() == 0.0 && p.lag_real() == 0.0, "lag range: cleared by a reset");
+    }
+}
+
+// The present sequence counts every on_present() and survives a reset.
+void test_seq(Checker& c) {
+    FramePacer p{};
+    c.expect(p.last_seq() == 0, "seq: 0 before any present");
+    p.on_present(1.000, PresentKind::GENERATED, true);
+    p.on_present(1.012, PresentKind::PRESENT_ONLY, true);
+    p.on_present(1.032, PresentKind::GENERATED, true);
+    c.expect(p.last_seq() == 3, "seq: one per present");
+    p.reset();
+    c.expect(p.last_seq() == 3, "seq: kept by reset()");
+    p.on_present(1.044, PresentKind::PRESENT_ONLY, false); // ends in a reset
+    p.on_present(1.050, PresentKind::REAL, true);          // ends in a reset
+    c.expect(p.last_seq() == 5, "seq: counted also when the present resets");
+}
+
 } // namespace
 
 int test_flat3d_frame_pacer() {
@@ -285,5 +587,8 @@ int test_flat3d_frame_pacer() {
     test_caps(c);
     test_no_hold(c);
     test_period_band(c);
+    test_lag_compensation(c);
+    test_gpu_samples(c);
+    test_seq(c);
     return failures;
 }

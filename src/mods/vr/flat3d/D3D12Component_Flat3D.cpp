@@ -62,7 +62,7 @@ double flat3d_steady_seconds(std::chrono::steady_clock::time_point t) {
 }
 
 // Even Frame Pacing: waits on the present thread until `deadline` (at most the
-// pacer's 10 ms cap away). A high-resolution waitable timer (created once; a
+// pacer's 25 ms cap away). A high-resolution waitable timer (created once; a
 // plain one where the OS has none) for all but the last 0.5 ms, then a short
 // spin to the deadline.
 void flat3d_hold_until(std::chrono::steady_clock::time_point deadline) {
@@ -87,7 +87,7 @@ void flat3d_hold_until(std::chrono::steady_clock::time_point deadline) {
         LARGE_INTEGER due{};
         due.QuadPart = -sleep_for.count();
         if (due.QuadPart < 0 && SetWaitableTimerEx(s_timer, &due, 0, nullptr, nullptr, nullptr, 0)) {
-            WaitForSingleObject(s_timer, 20); // the hold is at most 10 ms; never more than this
+            WaitForSingleObject(s_timer, 40); // the hold is at most 25 ms; never more than this
         }
     }
     while (steady_clock::now() < deadline) {
@@ -1603,6 +1603,7 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         fg_in.depth_tag = fg_depth_tag;
         fg_in.method = vr->flat3d_framegen_method_tag();
         fg_in.timestamp_hz = m_flat3d_fg_timestamp_hz;
+        fg_in.queue = hook->get_command_queue();
         // HDR eyes: the engine's peak, else the display's (Windows HDR Calibration included).
         const auto display = flat3d::Flat3DDisplayHdr::get().info();
         const auto range = flat3d::hdr::luminance_range(engine_hdr, display.valid, display.min_nits, display.max_nits);

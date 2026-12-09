@@ -17,7 +17,10 @@
 // then on_present() with the time the present actually happens (after the
 // hold). The intervals are measured whenever frame generation generates on
 // the Native cadence, with the option on or off, so the log shows the
-// imbalance either way.
+// imbalance either way. A few presents later, on_gpu_done() with the time the
+// GPU finished that present's command list (a timestamp read back by the
+// compositor; the list is submitted before the hold), matched by the present's
+// sequence number (last_seq()).
 //
 // Estimator:
 //   P             EMA (kAlpha) of the time between consecutive GENERATED
@@ -30,12 +33,29 @@
 //                 generation is not active, a REAL present (a fresh frame shown
 //                 real: the cadence broke), two GENERATED presents in a row, or
 //                 a PRESENT_ONLY present that does not follow a GENERATED one.
-//   hold          t_generated + P / 2 - now, for a PRESENT_ONLY present right
-//                 after a GENERATED one; 0 below kMinHoldS, capped at
-//                 min(kMaxHoldS, kMaxHoldFrac * P).
+//                 GPU samples of presents from before a reset are ignored.
+//   GPU lag       per kind, EMA of max(0, GPU done - Present called): the
+//                 generated pair follows the scene's heavy command lists, so
+//                 the GPU finishes it (and the display flips it) several ms
+//                 after its Present call, while the real pair has almost no GPU
+//                 work and flips at once. A held present's command list was
+//                 submitted before the hold, so the GPU is usually done before
+//                 its Present call: lag 0. A difference beyond kLagMaxS either
+//                 way is rejected.
+//   shown         Present call + lag: when a present can reach the display.
+//                 The "gpu" intervals are measured between these.
+//   hold          t_generated + P / 2 + comp - now, for a PRESENT_ONLY present
+//                 right after a GENERATED one, with comp = lag_generated -
+//                 lag_real once both have kLagSamples samples (else 0), clamped
+//                 to +/- P / 2: the real pair then FLIPS half a pair period after
+//                 the generated one, not just gets presented then. 0 below
+//                 kMinHoldS, capped at min(kMaxHoldS, kMaxHoldFrac * P).
 // Feedback: when the GPU is the limit, a hold lengthens the pair period and P
 // follows it. That is not fought; the caps bound it (the hold never exceeds
-// 0.4 P nor 10 ms, so P cannot run away).
+// 0.6 P nor 25 ms, so P cannot run away). The real present's lag shrinks when
+// a hold lets the GPU finish the generated pair first (the real pair's small
+// command list then runs at once), so the compensation converges on the
+// remaining difference rather than oscillating.
 
 #include <algorithm>
 #include <cstdint>
@@ -49,15 +69,17 @@ enum class PresentKind : uint8_t { REAL = 0, GENERATED, PRESENT_ONLY };
 
 class FramePacer {
 public:
-    static constexpr double kAlpha = 0.1;        // EMA weight of P and of the two intervals
+    static constexpr double kAlpha = 0.1;        // EMA weight of P, the intervals and the GPU lags
     static constexpr uint32_t kStablePairs = 8;  // accepted P samples in a row before any hold
     static constexpr double kGapS = 0.250;       // a longer gap between presents resets
     static constexpr double kBandLow = 0.5;      // P samples outside [0.5 P, 2 P] are ignored
     static constexpr double kBandHigh = 2.0;
     static constexpr uint32_t kOutlierRelearn = 3; // out-of-band samples in a row: P starts over from the last
     static constexpr double kMinHoldS = 0.0003;  // shorter holds are not worth a wait
-    static constexpr double kMaxHoldS = 0.010;   // absolute cap
-    static constexpr double kMaxHoldFrac = 0.4;  // cap as a fraction of P
+    static constexpr double kMaxHoldS = 0.025;   // absolute cap
+    static constexpr double kMaxHoldFrac = 0.6;  // cap as a fraction of P
+    static constexpr double kLagMaxS = 0.100;    // GPU done further than this from the Present call: rejected
+    static constexpr uint32_t kLagSamples = 8;   // samples of each lag before the compensation applies
 
     // Hold totals since the last consume_window() (the 5 s log line).
     struct Window {
@@ -80,7 +102,9 @@ public:
         if (m_stable < kStablePairs || !(m_period > 0.0)) {
             return 0.0;
         }
-        const double wait = m_t_gen + m_period * 0.5 - now;
+        const double half = m_period * 0.5;
+        const double comp = lag_ready() ? (std::min)((std::max)(m_lag_gen - m_lag_real, -half), half) : 0.0;
+        const double wait = m_t_gen + half + comp - now;
         if (!(wait >= kMinHoldS)) {
             return 0.0;
         }
@@ -89,8 +113,10 @@ public:
     }
 
     // The present happened at `now` (after the hold, if any). held: the hold
-    // applied before it (seconds, for the window totals).
+    // applied before it (seconds, for the window totals). Every call is a new
+    // present sequence number (last_seq()), also one that ends in a reset.
     void on_present(double now, PresentKind kind, bool generating, double held = 0.0) {
+        ++m_seq;
         if (!generating) {
             reset();
             return;
@@ -142,6 +168,52 @@ public:
         m_have_last = true;
     }
 
+    // The GPU finished the command list of present `seq` (its last_seq() right
+    // after its on_present()) at t_gpu_done; t_present: when that present was
+    // called (after the hold). Fed a few presents late, in present order.
+    void on_gpu_done(uint64_t seq, PresentKind kind, bool generating, double t_present, double t_gpu_done) {
+        if (seq < m_lag_valid_from || !generating || kind == PresentKind::REAL) {
+            // From before a reset, or not the Native cadence: no interval spans it.
+            m_have_gpu_prev = false;
+            return;
+        }
+        // The command list is submitted before the hold, so the GPU can finish a
+        // held present before its Present call (a negative difference): that
+        // present is shown at its Present call, a lag of 0. Anything further off
+        // than kLagMaxS either way is a bad timestamp or calibration.
+        const double raw = t_gpu_done - t_present;
+        if (!(raw >= -kLagMaxS && raw <= kLagMaxS)) {
+            m_have_gpu_prev = false;
+            return;
+        }
+        const double sample = (std::max)(raw, 0.0);
+        if (kind == PresentKind::GENERATED) {
+            ema_lag(m_lag_gen, m_lag_gen_n, sample);
+        } else {
+            ema_lag(m_lag_real, m_lag_real_n, sample);
+        }
+
+        // When the present can reach the display: the later of its Present call
+        // and its GPU completion. Intervals only between consecutive presents.
+        const double t_shown = t_present + sample;
+        if (m_have_gpu_prev && m_gpu_prev_seq + 1 == seq) {
+            const double dt = t_shown - m_gpu_prev_t;
+            if (dt > 0.0 && dt < kGapS) {
+                if (m_gpu_prev_kind == PresentKind::GENERATED && kind == PresentKind::PRESENT_ONLY) {
+                    ema(m_gpu_gen_to_real, dt);
+                } else if (m_gpu_prev_kind == PresentKind::PRESENT_ONLY && kind == PresentKind::GENERATED) {
+                    ema(m_gpu_real_to_gen, dt);
+                }
+            }
+        }
+        m_have_gpu_prev = true;
+        m_gpu_prev_seq = seq;
+        m_gpu_prev_kind = kind;
+        m_gpu_prev_t = t_shown;
+    }
+
+    // Forgets the cadence and the GPU measurements; the present sequence keeps
+    // counting (GPU samples of the presents before this are ignored).
     void reset() {
         m_have_last = false;
         m_have_gen = false;
@@ -151,6 +223,14 @@ public:
         m_outliers = 0;
         m_gen_to_real = 0.0;
         m_real_to_gen = 0.0;
+        m_lag_valid_from = m_seq + 1;
+        m_lag_gen = 0.0;
+        m_lag_real = 0.0;
+        m_lag_gen_n = 0;
+        m_lag_real_n = 0;
+        m_gpu_gen_to_real = 0.0;
+        m_gpu_real_to_gen = 0.0;
+        m_have_gpu_prev = false;
     }
 
     Window consume_window() {
@@ -163,9 +243,22 @@ public:
     double period() const { return m_period; }
     double gen_to_real() const { return m_gen_to_real; }
     double real_to_gen() const { return m_real_to_gen; }
+    // Between the times the presents can reach the display (Present call +
+    // GPU lag): generated -> real, real -> generated.
+    double gpu_gen_to_real() const { return m_gpu_gen_to_real; }
+    double gpu_real_to_gen() const { return m_gpu_real_to_gen; }
+    // GPU done after the Present call, per kind (0 also when measured as 0; see lag_ready()).
+    double lag_gen() const { return m_lag_gen; }
+    double lag_real() const { return m_lag_real; }
     uint32_t stable_pairs() const { return m_stable; }
     // Enough stable pairs for a hold.
     bool ready() const { return m_stable >= kStablePairs && m_period > 0.0; }
+    // Both lags have kLagSamples samples: the hold compensates for them.
+    bool lag_ready() const { return m_lag_gen_n >= kLagSamples && m_lag_real_n >= kLagSamples; }
+    // At least one GPU interval measured since the last reset.
+    bool has_gpu() const { return m_gpu_gen_to_real > 0.0 || m_gpu_real_to_gen > 0.0; }
+    // The sequence number of the last on_present() (1 = the first; never reset).
+    uint64_t last_seq() const { return m_seq; }
 
 private:
     enum class Last : uint8_t { NONE = 0, GENERATED, PRESENT_ONLY };
@@ -175,6 +268,15 @@ private:
             return;
         }
         v = v > 0.0 ? v + kAlpha * (sample - v) : sample;
+    }
+
+    // ema() for the lags: 0 is a valid sample, so the count says whether a
+    // value exists.
+    static void ema_lag(double& v, uint32_t& n, double sample) {
+        v = n != 0 ? v + kAlpha * (sample - v) : sample;
+        if (n < 0xffffffffu) {
+            ++n;
+        }
     }
 
     void sample_period(double sample) {
@@ -218,6 +320,20 @@ private:
     double m_gen_to_real{0.0};
     double m_real_to_gen{0.0};
     Window m_window{};
+
+    uint64_t m_seq{0};            // on_present() calls, never reset
+    uint64_t m_lag_valid_from{0}; // GPU samples of earlier presents are ignored
+    double m_lag_gen{0.0};
+    double m_lag_real{0.0};
+    uint32_t m_lag_gen_n{0};
+    uint32_t m_lag_real_n{0};
+    double m_gpu_gen_to_real{0.0};
+    double m_gpu_real_to_gen{0.0};
+    // The last accepted GPU sample (intervals need seq - 1).
+    bool m_have_gpu_prev{false};
+    uint64_t m_gpu_prev_seq{0};
+    PresentKind m_gpu_prev_kind{PresentKind::REAL};
+    double m_gpu_prev_t{0.0};
 };
 
 } // namespace vrmod::flat3d::framegen
