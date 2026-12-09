@@ -51,6 +51,14 @@ bases depending on which branch produced them.
     generation presents at interval 1 instead, because the generated and the
     real pair are handed over back to back. *Force 1/2* gives pairs at half the
     refresh rate, for frame-sequential displays.
+  - *Even Frame Pacing* (under the checkbox, off by default; Native Stereo and
+    Native Stereo Fix): the generated and the real pair do not come evenly
+    spaced (about 12 and 20 ms apart at 30 rendered frames per second), which
+    a G-Sync / VRR display shows as brightness flicker and a fixed refresh
+    display as judder. This holds each real pair so it lands halfway between
+    two generated ones. Real frames are shown a few ms later, and when the GPU
+    is the limit the frame rate can drop a little. Hover the status line for
+    both intervals and the hold.
   - Native Stereo needs games that still present when UU3D skips a frame. If a
     game doesn't, frame generation turns itself off for the session and says
     so; use Synchronized Sequential or Alternating there.

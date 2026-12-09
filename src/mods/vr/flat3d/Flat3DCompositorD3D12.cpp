@@ -1792,6 +1792,11 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
     if (out_nearest_uu != nullptr) *out_nearest_uu = -1.0f;
     if (out_ui_coverage != nullptr) *out_ui_coverage = m_coverage_ema;
 
+    // Even Frame Pacing: nothing to hold unless this composite completes as a
+    // Native frame generation present (set below).
+    m_pace = {};
+    m_raw_burst_this_present = -1;
+
     if (!m_ready || double_wide == nullptr || backbuffer == nullptr) {
         return false;
     }
@@ -1838,9 +1843,17 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
     uint32_t framegen_alpha_mask = 0;
     uint32_t eye_refresh_mask = 0;
     PresentKind present_kind = PresentKind::REAL;
+    PaceInfo pace{};
     if (framegen_ran) {
         eye_refresh_mask = framegen_present(cmd, slot, double_wide, right_eye_src, params, *framegen,
                                             framegen_alpha_mask, present_kind);
+        // Even Frame Pacing: generation is active on the Native cadence while the
+        // skip runs and the last scene-fresh present generated (the state a
+        // present-only present inherits from it); the debug views are not paced.
+        pace.kind = present_kind;
+        pace.generating = framegen->native && framegen->cadence_on && framegen->debug_show == 0 &&
+                          m_fg != nullptr && m_fg->state == FrameGen::State::GENERATING;
+        pace.enabled = framegen->even_pacing;
     } else {
         ID3D12Resource* const eye_targets[2]{m_eye_tex[0].Get(), m_eye_tex[1].Get()};
         eye_refresh_mask = ingest_scene(cmd, double_wide, right_eye_src, params, eye_targets,
@@ -2084,9 +2097,24 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         framegen::dlss_depth_pairs().trim(serial);
     }
 
+    // Submitted: the caller may now hold this present (framegen_pacing_hold).
+    // Not after a command list that failed to close (nothing of it is shown).
+    if (!ctx.last_close_failed) {
+        m_pace = pace;
+    }
+
     ++m_frame;
 
     return true;
+}
+
+double Flat3DCompositorD3D12::framegen_pacing_hold(double now_s) const {
+    return m_pacer.hold_for(now_s, m_pace.kind, m_pace.generating, m_pace.enabled);
+}
+
+void Flat3DCompositorD3D12::framegen_pacing_presented(double now_s, double held_s) {
+    m_pacer.on_present(now_s, m_pace.kind, m_pace.generating, held_s);
+    m_pace = {};
 }
 
 bool Flat3DCompositorD3D12::ensure_framegen_targets() {
@@ -3296,13 +3324,41 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         const auto tier_n = [&](framegen::MotionTier t) {
             return fg.tier_count[(int)t][0] + fg.tier_count[(int)t][1];
         };
+
+        // Native cadence: Even Frame Pacing - the smoothed generated -> real and
+        // real -> generated intervals, the average hold per real present in the
+        // window, and the option (off / on / on-waiting = not enough stable pairs
+        // yet). Measured with the option off too.
+        std::string pace_tag{};
+        std::string pace_text{};
+        {
+            const auto pw = m_pacer.consume_window();
+            if (in.native) {
+                const double g2r = m_pacer.gen_to_real() * 1000.0;
+                const double r2g = m_pacer.real_to_gen() * 1000.0;
+                const double hold = pw.avg_hold_s() * 1000.0;
+                const bool waiting = in.even_pacing && !m_pacer.ready();
+                const char* mode = !in.even_pacing ? "off" : waiting ? "on-waiting" : "on";
+                char b[160];
+                snprintf(b, sizeof(b), " pace=gen>real:%.1fms,real>gen:%.1fms,hold:%.1fms(%s)", g2r, r2g, hold, mode);
+                pace_tag = b;
+                const char* ui_mode = !in.even_pacing ? "Even Frame Pacing off"
+                                    : waiting         ? "waiting for a steady cadence"
+                                                      : "on";
+                snprintf(b, sizeof(b),
+                         "Frame pacing: generated to real %.1f ms, real to generated %.1f ms, hold %.1f ms (%s)", g2r,
+                         r2g, hold, ui_mode);
+                pace_text = b;
+            }
+        }
+
         if (in.nsf) {
             // Native Stereo Fix: depth = the right eye's source, ldepth = the
             // left eye's depth of the last fresh frame, ldepth_n = fresh frames
             // per left-eye depth in the window.
             spdlog::info("[Flat3D][framegen] method={} gen={} real={} idle={} resets={} chain_breaks={} depth={} "
                          "ldepth={} ldepth_n=split:{},pair:{},reproj:{} mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} "
-                         "disp_ms={:.2f} mem_mb={} vram_mb={}",
+                         "disp_ms={:.2f} mem_mb={} vram_mb={}{}",
                          in.method, fg.shown_gen, fg.shown_real, st.idle, st.resets, st.chain_breaks, in.depth_tag,
                          FrameGen::nsf_left_tag(fg.nsf_left),
                          fg.nsf_left_n[(int)framegen::NsfLeftDepth::DSV_SPLIT],
@@ -3310,14 +3366,14 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                          fg.nsf_left_n[(int)framegen::NsfLeftDepth::REPROJECTED], FrameGen::tier_tag(fg.eye_tier[0]),
                          FrameGen::tier_tag(fg.eye_tier[1]), tier_n(framegen::MotionTier::DLSS_INPUTS),
                          tier_n(framegen::MotionTier::UE_VELOCITY), tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms,
-                         mem >> 20, vram_tag);
+                         mem >> 20, vram_tag, pace_tag);
         } else {
             spdlog::info("[Flat3D][framegen] method={} gen={} real={} idle={} resets={} chain_breaks={} depth={} "
-                         "mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} disp_ms={:.2f} mem_mb={} vram_mb={}",
+                         "mv=L:{},R:{} mv_n=dlss:{},uev:{},cam:{} disp_ms={:.2f} mem_mb={} vram_mb={}{}",
                          in.method, fg.shown_gen, fg.shown_real, st.idle, st.resets, st.chain_breaks, in.depth_tag,
                          FrameGen::tier_tag(fg.eye_tier[0]), FrameGen::tier_tag(fg.eye_tier[1]),
                          tier_n(framegen::MotionTier::DLSS_INPUTS), tier_n(framegen::MotionTier::UE_VELOCITY),
-                         tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms, mem >> 20, vram_tag);
+                         tier_n(framegen::MotionTier::CAMERA_ONLY), disp_ms, mem >> 20, vram_tag, pace_tag);
         }
 
         if (fg.no_depth != 0 || fg.no_camera != 0 || fg.dispatch_fail != 0 || fg.history_restarts != 0 ||
@@ -3370,6 +3426,7 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
             std::scoped_lock lock{m_fg_status_mtx};
             m_fg_status.generated = fg.shown_gen;
             m_fg_status.real = fg.shown_real;
+            m_fg_status.pace = std::move(pace_text);
         }
 
         fg.window_start = now;
@@ -4084,6 +4141,7 @@ void Flat3DCompositorD3D12::record_raw_eye_burst(ID3D12GraphicsCommandList* cmd,
                                                  bool have_ui, bool have_menu, bool ui_held) {
     const int n = m_raw_burst_n++;
     m_raw_burst_copied[n] = 0;
+    m_raw_burst_this_present = n;
 
     // All copies up front, on the burst's first present: allocating on later
     // presents would hitch inside the very sequence being recorded.

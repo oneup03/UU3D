@@ -15,6 +15,7 @@
 #include "Flat3DShaders.hpp"
 #include "Flat3DHdr.hpp"
 #include "Flat3DFrameGenScheduler.hpp" // D3D-free: framegen::NsfLeftDepth
+#include "Flat3DFramePacer.hpp"       // D3D-free: framegen::PresentKind, framegen::FramePacer
 
 namespace vrmod::flat3d::framegen {
 class Backend;
@@ -57,7 +58,8 @@ public:
     // Stereo's skipped tick/draw: the real pair from the scene cache with the UI
     // copy held from the last scene-fresh present (canvas / AHUD UI is not
     // redrawn on a skipped tick or draw), HUD classification and coverage skipped.
-    enum class PresentKind : uint8_t { REAL = 0, GENERATED, PRESENT_ONLY };
+    // (Defined D3D-free in Flat3DFramePacer.hpp, which paces on it.)
+    using PresentKind = framegen::PresentKind;
 
     Flat3DCompositorD3D12();
     ~Flat3DCompositorD3D12();
@@ -82,6 +84,10 @@ public:
         // and the inputs are only checked (framegen_native_ready()).
         bool native{false};
         bool cadence_on{false};
+        // Even Frame Pacing (Flat3D_FrameGenEvenPacing): the Native cadence's
+        // real present is held to half a pair period after the generated one
+        // (framegen_pacing_hold). The intervals are measured either way.
+        bool even_pacing{false};
         // Native Stereo Fix layout: the right eye comes from the scene-capture
         // target (right_eye_src) and `depth` holds the RIGHT eye's single-width
         // depth (every depth source's depth at Present; its view rectangle in
@@ -156,12 +162,24 @@ public:
         std::string mv_note{};        // why a higher tier was not used (empty when both eyes use DLSS)
         std::string vram{};           // video memory budget / use of the adapter (empty: not queried yet)
         bool vram_warn{false};        // over budget, or not enough headroom for the contexts
+        std::string pace{};           // Native cadence: the frame pacing numbers of the last 5 s window (empty otherwise)
         uint32_t generated{0};        // last 5 s window
         uint32_t real{0};
         uint64_t memory_per_eye{0};   // FFX context memory of one eye, bytes
         bool active{false};           // armed and running this window
     };
     FrameGenStatus framegen_status() const;
+
+    // Even Frame Pacing (framegen::FramePacer). Present thread, after
+    // composite() and everything else this present submits, right before the
+    // original Present: how long to hold this present (seconds, 0 = none).
+    // Non-zero only for a Native cadence present-only present (the real pair)
+    // right after a generated one, with frame generation generating and the
+    // option on; zero on every other path (composite() not completed included).
+    double framegen_pacing_hold(double now_s) const;
+    // Then, once per present composite() was called for: the present happens
+    // at now_s (after the hold), held_s = the hold applied. Feeds the pacer.
+    void framegen_pacing_presented(double now_s, double held_s);
 
     // eye_encoding: what the engine wrote into the eyes (hdr::eye_encoding);
     // output_encoding: the backbuffer's (hdr::output_encoding). Every pass
@@ -289,6 +307,11 @@ public:
     // into dir and logs each file's format and size, then the burst as
     // out_NN_<stamp>.dds, seqL_NN_<stamp>.dds and seqR_NN_<stamp>.dds. Ends the dump.
     bool save_raw_eye_dump(ID3D12CommandQueue* queue, const std::wstring& dir, const std::wstring& stamp);
+    // TEMPORARY: the burst entry the last composite() recorded (-1 = none). The
+    // caller logs a second [Flat3D][burst] line for it at the actual present
+    // (after the Even Frame Pacing hold), since the first one is written while
+    // the present is recorded.
+    int raw_burst_index_this_present() const { return m_raw_burst_this_present; }
 
 private:
     bool create_pipelines(ID3D12Device* device);
@@ -431,6 +454,17 @@ private:
     bool m_ui_hold_valid{false};
     mutable std::mutex m_fg_status_mtx{};
     FrameGenStatus m_fg_status{};
+    // Even Frame Pacing (present thread only). m_pace: what the last
+    // composite() decided for its present (reset at the start of every
+    // composite(), so a composite that did not complete never holds).
+    framegen::FramePacer m_pacer{};
+    struct PaceInfo {
+        PresentKind kind{PresentKind::REAL};
+        bool generating{false}; // frame generation generating on the Native cadence
+        bool enabled{false};    // FrameGenInput::even_pacing
+    };
+    PaceInfo m_pace{};
+    int m_raw_burst_this_present{-1};
 
     bool m_ready{false};
     ID3D12Device* m_device{nullptr}; // not owned
