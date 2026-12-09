@@ -907,6 +907,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/flat3d/Flat3DFrameGen.hpp"
 	"src/mods/vr/flat3d/Flat3DFrameGenInputs.hpp"
 	"src/mods/vr/flat3d/Flat3DFrameGenScheduler.hpp"
+	"src/mods/vr/flat3d/Flat3DFramePacer.hpp"
 	"src/mods/vr/flat3d/Flat3DHdr.hpp"
 	"src/mods/vr/flat3d/Flat3DKatanga.hpp"
 	"src/mods/vr/flat3d/Flat3DKatangaD3D12.hpp"
