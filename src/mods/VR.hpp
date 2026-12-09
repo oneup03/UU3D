@@ -717,6 +717,9 @@ public:
     bool flat3d_framegen_wants_native_eye_records() const {
         return is_flat3d_framegen_requested() && is_flat3d_framegen_native_cadence();
     }
+    // Even Frame Pacing option (Flat3D_FrameGenEvenPacing). The D3D12 side
+    // applies it to the Native cadence only (FrameGenInput::even_pacing).
+    bool flat3d_framegen_even_pacing() const { return m_flat3d_framegen_even_pacing->value(); }
     // The Native skip runs now: armed, healthy (the D3D12 side has every input
     // for both eyes) and not latched off. Game thread (the skip gate) and present
     // thread (scheduler cadence_on, pacing). VR_Flat3D.cpp.
@@ -1892,6 +1895,10 @@ private:
     // complete new pair. Native Stereo (incl. the Native Stereo Fix layout),
     // Synced Sequential and Alternating/AFR; never AFW (is_flat3d_framegen_armed()).
     const ModToggle::Ptr m_flat3d_framegen{ ModToggle::create(generate_name("Flat3D_FrameGen"), false) };
+    // Even Frame Pacing (Native cadence only, off by default): the real pair's
+    // present is held so it lands half a pair period after the generated one
+    // (framegen::FramePacer; the hold sits right before the original Present).
+    const ModToggle::Ptr m_flat3d_framegen_even_pacing{ ModToggle::create(generate_name("Flat3D_FrameGenEvenPacing"), false) };
     // Debug (advanced): 0 = normal, 1 = show generated frames only (each held
     // over the real present after it), 2 = show real frames only (the real pair
     // every present: frame generation keeps running, nothing generated is shown).
@@ -2233,6 +2240,7 @@ public:
             *m_flat3d_eye_swap,
             *m_flat3d_vsync,
             *m_flat3d_framegen,
+            *m_flat3d_framegen_even_pacing,
             *m_flat3d_framegen_debug_show,
             *m_flat3d_framegen_debug_view,
             *m_flat3d_framegen_probe,

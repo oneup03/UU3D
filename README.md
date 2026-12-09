@@ -195,7 +195,11 @@ with AFW. It needs a working **Depth Source**; moving objects use the game's
 DLSS or velocity motion vectors when available (Alternating and Synchronized
 Sequential need an active Ghosting Fix for that), otherwise camera motion only.
 The line under the checkbox shows the rendered and generated frame rate per
-eye, or why it is off. Each eye costs about 1.5-2 ms and 150 MB at 1080p, about
+eye, or why it is off. With G-Sync / VRR, the uneven spacing of generated and
+real frames can show as brightness flicker. Turn VRR off for the game, or tick
+**Even Frame Pacing** (Native Stereo and Native Stereo Fix; real frames are
+shown a few ms later, which can lower the frame rate when the GPU is the
+limit). Each eye costs about 1.5-2 ms and 150 MB at 1080p, about
 5-6 ms and 430 MB at 4K. Keep `amd_fidelityfx_framegeneration_dx12.dll` in the
 main UU3D folder (the Modern backend looks for it there too).
 

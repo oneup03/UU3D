@@ -5981,6 +5981,16 @@ void VR::on_draw_sidebar_flat3d() {
                               "The game's own frame generation is switched off while this is on.");
         }
 
+        if (m_flat3d_framegen->value()) {
+            m_flat3d_framegen_even_pacing->draw("Even Frame Pacing");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Evens out the time between generated and real frames (fixes brightness\n"
+                                  "flicker on G-Sync / VRR displays, and judder).\n"
+                                  "Real frames are shown a few ms later; can lower the frame rate when\n"
+                                  "the GPU is the limit. Native Stereo / Native Stereo Fix only for now.");
+            }
+        }
+
         if (const auto reason = flat3d_framegen_status_reason(); !reason.empty()) {
             if (!usable || m_flat3d_framegen->value()) {
                 text_disabled_wrapped(!s_provider_present && !g_framework->is_dx11() ? kFlat3DFrameGenMissing
@@ -6010,6 +6020,9 @@ void VR::on_draw_sidebar_flat3d() {
                 }
                 if (!st.vram.empty()) {
                     details += "\n" + st.vram;
+                }
+                if (!st.pace.empty()) {
+                    details += "\n" + st.pace;
                 }
                 if (is_flat3d_framegen_native_cadence() && flat3d_framegen_native_pacing() &&
                     (m_flat3d_vsync->value() == 2 || m_flat3d_vsync->value() == 0)) {

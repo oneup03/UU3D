@@ -53,6 +53,48 @@ void WINAPI flat3d_framegen_on_barriers(ID3D12GraphicsCommandList* cmd, UINT cou
     harvest.on_barriers(cmd, count, barriers, (uint32_t)vr->get_render_frame_count());
 }
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+double flat3d_steady_seconds(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double>(t.time_since_epoch()).count();
+}
+
+// Even Frame Pacing: waits on the present thread until `deadline` (at most the
+// pacer's 10 ms cap away). A high-resolution waitable timer (created once; a
+// plain one where the OS has none) for all but the last 0.5 ms, then a short
+// spin to the deadline.
+void flat3d_hold_until(std::chrono::steady_clock::time_point deadline) {
+    using namespace std::chrono;
+    static const HANDLE s_timer = [] {
+        HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (h != nullptr) {
+            spdlog::info("[Flat3D][pace] hold timer: high resolution");
+            return h;
+        }
+        h = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+        spdlog::warn("[Flat3D][pace] hold timer: no high-resolution timer (error {}), {}", GetLastError(),
+                     h != nullptr ? "using a plain waitable timer" : "spinning only");
+        return h;
+    }();
+
+    constexpr auto kSpin = microseconds(500);
+    const auto now = steady_clock::now();
+    if (s_timer != nullptr && deadline - now > kSpin) {
+        // Relative due time, 100 ns units (negative = relative).
+        const auto sleep_for = duration_cast<duration<long long, std::ratio<1, 10000000>>>(deadline - now - kSpin);
+        LARGE_INTEGER due{};
+        due.QuadPart = -sleep_for.count();
+        if (due.QuadPart < 0 && SetWaitableTimerEx(s_timer, &due, 0, nullptr, nullptr, nullptr, 0)) {
+            WaitForSingleObject(s_timer, 20); // the hold is at most 10 ms; never more than this
+        }
+    }
+    while (steady_clock::now() < deadline) {
+        YieldProcessor();
+    }
+}
+
 // UE velocity decode -> per-object pixel motion vectors for the AFW plugin.
 // UE EncodeVelocityToTexture(): xy = V * (0.499 * 0.5) + 32767/65535, where V is
 // the NDC delta (this - prev, y up) of a moving pixel; untouched (static) pixels
@@ -1523,6 +1565,7 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         fg_in.afr = fg_afr;
         fg_in.native = fg_native;
         fg_in.cadence_on = fg_native && vr->flat3d_framegen_native_skip_wanted();
+        fg_in.even_pacing = fg_native && vr->flat3d_framegen_even_pacing();
         fg_in.nsf = fg_native && fg_nsf;
         if (fg_in.nsf) {
             // The left eye's depth: the offered copy of the first scene pass
@@ -1619,6 +1662,9 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     }
 
     if (!composited) {
+        // Even Frame Pacing: nothing is held, but the pacer sees the present
+        // (its cadence broke here).
+        m_flat3d_compositor.framegen_pacing_presented(flat3d_steady_seconds(std::chrono::steady_clock::now()), 0.0);
         return vr::VRCompositorError_None;
     }
 
@@ -1691,6 +1737,30 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         swprintf_s(stamp, L"%04u%02u%02u_%02u%02u%02u_%03u",
                    st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
         m_flat3d_compositor.save_raw_eye_dump(hook->get_command_queue(), dir.wstring(), stamp);
+    }
+
+    // Even Frame Pacing (Native cadence frame generation, option on): every
+    // command list of this present is submitted (composite, Katanga); hold the
+    // real pair's present (the present-only one right after a generated one) so
+    // it lands half a pair period after the generated pair. The hook calls the
+    // original Present after this returns. Zero (no wait) on every other path.
+    {
+        using steady = std::chrono::steady_clock;
+        const auto t0 = steady::now();
+        const double hold_s = m_flat3d_compositor.framegen_pacing_hold(flat3d_steady_seconds(t0));
+        auto t1 = t0;
+        if (hold_s > 0.0) {
+            flat3d_hold_until(t0 + std::chrono::duration_cast<steady::duration>(std::chrono::duration<double>(hold_s)));
+            t1 = steady::now();
+        }
+        const double held_s = std::chrono::duration<double>(t1 - t0).count();
+        m_flat3d_compositor.framegen_pacing_presented(flat3d_steady_seconds(t1), held_s);
+
+        // TEMPORARY (brightness flicker hunt): the burst entry of this present,
+        // timestamped where the present actually happens (after the hold).
+        if (const int n = m_flat3d_compositor.raw_burst_index_this_present(); n >= 0) {
+            spdlog::info("[Flat3D][burst] {:02}: presented, hold={:.2f}ms", n, held_s * 1000.0);
+        }
     }
 
     // Drives the one-time window activation / mouse centering; overlay
