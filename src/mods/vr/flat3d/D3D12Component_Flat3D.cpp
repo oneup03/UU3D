@@ -1750,7 +1750,7 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         }
 
         // TEMPORARY (brightness flicker hunt): the burst entry of this present,
-        // timestamped where the present actually happens (after the hold).
+        // with the deferral this present was given (0 = presented now).
         if (const int n = m_flat3d_compositor.raw_burst_index_this_present(); n >= 0) {
             spdlog::info("[Flat3D][burst] {:02}: presented, defer={:.2f}ms", n, held_s * 1000.0);
         }

@@ -1792,7 +1792,7 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
     if (out_nearest_uu != nullptr) *out_nearest_uu = -1.0f;
     if (out_ui_coverage != nullptr) *out_ui_coverage = m_coverage_ema;
 
-    // Even Frame Pacing: nothing to hold unless this composite completes as a
+    // Even Frame Pacing: nothing to defer unless this composite completes as a
     // Native frame generation present (set below).
     m_pace = {};
     m_raw_burst_this_present = -1;
@@ -3579,7 +3579,7 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                 // late(...): what made them late - the engine's next Present, a
                 // resize, a colour space change, anything else.
                 snprintf(b, sizeof(b),
-                         " pace=gen>real:%.1fms,real>gen:%.1fms,hold:%.1fms(%s)%s deferred:%u,late:%u"
+                         " pace=gen>real:%.1fms,real>gen:%.1fms,defer:%.1fms(%s)%s deferred:%u,late:%u"
                          "(present:%u,resize:%u,colorspace:%u,other:%u),backoff:%.1fms",
                          g2r, r2g, hold, mode, g, pw.deferred, pw.deferred_late, m_pace_late_by[1], m_pace_late_by[2],
                          m_pace_late_by[3], m_pace_late_by[4] + m_pace_late_by[0], m_pacer.defer_backoff() * 1000.0);
@@ -3592,7 +3592,7 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                                     : m_pace_available     ? "on"
                                                            : "not available here (see the log)";
                 snprintf(b, sizeof(b),
-                         "Frame pacing: generated to real %.1f ms, real to generated %.1f ms, hold %.1f ms (%s)", g2r,
+                         "Frame pacing: generated to real %.1f ms, real to generated %.1f ms, delay %.1f ms (%s)", g2r,
                          r2g, hold, ui_mode);
                 pace_text = b;
                 if (gpu) {
