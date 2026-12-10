@@ -459,4 +459,73 @@ private:
     double m_gpu_prev_t{0.0};
 };
 
+// Present spacing of the cadences where every engine tick draws one eye
+// (Alternating, Synchronized Sequential, also under Extreme Compatibility
+// Mode): MEASUREMENT ONLY, for the 5 s frame generation log line. Nothing is
+// paced there. The two presents of a pair are told apart by their phase
+// (Synchronized Sequential: 0 = the pair's first present, 1 = its second;
+// Alternating: 0 = the left eye's present, 1 = the right eye's). A present is
+// "shown" at the later of its Present call and its GPU completion, as in
+// FramePacer. Synchronized Sequential's Skip Tick skips the world tick on the
+// second frame of a pair, so its presents need not be evenly spaced.
+class PhaseSpacing {
+public:
+    static constexpr double kAlpha = 0.1;     // EMA weight
+    static constexpr double kGapS = 0.250;    // a longer interval is not a cadence
+    static constexpr double kLagMaxS = 0.100; // GPU done further than this from the Present call: rejected
+
+    // seq: consecutive per present (FramePacer::last_seq()); fed in present order.
+    void on_shown(uint64_t seq, int phase, double t_present, double t_gpu_done) {
+        const double raw = t_gpu_done - t_present;
+        if (phase < 0 || phase > 1 || !(raw >= -kLagMaxS && raw <= kLagMaxS)) {
+            m_have_prev = false;
+            return;
+        }
+        const double lag = (std::max)(raw, 0.0);
+        m_lag[phase] = m_lag_n[phase] != 0 ? m_lag[phase] + kAlpha * (lag - m_lag[phase]) : lag;
+        if (m_lag_n[phase] < 0xffffffffu) {
+            ++m_lag_n[phase];
+        }
+
+        const double t_shown = t_present + lag;
+        if (m_have_prev && m_prev_seq + 1 == seq && m_prev_phase != phase) {
+            const double dt = t_shown - m_prev_t;
+            if (dt > 0.0 && dt < kGapS) {
+                double& v = m_interval[m_prev_phase];
+                v = v > 0.0 ? v + kAlpha * (dt - v) : dt;
+                ++m_window_samples;
+            }
+        }
+        m_have_prev = true;
+        m_prev_seq = seq;
+        m_prev_phase = phase;
+        m_prev_t = t_shown;
+    }
+
+    void reset() { *this = {}; }
+
+    // Smoothed interval from a present of this phase to the next present
+    // (seconds, 0 = not measured).
+    double interval(int from_phase) const { return m_interval[from_phase & 1]; }
+    // GPU done after the Present call, per phase.
+    double lag(int phase) const { return m_lag[phase & 1]; }
+    bool has() const { return m_interval[0] > 0.0 && m_interval[1] > 0.0; }
+    // Intervals measured since the last call (the log shows n/a for a window without any).
+    uint32_t consume_samples() {
+        const uint32_t n = m_window_samples;
+        m_window_samples = 0;
+        return n;
+    }
+
+private:
+    double m_interval[2]{};
+    double m_lag[2]{};
+    uint32_t m_lag_n[2]{};
+    uint32_t m_window_samples{0};
+    bool m_have_prev{false};
+    uint64_t m_prev_seq{0};
+    int m_prev_phase{0};
+    double m_prev_t{0.0};
+};
+
 } // namespace vrmod::flat3d::framegen

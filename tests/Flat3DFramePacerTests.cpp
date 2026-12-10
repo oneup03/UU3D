@@ -814,6 +814,43 @@ void test_deferred_shown(Checker& c) {
     }
 }
 
+// PhaseSpacing: the measurement of the one-eye-per-tick cadences.
+void test_phase_spacing(Checker& c) {
+    using vrmod::flat3d::framegen::PhaseSpacing;
+    PhaseSpacing p{};
+    c.expect(!p.has() && p.consume_samples() == 0, "phase: nothing at first");
+    // Skip Tick shape: first -> second 22 ms, second -> first 12 ms; the GPU
+    // finishes each present 5 ms after its Present call.
+    double t = 10.0;
+    uint64_t seq = 0;
+    for (int i = 0; i < 100; ++i) {
+        p.on_shown(++seq, 0, t, t + 0.005);
+        t += 0.022;
+        p.on_shown(++seq, 1, t, t + 0.005);
+        t += 0.012;
+    }
+    c.expect(p.has() && near(p.interval(0), 0.022, 1e-6) && near(p.interval(1), 0.012, 1e-6),
+             "phase: 22 / 12 ms (" + ms(p.interval(0)) + " / " + ms(p.interval(1)) + ")");
+    c.expect(near(p.lag(0), 0.005, 1e-9) && near(p.lag(1), 0.005, 1e-9), "phase: lags 5 / 5 ms");
+    c.expect(p.consume_samples() == 199 && p.consume_samples() == 0, "phase: window samples consumed once");
+    // A missing present, the same phase twice, a gap and a bad timestamp add nothing.
+    const double i0 = p.interval(0);
+    const double i1 = p.interval(1);
+    p.on_shown(seq + 2, 0, t, t);         // seq gap
+    p.on_shown(seq + 3, 0, t + 0.01, t + 0.01); // same phase again
+    p.on_shown(seq + 4, 1, t + 1.0, t + 1.0);   // 1 s later
+    p.on_shown(seq + 5, 0, t + 1.01, t + 2.0);  // GPU "done" a second later: rejected
+    p.on_shown(seq + 6, 1, t + 1.02, t + 1.02); // nothing to pair with
+    c.expect(p.interval(0) == i0 && p.interval(1) == i1 && p.consume_samples() == 0, "phase: bad samples ignored");
+    // A present held past its GPU completion is shown at its Present call.
+    PhaseSpacing q{};
+    q.on_shown(1, 0, 1.000, 1.005);
+    q.on_shown(2, 1, 1.021, 1.013);
+    c.expect(near(q.interval(0), 0.016, 1e-9), "phase: shown = the later of Present and GPU done");
+    q.reset();
+    c.expect(!q.has() && q.interval(0) == 0.0, "phase: reset");
+}
+
 // The present sequence counts every on_present() and survives a reset.
 void test_seq(Checker& c) {
     FramePacer p{};
@@ -844,6 +881,7 @@ int test_flat3d_frame_pacer() {
     test_defer(c);
     test_defer_guard(c);
     test_deferred_shown(c);
+    test_phase_spacing(c);
     test_seq(c);
     return failures;
 }

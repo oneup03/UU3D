@@ -1859,6 +1859,12 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         pace.generating = framegen->native && framegen->cadence_on && framegen->debug_show == 0 &&
                           m_fg != nullptr && m_fg->state == FrameGen::State::GENERATING;
         pace.enabled = framegen->even_pacing;
+        // The one-eye-per-tick cadences are only measured: which present of the
+        // pair this is (Alternating: the eye drawn; Synchronized Sequential: the
+        // pair's first / second present).
+        if (!framegen->native) {
+            pace.phase = framegen->afr ? (params.afr_left_eye ? 0 : 1) : (params.afr_pair_second ? 1 : 0);
+        }
     } else {
         ID3D12Resource* const eye_targets[2]{m_eye_tex[0].Get(), m_eye_tex[1].Get()};
         eye_refresh_mask = ingest_scene(cmd, double_wide, right_eye_src, params, eye_targets,
@@ -2054,9 +2060,11 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         }
     }
 
-    // Even Frame Pacing: a Native frame generation present marks when the GPU
-    // finishes it (the last command of the list). Nothing on any other present.
-    if (framegen_ran && framegen != nullptr && framegen->native) {
+    // Frame pacing: a frame generation present marks when the GPU finishes it
+    // (the last command of the list) - the Native cadence for Even Frame
+    // Pacing, the other cadences for the spacing in the log. Nothing on a
+    // present without frame generation.
+    if (framegen_ran && framegen != nullptr) {
         pace_gpu_record(cmd, slot, framegen->queue);
     }
 
@@ -2142,6 +2150,7 @@ uint64_t Flat3DCompositorD3D12::framegen_pacing_presented(double now_s, double h
             g.t_present_s = now_s;
             g.seq = seq;
             g.deferred = deferred;
+            g.phase = m_pace.phase;
             g.fed = true;
         }
     }
@@ -2297,7 +2306,11 @@ void Flat3DCompositorD3D12::pace_gpu_harvest(uint32_t slot) {
 
     const double t_gpu_done_s =
         m_pace_cal_cpu_s + (double)(int64_t)(ticks - m_pace_cal_gpu_ticks) / (double)m_pace_ts_hz;
-    m_pacer.on_gpu_done(s.seq, s.kind, s.generating, s.t_present_s, t_gpu_done_s);
+    if (s.phase >= 0) {
+        m_phase_spacing.on_shown(s.seq, s.phase, s.t_present_s, t_gpu_done_s);
+    } else {
+        m_pacer.on_gpu_done(s.seq, s.kind, s.generating, s.t_present_s, t_gpu_done_s);
+    }
 }
 
 void Flat3DCompositorD3D12::pace_gpu_release() {
@@ -3592,6 +3605,26 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                     snprintf(b, sizeof(b), "%sDeferred presents: %u, %u of them late.", gpu ? " " : ". ", pw.deferred,
                              pw.deferred_late);
                     pace_text += b;
+                }
+            } else {
+                // Alternating / Synchronized Sequential (every tick draws one eye):
+                // the time between the two presents of a pair as the display can
+                // show them, and the GPU lag of each. Measured only; n/a for a
+                // window without samples (or without GPU timestamps).
+                const uint32_t n = m_phase_spacing.consume_samples();
+                const char* p0 = in.afr ? "left" : "first";
+                const char* p1 = in.afr ? "right" : "second";
+                char b[256];
+                if (n != 0 && m_phase_spacing.has()) {
+                    const double i0 = m_phase_spacing.interval(0) * 1000.0;
+                    const double i1 = m_phase_spacing.interval(1) * 1000.0;
+                    snprintf(b, sizeof(b), " spacing=%s>%s:%.1fms,%s>%s:%.1fms,gpu_lag:%.1f/%.1fms", p0, p1, i0, p1, p0,
+                             i1, m_phase_spacing.lag(0) * 1000.0, m_phase_spacing.lag(1) * 1000.0);
+                    pace_tag = b;
+                    snprintf(b, sizeof(b), "Frame spacing: %s to %s %.1f ms, %s to %s %.1f ms", p0, p1, i0, p1, p0, i1);
+                    pace_text = b;
+                } else {
+                    pace_tag = " spacing=n/a";
                 }
             }
         }
@@ -5085,6 +5118,7 @@ void Flat3DCompositorD3D12::reset() {
     // the pacer's state; its present sequence keeps counting.
     pace_gpu_release();
     m_pacer.reset();
+    m_phase_spacing.reset();
     m_pace = {};
     // Pair textures, FFX contexts, resolver outputs: the ring contexts above have
     // waited for their work, so this is GPU idle for everything we submitted.
