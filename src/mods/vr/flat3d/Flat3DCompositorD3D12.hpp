@@ -176,17 +176,16 @@ public:
 
     // Even Frame Pacing (framegen::FramePacer). Present thread, after
     // composite() and everything else this present submits, right before the
-    // original Present: how long to hold this present (seconds, 0 = none).
-    // Non-zero only for a Native cadence present-only present (the real pair)
-    // right after a generated one, with frame generation generating and the
-    // option on; zero on every other path (composite() not completed included).
-    // That is the inline-wait fallback; the default asks framegen_pacing_defer()
-    // instead: how long from now_s to defer this present's Present call to the
-    // hook's worker (same eligibility, no wait on this thread).
+    // original Present: how long from now_s to defer this present's Present
+    // call to the hook's worker (seconds, 0 = present now; nothing waits on
+    // this thread). Non-zero only for a Native cadence present-only present
+    // (the real pair) right after a generated one, with frame generation
+    // generating and the option on; zero on every other path (composite() not
+    // completed included).
     double framegen_pacing_defer(double now_s) const;
     // Then, once per present composite() was called for: the present happens
-    // at now_s (after the hold; deferred: the deferral's target), held_s = the
-    // hold or deferral applied. Feeds the pacer. Returns the present's sequence
+    // at now_s (a deferred one: the deferral's target), held_s = the deferral
+    // applied. Feeds the pacer. Returns the present's sequence
     // number (FramePacer::last_seq()), the id a deferred present's result
     // comes back with.
     uint64_t framegen_pacing_presented(double now_s, double held_s, bool deferred = false);
@@ -328,9 +327,8 @@ public:
     // out_NN_<stamp>.dds, seqL_NN_<stamp>.dds and seqR_NN_<stamp>.dds. Ends the dump.
     bool save_raw_eye_dump(ID3D12CommandQueue* queue, const std::wstring& dir, const std::wstring& stamp);
     // TEMPORARY: the burst entry the last composite() recorded (-1 = none). The
-    // caller logs a second [Flat3D][burst] line for it at the actual present
-    // (after the Even Frame Pacing hold), since the first one is written while
-    // the present is recorded.
+    // caller logs a second [Flat3D][burst] line for it with the Even Frame
+    // Pacing deferral this present was given.
     int raw_burst_index_this_present() const { return m_raw_burst_this_present; }
 
 private:
@@ -682,7 +680,7 @@ private:
         bool fed{false};        // framegen_pacing_presented attached the present's data below
         PresentKind kind{PresentKind::REAL};
         bool generating{false}; // m_pace.generating of that present
-        double t_present_s{0.0}; // when Present was called (after the hold)
+        double t_present_s{0.0}; // when Present was called (a deferred one: its target time)
         uint64_t seq{0};         // FramePacer::last_seq() of that present
         bool deferred{false};    // its Present was deferred: fed from m_pace_deferred, not the timestamp
         int8_t phase{-1};        // PaceInfo::phase of that present (>= 0: fed to m_phase_spacing)

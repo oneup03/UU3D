@@ -35,9 +35,10 @@ bases depending on which branch produced them.
     or its velocity buffer when available (Alternating and Synchronized
     Sequential need the Ghosting Fix active for that), otherwise from camera
     motion alone.
-  - Under *Native Stereo Fix* the game only produces motion vectors for the
-    left eye. Moving objects in the right eye use the left eye's vectors,
-    matched up through depth, so both eyes interpolate them the same way.
+  - Under *Native Stereo Fix* each eye uses the motion vectors of its own
+    scene pass. Games whose DLSS takes motion vectors at the output resolution
+    (*Star Wars Jedi: Survivor*) are handled; before, moving objects smeared
+    there.
   - One status line under the checkbox shows whether it is generating and
     the frame rate each eye is shown at, split into rendered and generated
     frames, or why it is off. Hover it for the depth source, the motion
@@ -52,13 +53,14 @@ bases depending on which branch produced them.
     real pair are handed over back to back. *Force 1/2* gives pairs at half the
     refresh rate, for frame-sequential displays.
   - *Even Frame Pacing* (under the checkbox, on by default; Native Stereo and
-    Native Stereo Fix): the generated and the real pair do not come evenly
-    spaced (about 12 and 20 ms apart at 30 rendered frames per second), which
-    a G-Sync / VRR display shows as brightness flicker and a fixed refresh
-    display as judder. This presents each real pair from a timer so it lands
-    halfway between two generated ones, without holding up the game. Real
-    frames are shown about half a frame later; no effect with Katanga. Hover
-    the status line for both intervals and the delay.
+    Native Stereo Fix): the game hands over the generated and the real pair
+    almost back to back, which a G-Sync / VRR display shows as brightness
+    flicker and which leaves the generated pair on screen only briefly. This
+    presents each real pair from a timer so it lands halfway between two
+    generated ones, without holding up the game. Real frames are shown about
+    half a frame later; no effect with Katanga. Hover the status line for both
+    intervals and the delay. Alternating and Synchronized Sequential are
+    evenly spaced on their own (the log line shows their spacing).
   - Native Stereo needs games that still present when UU3D skips a frame. If a
     game doesn't, frame generation turns itself off for the session and says
     so; use Synchronized Sequential or Alternating there.
