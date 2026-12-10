@@ -492,8 +492,12 @@ private:
         PresentKind kind{PresentKind::REAL};
         bool generating{false}; // frame generation generating on the Native cadence
         bool enabled{false};    // FrameGenInput::even_pacing
+        // Alternating / Synchronized Sequential frame generation present: which
+        // of the pair's two presents (framegen::PhaseSpacing), -1 otherwise.
+        int8_t phase{-1};
     };
     PaceInfo m_pace{};
+    framegen::PhaseSpacing m_phase_spacing{}; // measurement only (the 5 s log line)
     bool m_pace_available{true};     // the hook can defer presents (framegen_pacing_set_available)
     uint32_t m_pace_late_by[5]{};    // late deferred presents of the 5 s window by DeferredPresent::FlushBy
     int m_raw_burst_this_present{-1};
@@ -681,6 +685,7 @@ private:
         double t_present_s{0.0}; // when Present was called (after the hold)
         uint64_t seq{0};         // FramePacer::last_seq() of that present
         bool deferred{false};    // its Present was deferred: fed from m_pace_deferred, not the timestamp
+        int8_t phase{-1};        // PaceInfo::phase of that present (>= 0: fed to m_phase_spacing)
     };
     // Deferred presents' results by seq (framegen_pacing_deferred_result),
     // waiting for the ring harvest of their slot. A result not found there is
