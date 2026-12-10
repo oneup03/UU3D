@@ -55,10 +55,10 @@ bases depending on which branch produced them.
     Native Stereo Fix): the generated and the real pair do not come evenly
     spaced (about 12 and 20 ms apart at 30 rendered frames per second), which
     a G-Sync / VRR display shows as brightness flicker and a fixed refresh
-    display as judder. This holds each real pair so it lands halfway between
-    two generated ones. Real frames are shown a few ms later, and when the GPU
-    is the limit the frame rate can drop a little. Hover the status line for
-    both intervals and the hold.
+    display as judder. This presents each real pair from a timer so it lands
+    halfway between two generated ones, without holding up the game. Real
+    frames are shown about half a frame later; no effect with Katanga. Hover
+    the status line for both intervals and the delay.
   - Native Stereo needs games that still present when UU3D skips a frame. If a
     game doesn't, frame generation turns itself off for the session and says
     so; use Synchronized Sequential or Alternating there.

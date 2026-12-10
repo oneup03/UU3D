@@ -5984,9 +5984,10 @@ void VR::on_draw_sidebar_flat3d() {
             m_flat3d_framegen_even_pacing->draw("Even Frame Pacing");
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Evens out the time between generated and real frames (fixes brightness\n"
-                                  "flicker on G-Sync / VRR displays, and judder).\n"
-                                  "Real frames are shown a few ms later; can lower the frame rate when\n"
-                                  "the GPU is the limit. Native Stereo / Native Stereo Fix only for now.");
+                                  "flicker on G-Sync / VRR displays, and judder). Real frames are presented\n"
+                                  "from a timer between the game's frames, about half a frame later. No\n"
+                                  "effect with Katanga; LeiaSR weaves before the delay.\n"
+                                  "Native Stereo / Native Stereo Fix only for now.");
             }
         }
 

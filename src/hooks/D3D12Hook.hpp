@@ -20,6 +20,7 @@
 #include "utility/VtableHook.hpp"
 
 #include "DXGIVBlankGuard.hpp"
+#include "DeferredPresent.hpp"
 
 // Consumers may observe DSV creation and resource barriers without taking
 // ownership. The barrier callback runs immediately before the original barrier
@@ -244,6 +245,19 @@ public:
         return m_vblank_guard;
     }
 
+    // Even Frame Pacing, one-shot (present thread, from the on_present
+    // callback): the present in progress is made at `deadline` from
+    // DeferredPresent's worker instead of inline; `id` comes back in its
+    // Result. Refused: presented inline after waiting until the deadline
+    // (deferred_present().last_refused()).
+    void defer_next_present(std::chrono::steady_clock::time_point deadline, uint64_t id) {
+        m_defer_next_present = DeferredPresent::Request{deadline, id};
+    }
+
+    DeferredPresent& deferred_present() {
+        return m_deferred_present;
+    }
+
     void set_depth_stencil_observer(D3D12DepthStencilObserver* observer) {
         m_depth_stencil_observer.store(observer, std::memory_order_release);
     }
@@ -283,6 +297,8 @@ protected:
     std::optional<uint32_t> m_next_present_interval{};
     bool m_next_present_no_tearing{false};
     DXGIVBlankGuard m_vblank_guard{};
+    std::optional<DeferredPresent::Request> m_defer_next_present{};
+    DeferredPresent m_deferred_present{};
 
     bool m_using_proton_swapchain{ false };
     bool m_using_frame_generation_swapchain{ false };

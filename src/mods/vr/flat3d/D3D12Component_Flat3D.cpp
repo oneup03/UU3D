@@ -701,6 +701,14 @@ ID3D12Resource* D3D12Component::run_flat3d_framewarp(
 vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     auto& hook = g_framework->get_d3d12_hook();
 
+    // Even Frame Pacing: a deferred present's measurements, back from the
+    // hook's worker (kept by the compositor until its GPU ring reaches that
+    // present). A failed Present was not shown: left out (a gap).
+    if (DeferredPresent::Result r{}; hook->deferred_present().take_result(r) && SUCCEEDED(r.hr)) {
+        m_flat3d_compositor.framegen_pacing_deferred_result(r.id, r.t_present_call_s, r.t_present_return_s,
+                                                            r.t_queue_idle_s, r.flushed);
+    }
+
     // Leave the game's vsync alone (interlaced modes need tear-free scanout).
 
     auto device = hook->get_device();
@@ -1740,26 +1748,57 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     }
 
     // Even Frame Pacing (Native cadence frame generation, option on): every
-    // command list of this present is submitted (composite, Katanga); hold the
-    // real pair's present (the present-only one right after a generated one) so
-    // it lands half a pair period after the generated pair. The hook calls the
-    // original Present after this returns. Zero (no wait) on every other path.
+    // command list of this present is submitted (composite, Katanga); the real
+    // pair's present (the present-only one right after a generated one) should
+    // land half a pair period after the generated pair. Default: the hook hands
+    // this present's original Present call to its worker thread, made at the
+    // target time (defer_next_present), and returns to the engine at once. For
+    // 5 s after the hook refused that (exclusive fullscreen, ...): the inline
+    // wait here instead (the hook calls the original Present after this
+    // returns). Zero (no wait, no deferral) on every other path.
     {
         using steady = std::chrono::steady_clock;
+        const auto to_duration = [](double s) {
+            return std::chrono::duration_cast<steady::duration>(std::chrono::duration<double>(s));
+        };
+        static bool s_defer_asked = false;          // present thread only
+        static double s_defer_refused_s = -1.0e9;   // when the hook last refused a deferral
         const auto t0 = steady::now();
-        const double hold_s = m_flat3d_compositor.framegen_pacing_hold(flat3d_steady_seconds(t0));
-        auto t1 = t0;
-        if (hold_s > 0.0) {
-            flat3d_hold_until(t0 + std::chrono::duration_cast<steady::duration>(std::chrono::duration<double>(hold_s)));
-            t1 = steady::now();
+        const double t0_s = flat3d_steady_seconds(t0);
+        if (s_defer_asked && hook->deferred_present().last_refused()) {
+            s_defer_refused_s = t0_s;
         }
-        const double held_s = std::chrono::duration<double>(t1 - t0).count();
-        m_flat3d_compositor.framegen_pacing_presented(flat3d_steady_seconds(t1), held_s);
+        s_defer_asked = false;
+
+        auto t1 = t0;
+        double held_s = 0.0;
+        bool deferred = false;
+        if (t0_s - s_defer_refused_s >= 5.0) {
+            const double defer_s = m_flat3d_compositor.framegen_pacing_defer(t0_s);
+            if (defer_s > 0.0) {
+                deferred = true;
+                held_s = defer_s;
+                t1 = t0 + to_duration(defer_s);
+            }
+        } else {
+            const double hold_s = m_flat3d_compositor.framegen_pacing_hold(t0_s);
+            if (hold_s > 0.0) {
+                flat3d_hold_until(t0 + to_duration(hold_s));
+                t1 = steady::now();
+            }
+            held_s = std::chrono::duration<double>(t1 - t0).count();
+        }
+        const uint64_t seq = m_flat3d_compositor.framegen_pacing_presented(flat3d_steady_seconds(t1), held_s, deferred);
+        if (deferred) {
+            hook->defer_next_present(t1, seq);
+            s_defer_asked = true;
+        }
 
         // TEMPORARY (brightness flicker hunt): the burst entry of this present,
         // timestamped where the present actually happens (after the hold).
         if (const int n = m_flat3d_compositor.raw_burst_index_this_present(); n >= 0) {
-            spdlog::info("[Flat3D][burst] {:02}: presented, hold={:.2f}ms", n, held_s * 1000.0);
+            spdlog::info("[Flat3D][burst] {:02}: presented, {}={:.2f}ms", n, deferred ? "defer" : "hold",
+                         held_s * 1000.0);
         }
     }
 

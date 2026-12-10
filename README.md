@@ -198,8 +198,8 @@ The line under the checkbox shows the rendered and generated frame rate per
 eye, or why it is off. With G-Sync / VRR, the uneven spacing of generated and
 real frames can show as brightness flicker. Turn VRR off for the game, or tick
 **Even Frame Pacing** (Native Stereo and Native Stereo Fix; real frames are
-shown a few ms later, which can lower the frame rate when the GPU is the
-limit). Each eye costs about 1.5-2 ms and 150 MB at 1080p, about
+presented from a timer between the game's frames, about half a frame later; no
+effect with Katanga). Each eye costs about 1.5-2 ms and 150 MB at 1080p, about
 5-6 ms and 430 MB at 4K. Keep `amd_fidelityfx_framegeneration_dx12.dll` in the
 main UU3D folder (the Modern backend looks for it there too).
 

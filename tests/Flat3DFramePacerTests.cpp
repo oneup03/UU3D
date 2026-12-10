@@ -3,7 +3,8 @@
 // cadences: a steady one where the hold does not move the pair period (not GPU
 // bound), one where every held millisecond lengthens it (GPU bound), the caps,
 // every case that must not hold, and the GPU lag compensation (when the GPU
-// finishes each present, fed a few presents late by sequence number).
+// finishes each present, fed a few presents late by sequence number). Then the
+// deferred Present: defer_for() and on_deferred_shown().
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -32,10 +33,15 @@ std::string ms(double s) {
 }
 
 // Drives a pacer the way the D3D12 component does: hold_for() before each
-// present, on_present() with the time after the hold.
+// present, on_present() with the time after the hold. defer: defer_for()
+// instead (the deferred Present): the real present is made at its target from
+// another thread, so nothing waits and the next generated present does not
+// move (also when gpu_bound); it is shown at max(its call, gpu_free) and that
+// is fed by on_deferred_shown() instead of on_gpu_done().
 struct Sim {
     FramePacer p{};
     bool enabled{true};
+    bool defer{false};
     double t{100.0};      // the next generated present (s)
     double last_po{-1.0}; // the last present-only present
     // The last pair.
@@ -64,13 +70,18 @@ struct Sim {
         PresentKind kind;
         double t_present;
         double t_gpu;
+        bool deferred;
     };
     std::deque<Pending> pending{};
+    int deferred_presents{0};
 
-    // tp: the Present call (after the hold); submit: when the command list
-    // went to the GPU (before the hold).
-    void present(double tp, PresentKind kind, double held, double submit) {
+    // tp: the Present call (after the hold, or the deferral's target); submit:
+    // when the command list went to the GPU (before the hold / deferral).
+    void present(double tp, PresentKind kind, double held, double submit, bool deferred = false) {
         p.on_present(tp, kind, true, held);
+        if (deferred) {
+            ++deferred_presents;
+        }
         if (!gpu) {
             return;
         }
@@ -78,14 +89,20 @@ struct Sim {
         if (kind == PresentKind::GENERATED) {
             t_gpu = submit + lag_gen_ms / 1000.0;
             gpu_free = t_gpu;
+        } else if (deferred) {
+            t_gpu = std::max(tp, gpu_free);
         } else {
             t_gpu = std::max(submit, gpu_free) + lag_real_ms / 1000.0;
         }
-        pending.push_back({p.last_seq(), kind, tp, t_gpu});
+        pending.push_back({p.last_seq(), kind, tp, t_gpu, deferred});
         while (pending.size() > gpu_delay) {
             const auto s = pending.front();
             pending.pop_front();
-            p.on_gpu_done(s.seq, s.kind, true, s.t_present, s.t_gpu);
+            if (s.deferred) {
+                p.on_deferred_shown(s.seq, s.t_present, s.t_gpu);
+            } else {
+                p.on_gpu_done(s.seq, s.kind, true, s.t_present, s.t_gpu);
+            }
         }
     }
 
@@ -95,7 +112,8 @@ struct Sim {
     // millisecond lengthens the pair period by the same amount).
     void pair(double g2r_ms, double r2g_ms, bool gpu_bound) {
         const double tg = t;
-        if (p.hold_for(tg, PresentKind::GENERATED, true, enabled) != 0.0) {
+        if (p.hold_for(tg, PresentKind::GENERATED, true, enabled) != 0.0 ||
+            p.defer_for(tg, PresentKind::GENERATED, true, enabled) != 0.0) {
             ++generated_holds;
         }
         present(tg, PresentKind::GENERATED, 0.0, tg);
@@ -105,9 +123,10 @@ struct Sim {
 
         const double natural = tg + g2r_ms / 1000.0;
         const double period_before = p.period();
-        const double h = p.hold_for(natural, PresentKind::PRESENT_ONLY, true, enabled);
+        const double h = defer ? p.defer_for(natural, PresentKind::PRESENT_ONLY, true, enabled)
+                               : p.hold_for(natural, PresentKind::PRESENT_ONLY, true, enabled);
         const double tp = natural + h;
-        present(tp, PresentKind::PRESENT_ONLY, h, natural);
+        present(tp, PresentKind::PRESENT_ONLY, h, natural, defer && h > 0.0);
 
         hold = h;
         g2r = tp - tg;
@@ -120,7 +139,7 @@ struct Sim {
             first_held_pair = pairs;
         }
         ++pairs;
-        t = natural + r2g_ms / 1000.0 + (gpu_bound ? h : 0.0);
+        t = natural + r2g_ms / 1000.0 + (gpu_bound && !defer ? h : 0.0);
     }
 
     void run(int n, double g2r_ms, double r2g_ms, bool gpu_bound) {
@@ -562,6 +581,183 @@ void test_gpu_samples(Checker& c) {
     }
 }
 
+// defer_for(): the hold's target and eligibility, clamped to the guard before
+// the next generated present, not limited by the hold's caps, only by 50 ms.
+void test_defer(Checker& c) {
+    // The hold's target: 12 / 20 ms -> 4 ms.
+    {
+        double tg = 0.0;
+        Sim s = learned(12.0, 20.0, &tg);
+        const double d = s.p.defer_for(tg + 0.012, PresentKind::PRESENT_ONLY, true, true);
+        const double h = s.p.hold_for(tg + 0.012, PresentKind::PRESENT_ONLY, true, true);
+        c.expect(near(d, 0.004, 1e-9) && near(d, h, 1e-12), "defer: the hold's target (" + ms(d) + ")");
+    }
+
+    // Not limited by the hold's caps: a 64 ms pair, generated -> real 4 ms: 28 ms
+    // (the hold stops at 25 ms); with a +10 ms lag compensation 38 ms (under the
+    // 54.4 ms guard and the 50 ms cap).
+    {
+        double tg = 0.0;
+        Sim s = learned(4.0, 60.0, &tg);
+        const double d = s.p.defer_for(tg + 0.004, PresentKind::PRESENT_ONLY, true, true);
+        c.expect(near(d, 0.028, 1e-9), "defer: not capped at 25 ms (" + ms(d) + ")");
+        c.expect(near(s.p.hold_for(tg + 0.004, PresentKind::PRESENT_ONLY, true, true), FramePacer::kMaxHoldS, 1e-9),
+                 "defer: the hold stops at 25 ms there");
+        feed_lags(s.p, 0.012, 0.002);
+        const double dc = s.p.defer_for(tg + 0.004, PresentKind::PRESENT_ONLY, true, true);
+        c.expect(near(dc, 0.038, 1e-9), "defer: with the lag compensation (" + ms(dc) + ")");
+    }
+
+    // The guard: 16 / 16 ms (P 32 ms), a 30 ms lag difference counts as P / 2,
+    // target t_generated + 32 ms, clamped to t_generated + 0.85 P = 27.2 ms: 11.2 ms
+    // from the real present at 16 ms (the hold would wait 16 ms).
+    {
+        double tg = 0.0;
+        Sim s = learned(16.0, 16.0, &tg);
+        feed_lags(s.p, 0.032, 0.002);
+        const double d = s.p.defer_for(tg + 0.016, PresentKind::PRESENT_ONLY, true, true);
+        const double guard = (1.0 - FramePacer::kDeferGuardFrac) * s.p.period();
+        c.expect(near(d, guard - 0.016, 1e-9) && near(d, 0.0112, 1e-6), "defer: clamped to 0.85 P (" + ms(d) + ")");
+        c.expect(near(s.p.hold_for(tg + 0.016, PresentKind::PRESENT_ONLY, true, true), 0.016, 1e-9),
+                 "defer: the hold is not clamped by the guard");
+    }
+
+    // The 50 ms sanity cap: a 120 ms pair, generated -> real 2 ms: 58 ms wanted.
+    {
+        double tg = 0.0;
+        Sim s = learned(2.0, 118.0, &tg);
+        const double d = s.p.defer_for(tg + 0.002, PresentKind::PRESENT_ONLY, true, true);
+        c.expect(near(d, FramePacer::kMaxDeferS, 1e-12), "defer: 50 ms cap (" + ms(d) + ")");
+    }
+
+    // Already even: nothing.
+    {
+        double tg = 0.0;
+        Sim s = learned(16.0, 16.0, &tg);
+        c.expect(s.p.defer_for(tg + 0.016, PresentKind::PRESENT_ONLY, true, true) == 0.0, "defer: even cadence, none");
+    }
+
+    // Same eligibility as hold_for().
+    {
+        double tg = 0.0;
+        Sim s = learned(12.0, 20.0, &tg);
+        const double now = tg + 0.012;
+        c.expect(s.p.defer_for(now, PresentKind::PRESENT_ONLY, true, false) == 0.0, "defer: option off");
+        c.expect(s.p.defer_for(now, PresentKind::PRESENT_ONLY, false, true) == 0.0, "defer: not generating");
+        c.expect(s.p.defer_for(now, PresentKind::GENERATED, true, true) == 0.0, "defer: a generated present");
+        c.expect(s.p.defer_for(now, PresentKind::REAL, true, true) == 0.0, "defer: a REAL present");
+        c.expect(s.p.defer_for(tg + 0.300, PresentKind::PRESENT_ONLY, true, true) == 0.0, "defer: 300 ms late");
+        s.p.on_present(now, PresentKind::PRESENT_ONLY, true);
+        c.expect(s.p.defer_for(now + 0.001, PresentKind::PRESENT_ONLY, true, true) == 0.0,
+                 "defer: not right after a generated present");
+
+        Sim f{};
+        f.run((int)FramePacer::kStablePairs - 1, 12.0, 20.0, false);
+        f.p.on_present(f.t, PresentKind::GENERATED, true);
+        c.expect(!f.p.ready() && f.p.defer_for(f.t + 0.012, PresentKind::PRESENT_ONLY, true, true) == 0.0,
+                 "defer: fewer than 8 stable pairs");
+    }
+
+    // Replayed: nothing waits, so the pair period stays where it is even when
+    // the GPU is the limit (a hold would stretch it to 40 ms, see test_gpu_bound).
+    {
+        Sim s{};
+        s.defer = true;
+        s.run(300, 12.0, 20.0, true);
+        c.expect(near(s.hold, 0.004, 0.0002), "defer replay: 4 ms (" + ms(s.hold) + ")");
+        c.expect(near(s.p.period(), 0.032, 0.0002), "defer replay: P stays 32 ms (" + ms(s.p.period()) + ")");
+        c.expect(near(s.g2r, s.r2g, 0.0005), "defer replay: balanced (" + ms(s.g2r) + " / " + ms(s.r2g) + ")");
+        c.expect(s.generated_holds == 0 && s.deferred_presents > 0, "defer replay: only real presents deferred");
+    }
+
+    // Replayed with GPU timing: the generated pair is shown 5 ms after its
+    // Present call; the deferred real pair at its call (the GPU is free by
+    // then), measured by on_deferred_shown(): called 21 ms after the generated
+    // one, both shown 16 ms apart.
+    {
+        Sim s{};
+        s.defer = true;
+        s.gpu = true;
+        s.lag_gen_ms = 5.0;
+        s.run(300, 12.0, 20.0, false);
+        c.expect(near(s.hold, 0.009, 0.0002), "defer lag replay: 9 ms (" + ms(s.hold) + ")");
+        c.expect(near(s.g2r, 0.021, 0.0002) && near(s.r2g, 0.011, 0.0002),
+                 "defer lag replay: presents 21 / 11 ms (" + ms(s.g2r) + " / " + ms(s.r2g) + ")");
+        c.expect(near(s.p.lag_gen(), 0.005, 0.0001) && near(s.p.lag_real(), 0.0, 0.0001),
+                 "defer lag replay: lags 5 / 0 ms (" + ms(s.p.lag_gen()) + " / " + ms(s.p.lag_real()) + ")");
+        c.expect(near(s.p.gpu_gen_to_real(), 0.016, 0.0003) && near(s.p.gpu_real_to_gen(), 0.016, 0.0003),
+                 "defer lag replay: shown 16 / 16 ms (" + ms(s.p.gpu_gen_to_real()) + " / " +
+                     ms(s.p.gpu_real_to_gen()) + ")");
+    }
+
+    // Busy GPU: the generated pair is shown 15 ms after its call, so the target
+    // (31 ms after it) is past the guard: called at 0.85 P = 27.2 ms, shown
+    // 12.2 / 19.8 ms apart - as even as the guard allows.
+    {
+        Sim s{};
+        s.defer = true;
+        s.gpu = true;
+        s.lag_gen_ms = 15.0;
+        s.run(400, 12.0, 20.0, false);
+        c.expect(near(s.g2r, 0.0272, 0.0003), "defer busy GPU: called at the guard (" + ms(s.g2r) + ")");
+        c.expect(near(s.p.gpu_gen_to_real(), 0.0122, 0.0004) && near(s.p.gpu_real_to_gen(), 0.0198, 0.0004),
+                 "defer busy GPU: shown 12.2 / 19.8 ms (" + ms(s.p.gpu_gen_to_real()) + " / " +
+                     ms(s.p.gpu_real_to_gen()) + ")");
+    }
+}
+
+// on_deferred_shown(): a deferred real present's measured lag, in the same
+// "shown" intervals as on_gpu_done(); on_deferred_done(): the window counts.
+void test_deferred_shown(Checker& c) {
+    // The real lag is shown - call; the same range rule.
+    {
+        FramePacer p{};
+        p.on_deferred_shown(1, 1.000, 1.003);
+        c.expect(near(p.lag_real(), 0.003, 1e-12) && p.lag_gen() == 0.0, "deferred: real lag = shown - call");
+        p.on_deferred_shown(2, 1.000, 1.200);
+        c.expect(near(p.lag_real(), 0.003, 1e-12), "deferred: 200 ms rejected");
+    }
+
+    // generated (on_gpu_done) -> deferred real (on_deferred_shown) -> generated,
+    // in sequence order.
+    {
+        FramePacer p{};
+        p.on_gpu_done(1, PresentKind::GENERATED, true, 1.000, 1.005); // shown 1.005
+        p.on_deferred_shown(2, 1.016, 1.021);                         // shown 1.021
+        c.expect(near(p.gpu_gen_to_real(), 0.016, 1e-9) && near(p.lag_real(), 0.005, 1e-12),
+                 "deferred: generated -> deferred real (" + ms(p.gpu_gen_to_real()) + ")");
+        p.on_gpu_done(3, PresentKind::GENERATED, true, 1.032, 1.037); // shown 1.037
+        c.expect(near(p.gpu_real_to_gen(), 0.016, 1e-9),
+                 "deferred: deferred real -> generated (" + ms(p.gpu_real_to_gen()) + ")");
+        p.on_deferred_shown(5, 1.048, 1.050); // seq 4 lost
+        c.expect(near(p.gpu_gen_to_real(), 0.016, 1e-9), "deferred: not across a lost present");
+    }
+
+    // Ignored before a reset.
+    {
+        Sim s{};
+        s.run(20, 12.0, 20.0, false);
+        const uint64_t before = s.p.last_seq();
+        s.p.reset();
+        s.p.on_deferred_shown(before, 1.0, 1.004);
+        c.expect(s.p.lag_real() == 0.0, "deferred: a sample from before the reset is ignored");
+        s.p.on_present(s.t, PresentKind::GENERATED, true);
+        s.p.on_deferred_shown(s.p.last_seq(), 1.0, 1.004);
+        c.expect(near(s.p.lag_real(), 0.004, 1e-12), "deferred: a sample after the reset counts");
+    }
+
+    // The window.
+    {
+        FramePacer p{};
+        p.on_deferred_done(false);
+        p.on_deferred_done(true);
+        p.on_deferred_done(false);
+        const auto w = p.consume_window();
+        c.expect(w.deferred == 3 && w.deferred_late == 1, "deferred: window counts 3, 1 late");
+        c.expect(p.consume_window().deferred == 0, "deferred: window consumed");
+    }
+}
+
 // The present sequence counts every on_present() and survives a reset.
 void test_seq(Checker& c) {
     FramePacer p{};
@@ -589,6 +785,8 @@ int test_flat3d_frame_pacer() {
     test_period_band(c);
     test_lag_compensation(c);
     test_gpu_samples(c);
+    test_defer(c);
+    test_deferred_shown(c);
     test_seq(c);
     return failures;
 }

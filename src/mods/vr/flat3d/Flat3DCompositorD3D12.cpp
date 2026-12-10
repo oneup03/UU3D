@@ -2128,8 +2128,16 @@ double Flat3DCompositorD3D12::framegen_pacing_hold(double now_s) const {
     return m_pacer.hold_for(now_s, m_pace.kind, m_pace.generating, m_pace.enabled);
 }
 
-void Flat3DCompositorD3D12::framegen_pacing_presented(double now_s, double held_s) {
+double Flat3DCompositorD3D12::framegen_pacing_defer(double now_s) const {
+    return m_pacer.defer_for(now_s, m_pace.kind, m_pace.generating, m_pace.enabled);
+}
+
+uint64_t Flat3DCompositorD3D12::framegen_pacing_presented(double now_s, double held_s, bool deferred) {
     m_pacer.on_present(now_s, m_pace.kind, m_pace.generating, held_s);
+    const uint64_t seq = m_pacer.last_seq();
+    if (held_s > 0.0) {
+        m_pace_last_deferred = deferred;
+    }
 
     // The timestamp this present recorded (if any) learns what it was: read back
     // a few presents later, it is matched to this present by its sequence number.
@@ -2139,12 +2147,25 @@ void Flat3DCompositorD3D12::framegen_pacing_presented(double now_s, double held_
             g.kind = m_pace.kind;
             g.generating = m_pace.generating;
             g.t_present_s = now_s;
-            g.seq = m_pacer.last_seq();
+            g.seq = seq;
+            g.deferred = deferred;
             g.fed = true;
         }
     }
     m_pace_gpu_slot = -1;
     m_pace = {};
+    return seq;
+}
+
+void Flat3DCompositorD3D12::framegen_pacing_deferred_result(uint64_t seq, double t_call_s, double t_return_s,
+                                                            double t_queue_idle_s, bool flushed) {
+    m_pacer.on_deferred_done(flushed);
+    auto& d = m_pace_deferred[seq % kPaceDeferredSlots];
+    d.valid = true;
+    d.seq = seq;
+    d.t_call_s = t_call_s;
+    // The queue idle time is measured after the Present returned; never earlier.
+    d.t_shown_s = (std::max)(t_queue_idle_s, t_return_s);
 }
 
 namespace {
@@ -2243,6 +2264,21 @@ void Flat3DCompositorD3D12::pace_gpu_harvest(uint32_t slot) {
     const PaceGpuSlot s = g;
     g = {};
 
+    // A deferred present: its command list finished long before its Present
+    // was called, so its timestamp says nothing about when it was shown. Its
+    // DeferredPresent result does, fed here so the pacer still gets presents in
+    // sequence order. No result (lost): a gap in the sequence.
+    if (s.fed && s.deferred) {
+        auto& d = m_pace_deferred[s.seq % kPaceDeferredSlots];
+        if (d.valid && d.seq == s.seq) {
+            m_pacer.on_deferred_shown(s.seq, d.t_call_s, d.t_shown_s);
+        }
+        if (d.seq <= s.seq) {
+            d = {}; // used, or a stale one of an older present
+        }
+        return;
+    }
+
     if (m_pace_ts_readback == nullptr || m_pace_ts_hz == 0) {
         return;
     }
@@ -2272,6 +2308,9 @@ void Flat3DCompositorD3D12::pace_gpu_release() {
     m_pace_ts_readback.Reset();
     for (auto& g : m_pace_gpu) {
         g = {};
+    }
+    for (auto& d : m_pace_deferred) {
+        d = {};
     }
     m_pace_gpu_slot = -1;
     m_pace_ts_hz = 0;
@@ -3490,14 +3529,18 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         };
 
         // Native cadence: Even Frame Pacing - the smoothed generated -> real and
-        // real -> generated intervals of the Present calls, the average hold per
-        // real present in the window, and the option (off / on / on-waiting = not
-        // enough stable pairs yet); then the same two intervals between the times
-        // the presents can reach the display (the later of the Present call and
-        // the GPU finishing the present's command list) and the GPU lag (GPU done
-        // after the Present call) of the generated / real present ("shown=n/a"
-        // until one is measured, or without GPU timestamps). Measured with the
-        // option off too.
+        // real -> generated intervals of the Present calls, the average hold (or
+        // deferral) per real present in the window, and the option (off /
+        // on-waiting = not enough stable pairs yet / on-deferred = the Present
+        // made from the hook's worker / on-wait = the inline-wait fallback); then
+        // the same two intervals between the times the presents can reach the
+        // display (the later of the Present call and the GPU finishing the
+        // present's command list; a deferred present: its queue fence) and the
+        // GPU lag (GPU done after the Present call) of the generated / real
+        // present ("shown=n/a" until one is measured, or without GPU timestamps),
+        // and the deferred presents of the window and how many of them the
+        // engine's next Present flushed early (late). Measured with the option
+        // off too.
         std::string pace_tag{};
         std::string pace_text{};
         {
@@ -3507,24 +3550,28 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                 const double r2g = m_pacer.real_to_gen() * 1000.0;
                 const double hold = pw.avg_hold_s() * 1000.0;
                 const bool waiting = in.even_pacing && !m_pacer.ready();
-                const char* mode = !in.even_pacing ? "off" : waiting ? "on-waiting" : "on";
+                const char* mode = !in.even_pacing     ? "off"
+                                 : waiting             ? "on-waiting"
+                                 : m_pace_last_deferred ? "on-deferred"
+                                                        : "on-wait";
                 const bool gpu = m_pacer.has_gpu();
                 const double gpu_g2r = m_pacer.gpu_gen_to_real() * 1000.0;
                 const double gpu_r2g = m_pacer.gpu_real_to_gen() * 1000.0;
-                char b[320];
-                char g[128];
+                char b[384];
+                char g[160];
                 if (gpu) {
                     snprintf(g, sizeof(g), " shown=gen>real:%.1fms,real>gen:%.1fms,gpu_lag:%.1f/%.1fms", gpu_g2r,
                              gpu_r2g, m_pacer.lag_gen() * 1000.0, m_pacer.lag_real() * 1000.0);
                 } else {
                     snprintf(g, sizeof(g), " shown=n/a");
                 }
-                snprintf(b, sizeof(b), " pace=gen>real:%.1fms,real>gen:%.1fms,hold:%.1fms(%s)%s", g2r, r2g, hold, mode,
-                         g);
+                snprintf(b, sizeof(b), " pace=gen>real:%.1fms,real>gen:%.1fms,hold:%.1fms(%s)%s deferred:%u,late:%u",
+                         g2r, r2g, hold, mode, g, pw.deferred, pw.deferred_late);
                 pace_tag = b;
-                const char* ui_mode = !in.even_pacing ? "Even Frame Pacing off"
-                                    : waiting         ? "waiting for a steady cadence"
-                                                      : "on";
+                const char* ui_mode = !in.even_pacing     ? "Even Frame Pacing off"
+                                    : waiting             ? "waiting for a steady cadence"
+                                    : m_pace_last_deferred ? "on, deferred"
+                                                           : "on, waiting on the present thread";
                 snprintf(b, sizeof(b),
                          "Frame pacing: generated to real %.1f ms, real to generated %.1f ms, hold %.1f ms (%s)", g2r,
                          r2g, hold, ui_mode);
@@ -3533,6 +3580,11 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                     snprintf(b, sizeof(b),
                              ". On screen (from GPU timing): generated to real %.1f ms, real to generated %.1f ms.",
                              gpu_g2r, gpu_r2g);
+                    pace_text += b;
+                }
+                if (pw.deferred != 0) {
+                    snprintf(b, sizeof(b), "%sDeferred presents: %u, %u of them late.", gpu ? " " : ". ", pw.deferred,
+                             pw.deferred_late);
                     pace_text += b;
                 }
             }
