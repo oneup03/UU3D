@@ -1804,7 +1804,7 @@ HRESULT D3D12Hook::present_internal(IDXGISwapChain3* swap_chain, UINT sync_inter
     }
 
     // A deferred Present still pending is made first (see DeferredPresent).
-    d3d12->m_deferred_present.flush();
+    d3d12->m_deferred_present.flush(DeferredPresent::FlushBy::PRESENT);
 
     if (d3d12->m_is_phase_1 && WindowFilter::get().is_filtered(swapchain_wnd)) {
         return present_fn(swap_chain, sync_interval, flags, params);
@@ -2302,7 +2302,7 @@ thread_local int32_t g_resize_buffers_depth = 0;
 
 HRESULT WINAPI D3D12Hook::resize_buffers(IDXGISwapChain3* swap_chain, UINT buffer_count, UINT width, UINT height, DXGI_FORMAT new_format, UINT swap_chain_flags) {
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
-    g_d3d12_hook->m_deferred_present.flush(); // a pending deferred Present first
+    g_d3d12_hook->m_deferred_present.flush(DeferredPresent::FlushBy::RESIZE); // a pending deferred Present first
 
     spdlog::info("D3D12 resize buffers called");
     spdlog::info(" Parameters: buffer_count {} width {} height {} new_format {} swap_chain_flags {}", buffer_count, width, height, (uint32_t)new_format, swap_chain_flags);
@@ -2401,7 +2401,7 @@ thread_local int32_t g_resize_target_depth = 0;
 
 HRESULT WINAPI D3D12Hook::resize_target(IDXGISwapChain3* swap_chain, const DXGI_MODE_DESC* new_target_parameters) {
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
-    g_d3d12_hook->m_deferred_present.flush(); // a pending deferred Present first
+    g_d3d12_hook->m_deferred_present.flush(DeferredPresent::FlushBy::RESIZE); // a pending deferred Present first
 
     spdlog::info("D3D12 resize target called");
     spdlog::info(" Parameters: new_target_parameters {:x}", (uintptr_t)new_target_parameters);
@@ -2490,7 +2490,7 @@ HRESULT WINAPI D3D12Hook::resize_target(IDXGISwapChain3* swap_chain, const DXGI_
 
 HRESULT WINAPI D3D12Hook::set_color_space1(IDXGISwapChain3* swap_chain, DXGI_COLOR_SPACE_TYPE color_space) {
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
-    g_d3d12_hook->m_deferred_present.flush(); // a pending deferred Present first
+    g_d3d12_hook->m_deferred_present.flush(DeferredPresent::FlushBy::COLOR_SPACE); // a pending deferred Present first
 
     auto d3d12 = g_d3d12_hook;
 

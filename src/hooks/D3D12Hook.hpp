@@ -244,8 +244,7 @@ public:
     // Even Frame Pacing, one-shot (present thread, from the on_present
     // callback): the present in progress is made at `deadline` from
     // DeferredPresent's worker instead of inline; `id` comes back in its
-    // Result. Refused: presented inline after waiting until the deadline
-    // (deferred_present().last_refused()).
+    // Result. Refused: presented inline, now (deferred_present().last_refused()).
     void defer_next_present(std::chrono::steady_clock::time_point deadline, uint64_t id) {
         m_defer_next_present = DeferredPresent::Request{deadline, id};
     }

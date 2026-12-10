@@ -18,15 +18,21 @@
 //                       once and the same Present call is made later from a
 //                       worker thread (DeferredPresent). Nothing is blocked, so
 //                       the frame rate is kept. Its target is clamped to
-//                       kDeferGuardFrac * P before the next generated present
-//                       is predicted (t_generated + P): the deferred Present
-//                       must be CALLED before the engine submits its next heavy
-//                       frame, or it queues behind that frame's GPU work and is
-//                       shown a whole frame late.
+//                       a guard (kDeferGuardFrac * P, at least kDeferGuardMinS)
+//                       before the next generated present is predicted
+//                       (t_generated + P): the deferred Present must be CALLED
+//                       before the engine submits its next heavy frame, or it
+//                       queues behind that frame's GPU work and is shown a
+//                       whole frame late. Every deferral that was still late
+//                       (the engine's next Present flushed it) widens the
+//                       guard by kDeferBackoffStepS, on-time ones give it back
+//                       slowly; a late one does not reset the cadence.
 //   inline wait         hold_for(): the present thread (the engine's RHI
-//                       thread) waits before the Present. Fallback where the
-//                       hook cannot defer. It delays the engine's next frame, so
-//                       it costs frame rate when the GPU is not the limit.
+//                       thread) waits before the Present. It delays the
+//                       engine's next frame, so it costs frame rate (25% in
+//                       Jedi Survivor). NOT used by UU3D any more (where the
+//                       hook cannot defer, presents are not paced); kept as
+//                       the tested reference of the target.
 // The kMaxHoldS / kMaxHoldFrac caps apply to the wait only; a deferral has the
 // guard and the kMaxDeferS sanity cap.
 //
@@ -108,7 +114,11 @@ public:
     static constexpr double kMaxHoldFrac = 0.6;  // cap as a fraction of P
     static constexpr double kLagMaxS = 0.100;    // GPU done further than this from the Present call: rejected
     static constexpr uint32_t kLagSamples = 8;   // samples of each lag before the compensation applies
-    static constexpr double kDeferGuardFrac = 0.15; // a deferred Present is called by t_generated + 0.85 P
+    static constexpr double kDeferGuardFrac = 0.15; // a deferred Present is called by t_generated + 0.85 P ...
+    static constexpr double kDeferGuardMinS = 0.004; // ... and at least this long before t_generated + P
+    static constexpr double kDeferBackoffStepS = 0.002;  // a late deferral moves the next ones this much earlier
+    static constexpr double kDeferBackoffMaxFrac = 0.35; // at most this fraction of P in total
+    static constexpr double kDeferBackoffDecay = 0.98;   // an on-time deferral gives 2% of it back
     static constexpr double kMaxDeferS = 0.050;  // sanity cap of a deferral
 
     // Hold totals since the last consume_window() (the 5 s log line). A
@@ -145,7 +155,9 @@ public:
         if (!eligible(now, kind, generating, enabled)) {
             return 0.0;
         }
-        const double latest = m_t_gen + (1.0 - kDeferGuardFrac) * m_period;
+        const double guard = (std::max)(kDeferGuardFrac * m_period, kDeferGuardMinS) +
+                             (std::min)(m_defer_backoff, kDeferBackoffMaxFrac * m_period);
+        const double latest = m_t_gen + m_period - guard;
         const double wait = (std::min)(target(), latest) - now;
         if (!(wait >= kMinHoldS)) {
             return 0.0;
@@ -157,12 +169,20 @@ public:
     // the deferral's target). held: the hold or deferral applied before it
     // (seconds, for the window totals). Every call is a new
     // present sequence number (last_seq()), also one that ends in a reset.
-    void on_present(double now, PresentKind kind, bool generating, double held = 0.0) {
+    // planned: a deferred present, `now` is its target time, not a time that
+    // has passed. When the next present comes before it, that present flushed
+    // the deferred one (it happened then): the cadence is kept, not reset.
+    void on_present(double now, PresentKind kind, bool generating, double held = 0.0, bool planned = false) {
         ++m_seq;
         if (!generating) {
             reset();
             return;
         }
+        if (m_have_last && m_last_planned && now < m_t_last) {
+            m_t_last = now;
+            m_t_po = now;
+        }
+        m_last_planned = false;
         if (m_have_last && (now - m_t_last > kGapS || now < m_t_last)) {
             reset();
         }
@@ -198,6 +218,7 @@ public:
             ema(m_gen_to_real, now - m_t_gen);
             m_t_po = now;
             m_last = Last::PRESENT_ONLY;
+            m_last_planned = planned;
             ++m_window.eligible;
             if (held > 0.0) {
                 m_window.hold_sum_s += held;
@@ -246,8 +267,16 @@ public:
         ++m_window.deferred;
         if (late) {
             ++m_window.deferred_late;
+            // The engine's next Present came before the deadline: the next
+            // deferrals aim earlier. Given back slowly while they are on time.
+            m_defer_backoff = (std::min)(m_defer_backoff + kDeferBackoffStepS, 0.050);
+        } else {
+            m_defer_backoff *= kDeferBackoffDecay;
         }
     }
+
+    // How much earlier than the plain guard deferrals aim right now (seconds).
+    double defer_backoff() const { return m_defer_backoff; }
 
     // Forgets the cadence and the GPU measurements; the present sequence keeps
     // counting (GPU samples of the presents before this are ignored).
@@ -268,6 +297,7 @@ public:
         m_gpu_gen_to_real = 0.0;
         m_gpu_real_to_gen = 0.0;
         m_have_gpu_prev = false;
+        m_last_planned = false;
     }
 
     Window consume_window() {
@@ -412,6 +442,8 @@ private:
     double m_real_to_gen{0.0};
     Window m_window{};
 
+    bool m_last_planned{false};   // the last present fed was a deferred one (its time is a target)
+    double m_defer_backoff{0.0};  // late deferrals: aim this much earlier (kept across resets)
     uint64_t m_seq{0};            // on_present() calls, never reset
     uint64_t m_lag_valid_from{0}; // GPU samples of earlier presents are ignored
     double m_lag_gen{0.0};

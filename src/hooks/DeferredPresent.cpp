@@ -67,17 +67,6 @@ bool DeferredPresent::can_defer_params(const DXGI_PRESENT_PARAMETERS* params) {
            (params->DirtyRectsCount == 0 && params->pScrollRect == nullptr && params->pScrollOffset == nullptr);
 }
 
-void DeferredPresent::wait_until(Clock::time_point deadline) {
-    deadline = (std::min)(deadline, Clock::now() + kMaxAhead);
-    thread_local const HANDLE s_timer = create_timer();
-    if (arm_timer(s_timer, deadline)) {
-        WaitForSingleObject(s_timer, (DWORD)kMaxAhead.count());
-    }
-    while (Clock::now() < deadline) {
-        YieldProcessor();
-    }
-}
-
 bool DeferredPresent::on_worker_thread() const {
     const DWORD tid = m_worker_tid.load(std::memory_order_acquire);
     return tid != 0 && tid == GetCurrentThreadId();
@@ -87,7 +76,7 @@ void DeferredPresent::refuse(const char* reason) {
     m_last_refused = true;
     if (m_refused_logged != reason) {
         m_refused_logged = reason;
-        spdlog::warn("[Flat3D][pace] deferred Present not available: {} - holding the present thread instead", reason);
+        spdlog::warn("[Flat3D][pace] deferred Present not available: {} - frame pacing is off", reason);
     }
 }
 
@@ -120,7 +109,6 @@ bool DeferredPresent::try_submit(const Request& request, PresentFn fn, IDXGISwap
         return true;
     }
     refuse(why);
-    wait_until(request.deadline);
     return false;
 }
 
@@ -174,6 +162,7 @@ bool DeferredPresent::submit(uint64_t id, PresentFn fn, IDXGISwapChain3* swap_ch
         m_job = std::move(job);
         m_has_job = true;
         m_flush.store(false, std::memory_order_release);
+        m_flush_by.store(0, std::memory_order_release);
         m_busy.store(true, std::memory_order_release);
     }
 
@@ -181,7 +170,7 @@ bool DeferredPresent::submit(uint64_t id, PresentFn fn, IDXGISwapChain3* swap_ch
     return true;
 }
 
-void DeferredPresent::flush() {
+void DeferredPresent::flush(FlushBy by) {
     if (!m_busy.load(std::memory_order_acquire)) {
         return;
     }
@@ -194,7 +183,9 @@ void DeferredPresent::flush() {
     if (!m_busy.load(std::memory_order_acquire)) {
         return;
     }
-    m_flush.store(true, std::memory_order_release);
+    if (!m_flush.exchange(true, std::memory_order_acq_rel)) {
+        m_flush_by.store((uint8_t)by, std::memory_order_release);
+    }
     SetEvent(m_wake);
     while (!m_done_cv.wait_for(lock, seconds(1), [this] { return !m_busy.load(std::memory_order_acquire); })) {
         spdlog::warn("[Flat3D][pace] still waiting for the deferred Present to return");
@@ -292,6 +283,7 @@ bool DeferredPresent::wait_deadline(Clock::time_point deadline) {
 
 void DeferredPresent::run(Job& job) {
     const bool on_time = wait_deadline(job.deadline);
+    const FlushBy flushed_by = on_time ? FlushBy::NONE : (FlushBy)m_flush_by.load(std::memory_order_acquire);
 
     // Measurement: a fence on the queue right before the Present call.
     uint64_t fence_value = 0;
@@ -341,6 +333,7 @@ void DeferredPresent::run(Job& job) {
     r.t_present_return_s = t_return;
     r.t_queue_idle_s = fence_value != 0 ? measure_queue_idle(fence_value, t_return) : t_return;
     r.flushed = !on_time;
+    r.flushed_by = flushed_by;
     r.hr = hr;
 
     std::scoped_lock lock{m_mtx};
