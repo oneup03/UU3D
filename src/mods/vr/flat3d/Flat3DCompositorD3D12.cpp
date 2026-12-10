@@ -2113,7 +2113,7 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
         framegen::dlss_depth_pairs().trim(serial);
     }
 
-    // Submitted: the caller may now hold this present (framegen_pacing_hold).
+    // Submitted: the caller may now defer this present (framegen_pacing_defer).
     // Not after a command list that failed to close (nothing of it is shown).
     if (!ctx.last_close_failed) {
         m_pace = pace;
@@ -2124,20 +2124,13 @@ bool Flat3DCompositorD3D12::composite(ID3D12Resource* double_wide,
     return true;
 }
 
-double Flat3DCompositorD3D12::framegen_pacing_hold(double now_s) const {
-    return m_pacer.hold_for(now_s, m_pace.kind, m_pace.generating, m_pace.enabled);
-}
-
 double Flat3DCompositorD3D12::framegen_pacing_defer(double now_s) const {
     return m_pacer.defer_for(now_s, m_pace.kind, m_pace.generating, m_pace.enabled);
 }
 
 uint64_t Flat3DCompositorD3D12::framegen_pacing_presented(double now_s, double held_s, bool deferred) {
-    m_pacer.on_present(now_s, m_pace.kind, m_pace.generating, held_s);
+    m_pacer.on_present(now_s, m_pace.kind, m_pace.generating, held_s, deferred);
     const uint64_t seq = m_pacer.last_seq();
-    if (held_s > 0.0) {
-        m_pace_last_deferred = deferred;
-    }
 
     // The timestamp this present recorded (if any) learns what it was: read back
     // a few presents later, it is matched to this present by its sequence number.
@@ -2158,8 +2151,12 @@ uint64_t Flat3DCompositorD3D12::framegen_pacing_presented(double now_s, double h
 }
 
 void Flat3DCompositorD3D12::framegen_pacing_deferred_result(uint64_t seq, double t_call_s, double t_return_s,
-                                                            double t_queue_idle_s, bool flushed) {
+                                                            double t_queue_idle_s, bool flushed,
+                                                            uint8_t flushed_by) {
     m_pacer.on_deferred_done(flushed);
+    if (flushed) {
+        ++m_pace_late_by[flushed_by < 5 ? flushed_by : 4];
+    }
     auto& d = m_pace_deferred[seq % kPaceDeferredSlots];
     d.valid = true;
     d.seq = seq;
@@ -3532,7 +3529,8 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
         // real -> generated intervals of the Present calls, the average hold (or
         // deferral) per real present in the window, and the option (off /
         // on-waiting = not enough stable pairs yet / on-deferred = the Present
-        // made from the hook's worker / on-wait = the inline-wait fallback); then
+        // made from the hook's worker / on-unavailable = the hook refused, not
+        // paced); then
         // the same two intervals between the times the presents can reach the
         // display (the later of the Present call and the GPU finishing the
         // present's command list; a deferred present: its queue fence) and the
@@ -3552,12 +3550,12 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                 const bool waiting = in.even_pacing && !m_pacer.ready();
                 const char* mode = !in.even_pacing     ? "off"
                                  : waiting             ? "on-waiting"
-                                 : m_pace_last_deferred ? "on-deferred"
-                                                        : "on-wait";
+                                 : m_pace_available     ? "on-deferred"
+                                                        : "on-unavailable";
                 const bool gpu = m_pacer.has_gpu();
                 const double gpu_g2r = m_pacer.gpu_gen_to_real() * 1000.0;
                 const double gpu_r2g = m_pacer.gpu_real_to_gen() * 1000.0;
-                char b[384];
+                char b[512];
                 char g[160];
                 if (gpu) {
                     snprintf(g, sizeof(g), " shown=gen>real:%.1fms,real>gen:%.1fms,gpu_lag:%.1f/%.1fms", gpu_g2r,
@@ -3565,13 +3563,21 @@ void Flat3DCompositorD3D12::framegen_publish(const FrameGenInput& in) {
                 } else {
                     snprintf(g, sizeof(g), " shown=n/a");
                 }
-                snprintf(b, sizeof(b), " pace=gen>real:%.1fms,real>gen:%.1fms,hold:%.1fms(%s)%s deferred:%u,late:%u",
-                         g2r, r2g, hold, mode, g, pw.deferred, pw.deferred_late);
+                // late(...): what made them late - the engine's next Present, a
+                // resize, a colour space change, anything else.
+                snprintf(b, sizeof(b),
+                         " pace=gen>real:%.1fms,real>gen:%.1fms,hold:%.1fms(%s)%s deferred:%u,late:%u"
+                         "(present:%u,resize:%u,colorspace:%u,other:%u),backoff:%.1fms",
+                         g2r, r2g, hold, mode, g, pw.deferred, pw.deferred_late, m_pace_late_by[1], m_pace_late_by[2],
+                         m_pace_late_by[3], m_pace_late_by[4] + m_pace_late_by[0], m_pacer.defer_backoff() * 1000.0);
+                for (auto& n : m_pace_late_by) {
+                    n = 0;
+                }
                 pace_tag = b;
                 const char* ui_mode = !in.even_pacing     ? "Even Frame Pacing off"
                                     : waiting             ? "waiting for a steady cadence"
-                                    : m_pace_last_deferred ? "on, deferred"
-                                                           : "on, waiting on the present thread";
+                                    : m_pace_available     ? "on"
+                                                           : "not available here (see the log)";
                 snprintf(b, sizeof(b),
                          "Frame pacing: generated to real %.1f ms, real to generated %.1f ms, hold %.1f ms (%s)", g2r,
                          r2g, hold, ui_mode);

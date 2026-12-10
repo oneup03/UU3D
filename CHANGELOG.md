@@ -51,7 +51,7 @@ bases depending on which branch produced them.
     generation presents at interval 1 instead, because the generated and the
     real pair are handed over back to back. *Force 1/2* gives pairs at half the
     refresh rate, for frame-sequential displays.
-  - *Even Frame Pacing* (under the checkbox, off by default; Native Stereo and
+  - *Even Frame Pacing* (under the checkbox, on by default; Native Stereo and
     Native Stereo Fix): the generated and the real pair do not come evenly
     spaced (about 12 and 20 ms apart at 30 rendered frames per second), which
     a G-Sync / VRR display shows as brightness flicker and a fixed refresh

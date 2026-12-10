@@ -2553,10 +2553,11 @@ private:
     // complete new pair. Native Stereo (incl. the Native Stereo Fix layout),
     // Synced Sequential and Alternating/AFR; never AFW (is_flat3d_framegen_armed()).
     const ModToggle::Ptr m_flat3d_framegen{ ModToggle::create(generate_name("Flat3D_FrameGen"), false) };
-    // Even Frame Pacing (Native cadence only, off by default): the real pair's
-    // present is held so it lands half a pair period after the generated one
-    // (framegen::FramePacer; the hold sits right before the original Present).
-    const ModToggle::Ptr m_flat3d_framegen_even_pacing{ ModToggle::create(generate_name("Flat3D_FrameGenEvenPacing"), false) };
+    // Even Frame Pacing (Native cadence only, on by default): the real pair's
+    // original Present is made from the hook's worker thread so it lands half
+    // a pair period after the generated one (framegen::FramePacer,
+    // DeferredPresent); nothing waits on the present thread.
+    const ModToggle::Ptr m_flat3d_framegen_even_pacing{ ModToggle::create(generate_name("Flat3D_FrameGenEvenPacing"), true) };
     // Debug (advanced): 0 = normal, 1 = show generated frames only (each held
     // over the real present after it), 2 = show real frames only (the real pair
     // every present: frame generation keeps running, nothing generated is shown).

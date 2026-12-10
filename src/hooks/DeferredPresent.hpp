@@ -40,6 +40,9 @@ public:
     // The original Present / Present1 (Present ignores the 4th argument).
     using PresentFn = HRESULT (*)(IDXGISwapChain3*, UINT, UINT, DXGI_PRESENT_PARAMETERS*);
 
+    // What made a pending deferred Present happen before its deadline.
+    enum class FlushBy : uint8_t { NONE = 0, PRESENT, RESIZE, COLOR_SPACE, OTHER };
+
     // One-shot request from the pacer (D3D12Hook::defer_next_present).
     struct Request {
         Clock::time_point deadline{};
@@ -54,6 +57,7 @@ public:
         double t_present_return_s{0.0};
         double t_queue_idle_s{0.0}; // the fence before the call completed (= return time when not measured)
         bool flushed{false};        // presented before the deadline because the next Present (or a resize) arrived
+        FlushBy flushed_by{FlushBy::NONE}; // which of them
         HRESULT hr{S_OK};
     };
 
@@ -66,15 +70,11 @@ public:
     // only parameters without any of it can be copied and presented later.
     static bool can_defer_params(const DXGI_PRESENT_PARAMETERS* params);
 
-    // Blocks the calling thread until `deadline` (at most 100 ms away), same
-    // technique as the worker, not interruptible.
-    static void wait_until(Clock::time_point deadline);
-
     // Present thread, at the original Present call of the present in progress.
     // Hands it to the worker when everything allows it and returns true (the
-    // caller then does not present). Otherwise logs why (once per reason),
-    // waits until the deadline on this thread (the present still lands at
-    // its target) and returns false: the caller presents inline as usual.
+    // caller then does not present). Otherwise logs why (once per reason)
+    // and returns false: the caller presents inline, now, as usual (nothing
+    // waits on the present thread - that costs frame rate).
     // plain_swap_chain: not a Proton / frame generation proxy swap chain;
     // outermost: not a nested Present.
     bool try_submit(const Request& request, PresentFn fn, IDXGISwapChain3* swap_chain, UINT sync_interval,
@@ -90,7 +90,7 @@ public:
     // A job pending or running: present it NOW and block until its Present
     // call returned. One atomic load when there is none. A no-op on the worker
     // thread (its own Present re-entering the hook).
-    void flush();
+    void flush(FlushBy by = FlushBy::OTHER);
 
     bool pending() const { return m_busy.load(std::memory_order_acquire); }
     bool on_worker_thread() const;
@@ -129,6 +129,7 @@ private:
     std::atomic<DWORD> m_worker_tid{0};
     std::atomic<bool> m_busy{false};     // a job is pending or its Present call is running
     std::atomic<bool> m_flush{false};    // present the job now
+    std::atomic<uint8_t> m_flush_by{0};  // FlushBy of the flush that set it
     std::atomic<bool> m_shutdown{false};
     std::atomic<bool> m_has_result{false};
     bool m_has_job{false};               // m_mtx

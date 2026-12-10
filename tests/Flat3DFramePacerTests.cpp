@@ -706,6 +706,62 @@ void test_defer(Checker& c) {
     }
 }
 
+// The guard has a floor, a late deferral widens it and does not reset the cadence.
+void test_defer_guard(Checker& c) {
+    // A fast game: 3 / 17 ms (P 20 ms), the generated pair 12 ms late on the
+    // GPU. Target t_generated + 22 ms; 0.15 P is 3 ms, the floor is 4 ms:
+    // called at t_generated + 16 ms.
+    {
+        double tg = 0.0;
+        Sim s = learned(3.0, 17.0, &tg);
+        feed_lags(s.p, 0.012, 0.0);
+        const double d = s.p.defer_for(tg + 0.003, PresentKind::PRESENT_ONLY, true, true);
+        c.expect(near(d, 0.020 - FramePacer::kDeferGuardMinS - 0.003, 1e-6), "guard: at least 4 ms (" + ms(d) + ")");
+
+        // Late twice: 4 ms earlier. On time 200 times: nearly all of it back.
+        s.p.on_deferred_done(true);
+        s.p.on_deferred_done(true);
+        c.expect(near(s.p.defer_backoff(), 2.0 * FramePacer::kDeferBackoffStepS, 1e-12), "guard: backoff after 2 late");
+        const double d2 = s.p.defer_for(tg + 0.003, PresentKind::PRESENT_ONLY, true, true);
+        c.expect(near(d - d2, 0.004, 1e-6), "guard: 2 late deferrals aim 4 ms earlier (" + ms(d2) + ")");
+        for (int i = 0; i < 200; ++i) {
+            s.p.on_deferred_done(false);
+        }
+        c.expect(s.p.defer_backoff() < 0.0001, "guard: given back while on time (" + ms(s.p.defer_backoff()) + ")");
+
+        // Never more than 0.35 P earlier, however many are late.
+        for (int i = 0; i < 100; ++i) {
+            s.p.on_deferred_done(true);
+        }
+        const double d3 = s.p.defer_for(tg + 0.003, PresentKind::PRESENT_ONLY, true, true);
+        c.expect(near(d - d3, FramePacer::kDeferBackoffMaxFrac * s.p.period(), 1e-6),
+                 "guard: backoff capped at 0.35 P (" + ms(d3) + ")");
+        // A reset keeps the backoff (the game did not change).
+        s.p.reset();
+        c.expect(s.p.defer_backoff() > 0.0, "guard: the backoff survives a reset");
+    }
+
+    // A deferred present planned for later than the next present: that present
+    // flushed it. The cadence is kept (still ready, P unchanged).
+    {
+        double tg = 0.0;
+        Sim s = learned(12.0, 20.0, &tg);
+        const double p0 = s.p.period();
+        // The real present deferred to t_generated + 28 ms; the next generated
+        // present arrives at t_generated + 25 ms already.
+        s.p.on_present(tg + 0.028, PresentKind::PRESENT_ONLY, true, 0.016, true);
+        s.p.on_present(tg + 0.025, PresentKind::GENERATED, true);
+        c.expect(s.p.ready(), "late: the cadence is not reset");
+        c.expect(std::abs(s.p.period() - p0) < 0.002, "late: P barely moves (" + ms(s.p.period()) + ")");
+        // The same times without the planned flag are a clock going backwards: reset.
+        double tg2 = 0.0;
+        Sim s2 = learned(12.0, 20.0, &tg2);
+        s2.p.on_present(tg2 + 0.028, PresentKind::PRESENT_ONLY, true, 0.016, false);
+        s2.p.on_present(tg2 + 0.025, PresentKind::GENERATED, true);
+        c.expect(!s2.p.ready(), "late: an unplanned time going backwards still resets");
+    }
+}
+
 // on_deferred_shown(): a deferred real present's measured lag, in the same
 // "shown" intervals as on_gpu_done(); on_deferred_done(): the window counts.
 void test_deferred_shown(Checker& c) {
@@ -786,6 +842,7 @@ int test_flat3d_frame_pacer() {
     test_lag_compensation(c);
     test_gpu_samples(c);
     test_defer(c);
+    test_defer_guard(c);
     test_deferred_shown(c);
     test_seq(c);
     return failures;

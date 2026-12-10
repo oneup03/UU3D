@@ -85,8 +85,8 @@ public:
         bool native{false};
         bool cadence_on{false};
         // Even Frame Pacing (Flat3D_FrameGenEvenPacing): the Native cadence's
-        // real present is held to half a pair period after the generated one
-        // (framegen_pacing_hold). The intervals are measured either way.
+        // real present is deferred to half a pair period after the generated
+        // one (framegen_pacing_defer). The intervals are measured either way.
         bool even_pacing{false};
         // Native Stereo Fix layout: the right eye comes from the scene-capture
         // target (right_eye_src) and `depth` holds the RIGHT eye's single-width
@@ -183,7 +183,6 @@ public:
     // That is the inline-wait fallback; the default asks framegen_pacing_defer()
     // instead: how long from now_s to defer this present's Present call to the
     // hook's worker (same eligibility, no wait on this thread).
-    double framegen_pacing_hold(double now_s) const;
     double framegen_pacing_defer(double now_s) const;
     // Then, once per present composite() was called for: the present happens
     // at now_s (after the hold; deferred: the deferral's target), held_s = the
@@ -195,8 +194,12 @@ public:
     // framegen_pacing_presented returned), whenever they come back. Kept until
     // the GPU timestamp ring reaches that present, then fed to the pacer in
     // present order (FramePacer::on_deferred_shown) instead of its timestamp.
+    // flushed_by: DeferredPresent::FlushBy of a flushed (late) one.
     void framegen_pacing_deferred_result(uint64_t seq, double t_call_s, double t_return_s, double t_queue_idle_s,
-                                         bool flushed);
+                                         bool flushed, uint8_t flushed_by);
+    // The hook can defer presents right now (false for 5 s after it refused
+    // one): the status word.
+    void framegen_pacing_set_available(bool available) { m_pace_available = available; }
 
     // eye_encoding: what the engine wrote into the eyes (hdr::eye_encoding);
     // output_encoding: the backbuffer's (hdr::output_encoding). Every pass
@@ -491,7 +494,8 @@ private:
         bool enabled{false};    // FrameGenInput::even_pacing
     };
     PaceInfo m_pace{};
-    bool m_pace_last_deferred{true}; // the last paced present was deferred (else waited inline): the status word
+    bool m_pace_available{true};     // the hook can defer presents (framegen_pacing_set_available)
+    uint32_t m_pace_late_by[5]{};    // late deferred presents of the 5 s window by DeferredPresent::FlushBy
     int m_raw_burst_this_present{-1};
 
     bool m_ready{false};
