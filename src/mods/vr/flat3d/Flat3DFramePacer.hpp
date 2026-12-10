@@ -13,41 +13,27 @@
 // pulse, on a fixed refresh display it is judder. The pacer moves the real
 // pair's Present so it lands half a pair period after the generated one.
 //
-// Two ways to move it:
-//   deferred (default)  defer_for(): the present hook returns to the engine at
-//                       once and the same Present call is made later from a
-//                       worker thread (DeferredPresent). Nothing is blocked, so
-//                       the frame rate is kept. Its target is clamped to
-//                       a guard (kDeferGuardFrac * P, at least kDeferGuardMinS)
-//                       before the next generated present is predicted
-//                       (t_generated + P): the deferred Present must be CALLED
-//                       before the engine submits its next heavy frame, or it
-//                       queues behind that frame's GPU work and is shown a
-//                       whole frame late. Every deferral that was still late
-//                       (the engine's next Present flushed it) widens the
-//                       guard by kDeferBackoffStepS, on-time ones give it back
-//                       slowly; a late one does not reset the cadence.
-//   inline wait         hold_for(): the present thread (the engine's RHI
-//                       thread) waits before the Present. It delays the
-//                       engine's next frame, so it costs frame rate (25% in
-//                       Jedi Survivor). NOT used by UU3D any more (where the
-//                       hook cannot defer, presents are not paced); kept as
-//                       the tested reference of the target.
-// The kMaxHoldS / kMaxHoldFrac caps apply to the wait only; a deferral has the
-// guard and the kMaxDeferS sanity cap.
+// It is moved by deferring it: defer_for() says how long, the present hook
+// returns to the engine at once, and the same Present call is made later from
+// a worker thread (DeferredPresent). Nothing is blocked, so the engine's next
+// frame starts on time and the frame rate is kept; the pair period P is the
+// engine's own. (An inline wait on the present thread was tried first and
+// removed: it held up the engine's next frame, 25% of the frame rate in Jedi
+// Survivor.)
 //
-// Per present: defer_for() or hold_for() before the present (0 = none), then
-// on_present() with the time the present happens (after the hold, or the
-// deferral's target). The intervals are measured whenever frame generation
-// generates on the Native cadence, with the option on or off, so the log shows
-// the imbalance either way. A few presents later, on_gpu_done() with the time
-// the GPU finished that present's command list (a timestamp read back by the
-// compositor; the list is submitted before the hold), matched by the present's
-// sequence number (last_seq()). A deferred present gets on_deferred_shown()
-// instead (its command list finishes long before its Present is called): when
-// the queue had finished everything submitted before the deferred Present call
-// (a fence signalled right before it). Both feed the same "shown" intervals, in
-// sequence order.
+// Per present: defer_for() before the present (0 = present now), then
+// on_present() with the time the present happens (a deferred present: the
+// deferral's target, flagged planned). The intervals are measured whenever
+// frame generation generates on the Native cadence, with the option on or off,
+// so the log shows the imbalance either way. A few presents later,
+// on_gpu_done() with the time the GPU finished that present's command list (a
+// timestamp read back by the compositor), matched by the present's sequence
+// number (last_seq()). A deferred present gets on_deferred_shown() instead
+// (its command list finishes long before its Present is called): when the
+// queue had finished everything submitted before the deferred Present call (a
+// fence signalled right before it). Both feed the same "shown" intervals, in
+// sequence order. on_deferred_done() when the deferred Present call came back,
+// on time or late.
 //
 // Estimator:
 //   P             EMA (kAlpha) of the time between consecutive GENERATED
@@ -55,7 +41,7 @@
 //                 a sample outside [kBandLow * P, kBandHigh * P] is ignored (and
 //                 ends the run of stable pairs); kOutlierRelearn of them in a
 //                 row are a new frame rate and P starts over from the last.
-//   stable pairs  consecutive accepted samples; a hold needs kStablePairs.
+//   stable pairs  consecutive accepted samples; a deferral needs kStablePairs.
 //   reset         a gap longer than kGapS between presents, a present while
 //                 generation is not active, a REAL present (a fresh frame shown
 //                 real: the cadence broke), two GENERATED presents in a row, or
@@ -65,31 +51,32 @@
 //                 generated pair follows the scene's heavy command lists, so
 //                 the GPU finishes it (and the display flips it) several ms
 //                 after its Present call, while the real pair has almost no GPU
-//                 work and flips at once. A held present's command list was
-//                 submitted before the hold, so the GPU is usually done before
-//                 its Present call: lag 0. A difference beyond kLagMaxS either
-//                 way is rejected.
+//                 work and flips at once. A deferred real present's lag is its
+//                 fence time minus its Present call: the heavy frame's GPU work
+//                 submitted before the call is ahead of it, which the
+//                 compensation then answers by calling it earlier. A
+//                 difference beyond kLagMaxS either way is rejected.
 //   shown         Present call + lag: when a present can reach the display.
 //                 The "gpu" intervals are measured between these.
-//   hold          t_generated + P / 2 + comp - now, for a PRESENT_ONLY present
-//                 right after a GENERATED one, with comp = lag_generated -
-//                 lag_real once both have kLagSamples samples (else 0), clamped
-//                 to +/- P / 2: the real pair then FLIPS half a pair period after
-//                 the generated one, not just gets presented then. 0 below
-//                 kMinHoldS, capped at min(kMaxHoldS, kMaxHoldFrac * P).
-//   defer         the same target, clamped to t_generated + (1 - kDeferGuardFrac)
-//                 * P, minus now; 0 below kMinHoldS, at most kMaxDeferS. A
-//                 deferred real present's lag is its fence time minus its
-//                 Present call: the heavy frame's GPU work submitted before
-//                 the call is ahead of it, which the compensation then answers
-//                 by calling it earlier.
-// Feedback: when the GPU is the limit, a hold lengthens the pair period and P
-// follows it. That is not fought; the caps bound it (the hold never exceeds
-// 0.6 P nor 25 ms, so P cannot run away). The real present's lag shrinks when
-// a hold lets the GPU finish the generated pair first (the real pair's small
-// command list then runs at once), so the compensation converges on the
-// remaining difference rather than oscillating. A deferral does not lengthen
-// the pair period (the engine is not blocked).
+//   target        t_generated + P / 2 + comp, for a PRESENT_ONLY present right
+//                 after a GENERATED one, with comp = lag_generated - lag_real
+//                 once both have kLagSamples samples (else 0), clamped to
+//                 +/- P / 2: the real pair then FLIPS half a pair period after
+//                 the generated one, not just gets presented then.
+//   guard         the target is clamped to t_generated + P - guard, guard =
+//                 max(kDeferGuardFrac * P, kDeferGuardMinS) + back-off, before
+//                 the next generated present is predicted (t_generated + P):
+//                 the deferred Present must be CALLED before the engine submits
+//                 its next heavy frame, or it queues behind that frame's GPU
+//                 work and is shown a whole frame late.
+//   deferral      the clamped target minus now; 0 below kMinDeferS, at most
+//                 kMaxDeferS (a sanity cap).
+//   back-off      a deferral that was still late (the engine's next Present
+//                 arrived first and flushed it) widens the guard by
+//                 kDeferBackoffStepS, up to kDeferBackoffMaxFrac * P; on-time
+//                 ones give it back slowly (kDeferBackoffDecay). It is kept
+//                 across resets. A late deferral does not reset the cadence:
+//                 the present that flushed it gives it its time.
 
 #include <algorithm>
 #include <cstdint>
@@ -104,14 +91,12 @@ enum class PresentKind : uint8_t { REAL = 0, GENERATED, PRESENT_ONLY };
 class FramePacer {
 public:
     static constexpr double kAlpha = 0.1;        // EMA weight of P, the intervals and the GPU lags
-    static constexpr uint32_t kStablePairs = 8;  // accepted P samples in a row before any hold
+    static constexpr uint32_t kStablePairs = 8;  // accepted P samples in a row before any deferral
     static constexpr double kGapS = 0.250;       // a longer gap between presents resets
     static constexpr double kBandLow = 0.5;      // P samples outside [0.5 P, 2 P] are ignored
     static constexpr double kBandHigh = 2.0;
     static constexpr uint32_t kOutlierRelearn = 3; // out-of-band samples in a row: P starts over from the last
-    static constexpr double kMinHoldS = 0.0003;  // shorter holds are not worth a wait
-    static constexpr double kMaxHoldS = 0.025;   // absolute cap
-    static constexpr double kMaxHoldFrac = 0.6;  // cap as a fraction of P
+    static constexpr double kMinDeferS = 0.0003; // shorter deferrals are not made (present now)
     static constexpr double kLagMaxS = 0.100;    // GPU done further than this from the Present call: rejected
     static constexpr uint32_t kLagSamples = 8;   // samples of each lag before the compensation applies
     static constexpr double kDeferGuardFrac = 0.15; // a deferred Present is called by t_generated + 0.85 P ...
@@ -121,36 +106,22 @@ public:
     static constexpr double kDeferBackoffDecay = 0.98;   // an on-time deferral gives 2% of it back
     static constexpr double kMaxDeferS = 0.050;  // sanity cap of a deferral
 
-    // Hold totals since the last consume_window() (the 5 s log line). A
-    // deferral counts as a hold of its length.
+    // Deferral totals since the last consume_window() (the 5 s log line).
     struct Window {
-        double hold_sum_s{0.0};  // holds applied
+        double hold_sum_s{0.0};  // deferrals applied (seconds, from on_present's held)
         uint32_t eligible{0};    // PRESENT_ONLY presents right after a GENERATED one
-        uint32_t held{0};        // of those, presents that were held
+        uint32_t held{0};        // of those, presents that were deferred
         uint32_t deferred{0};    // deferred presents completed (on_deferred_done)
         uint32_t deferred_late{0}; // of those, presented early because the next Present arrived first
+        // Average deferral per eligible present.
         double avg_hold_s() const { return eligible != 0 ? hold_sum_s / (double)eligible : 0.0; }
     };
 
-    // How long to hold this present (seconds, 0 = present now). Pure: does not
-    // change the state. generating: frame generation is in its generating
-    // state on the Native cadence for this present. enabled: the option.
-    double hold_for(double now, PresentKind kind, bool generating, bool enabled) const {
-        if (!eligible(now, kind, generating, enabled)) {
-            return 0.0;
-        }
-        const double wait = target() - now;
-        if (!(wait >= kMinHoldS)) {
-            return 0.0;
-        }
-        const double cap = (std::min)(kMaxHoldS, kMaxHoldFrac * m_period);
-        return (std::min)(wait, cap);
-    }
-
-    // How long from now to defer this present (seconds, 0 = present now). Same
-    // eligibility and target as hold_for(), but the target is clamped to the
-    // guard before the next generated present (see the top), and only the
-    // kMaxDeferS sanity cap applies (nothing waits). Pure.
+    // How long from now to defer this present (seconds, 0 = present now): the
+    // target clamped to the guard before the next generated present (see the
+    // top), 0 below kMinDeferS, at most kMaxDeferS. Pure: does not change the
+    // state. generating: frame generation is in its generating state on the
+    // Native cadence for this present. enabled: the option.
     double defer_for(double now, PresentKind kind, bool generating, bool enabled) const {
         if (!eligible(now, kind, generating, enabled)) {
             return 0.0;
@@ -159,15 +130,15 @@ public:
                              (std::min)(m_defer_backoff, kDeferBackoffMaxFrac * m_period);
         const double latest = m_t_gen + m_period - guard;
         const double wait = (std::min)(target(), latest) - now;
-        if (!(wait >= kMinHoldS)) {
+        if (!(wait >= kMinDeferS)) {
             return 0.0;
         }
         return (std::min)(wait, kMaxDeferS);
     }
 
-    // The present happened at `now` (after the hold, if any; a deferred present:
-    // the deferral's target). held: the hold or deferral applied before it
-    // (seconds, for the window totals). Every call is a new
+    // The present happened at `now` (a deferred present: the deferral's
+    // target). held: the deferral applied to it (seconds, for the window
+    // totals; 0 = presented at once). Every call is a new
     // present sequence number (last_seq()), also one that ends in a reset.
     // planned: a deferred present, `now` is its target time, not a time that
     // has passed. When the next present comes before it, that present flushed
@@ -233,17 +204,17 @@ public:
 
     // The GPU finished the command list of present `seq` (its last_seq() right
     // after its on_present()) at t_gpu_done; t_present: when that present was
-    // called (after the hold). Fed a few presents late, in present order.
+    // called. Fed a few presents late, in present order.
     void on_gpu_done(uint64_t seq, PresentKind kind, bool generating, double t_present, double t_gpu_done) {
         if (seq < m_lag_valid_from || !generating || kind == PresentKind::REAL) {
             // From before a reset, or not the Native cadence: no interval spans it.
             m_have_gpu_prev = false;
             return;
         }
-        // The command list is submitted before the hold, so the GPU can finish a
-        // held present before its Present call (a negative difference): that
-        // present is shown at its Present call, a lag of 0. Anything further off
-        // than kLagMaxS either way is a bad timestamp or calibration.
+        // The command list is submitted before the Present call, so the GPU can
+        // finish it first (a negative difference): that present is shown at its
+        // Present call, a lag of 0. Anything further off than kLagMaxS either
+        // way is a bad timestamp or calibration.
         sample_shown(seq, kind, t_present, t_gpu_done - t_present);
     }
 
@@ -318,9 +289,9 @@ public:
     double lag_gen() const { return m_lag_gen; }
     double lag_real() const { return m_lag_real; }
     uint32_t stable_pairs() const { return m_stable; }
-    // Enough stable pairs for a hold.
+    // Enough stable pairs for a deferral.
     bool ready() const { return m_stable >= kStablePairs && m_period > 0.0; }
-    // Both lags have kLagSamples samples: the hold compensates for them.
+    // Both lags have kLagSamples samples: the target compensates for them.
     bool lag_ready() const { return m_lag_gen_n >= kLagSamples && m_lag_real_n >= kLagSamples; }
     // At least one GPU interval measured since the last reset.
     bool has_gpu() const { return m_gpu_gen_to_real > 0.0 || m_gpu_real_to_gen > 0.0; }
@@ -330,7 +301,7 @@ public:
 private:
     enum class Last : uint8_t { NONE = 0, GENERATED, PRESENT_ONLY };
 
-    // hold_for() / defer_for(): a PRESENT_ONLY present right after a GENERATED
+    // defer_for(): a PRESENT_ONLY present right after a GENERATED
     // one, generating, the option on, enough stable pairs.
     bool eligible(double now, PresentKind kind, bool generating, bool enabled) const {
         if (!enabled || !generating || kind != PresentKind::PRESENT_ONLY) {
