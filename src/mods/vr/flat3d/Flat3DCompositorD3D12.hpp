@@ -180,10 +180,23 @@ public:
     // Non-zero only for a Native cadence present-only present (the real pair)
     // right after a generated one, with frame generation generating and the
     // option on; zero on every other path (composite() not completed included).
+    // That is the inline-wait fallback; the default asks framegen_pacing_defer()
+    // instead: how long from now_s to defer this present's Present call to the
+    // hook's worker (same eligibility, no wait on this thread).
     double framegen_pacing_hold(double now_s) const;
+    double framegen_pacing_defer(double now_s) const;
     // Then, once per present composite() was called for: the present happens
-    // at now_s (after the hold), held_s = the hold applied. Feeds the pacer.
-    void framegen_pacing_presented(double now_s, double held_s);
+    // at now_s (after the hold; deferred: the deferral's target), held_s = the
+    // hold or deferral applied. Feeds the pacer. Returns the present's sequence
+    // number (FramePacer::last_seq()), the id a deferred present's result
+    // comes back with.
+    uint64_t framegen_pacing_presented(double now_s, double held_s, bool deferred = false);
+    // A deferred present's measurements (DeferredPresent::Result, id = the seq
+    // framegen_pacing_presented returned), whenever they come back. Kept until
+    // the GPU timestamp ring reaches that present, then fed to the pacer in
+    // present order (FramePacer::on_deferred_shown) instead of its timestamp.
+    void framegen_pacing_deferred_result(uint64_t seq, double t_call_s, double t_return_s, double t_queue_idle_s,
+                                         bool flushed);
 
     // eye_encoding: what the engine wrote into the eyes (hdr::eye_encoding);
     // output_encoding: the backbuffer's (hdr::output_encoding). Every pass
@@ -414,7 +427,8 @@ private:
     // before the command list of a Native frame generation present closes, a
     // timestamp into this slot (creates the query heap on first use, refreshes
     // the clock calibration). pace_gpu_harvest: after the slot's fence wait,
-    // reads it back and feeds m_pacer.on_gpu_done(). pace_gpu_release: reset().
+    // reads it back and feeds m_pacer.on_gpu_done() (a deferred present: its
+    // m_pace_deferred result to on_deferred_shown()). pace_gpu_release: reset().
     void pace_gpu_record(ID3D12GraphicsCommandList* cmd, uint32_t slot, ID3D12CommandQueue* queue);
     void pace_gpu_harvest(uint32_t slot);
     void pace_gpu_release();
@@ -477,6 +491,7 @@ private:
         bool enabled{false};    // FrameGenInput::even_pacing
     };
     PaceInfo m_pace{};
+    bool m_pace_last_deferred{true}; // the last paced present was deferred (else waited inline): the status word
     int m_raw_burst_this_present{-1};
 
     bool m_ready{false};
@@ -661,7 +676,19 @@ private:
         bool generating{false}; // m_pace.generating of that present
         double t_present_s{0.0}; // when Present was called (after the hold)
         uint64_t seq{0};         // FramePacer::last_seq() of that present
+        bool deferred{false};    // its Present was deferred: fed from m_pace_deferred, not the timestamp
     };
+    // Deferred presents' results by seq (framegen_pacing_deferred_result),
+    // waiting for the ring harvest of their slot. A result not found there is
+    // a gap in the pacer's sequence.
+    struct PaceDeferredResult {
+        bool valid{false};
+        uint64_t seq{0};
+        double t_call_s{0.0};
+        double t_shown_s{0.0};
+    };
+    static constexpr uint32_t kPaceDeferredSlots = 8;
+    PaceDeferredResult m_pace_deferred[kPaceDeferredSlots]{};
     ComPtr<ID3D12QueryHeap> m_pace_ts_heap{};      // kRing timestamps
     ComPtr<ID3D12Resource> m_pace_ts_readback{};   // kRing * 8 bytes, COPY_DEST
     PaceGpuSlot m_pace_gpu[kRing]{};

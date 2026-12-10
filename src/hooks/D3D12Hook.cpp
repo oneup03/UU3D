@@ -1685,6 +1685,7 @@ bool D3D12Hook::unhook() {
 
     spdlog::info("Unhooking D3D12");
 
+    m_deferred_present.flush();
     m_present_hook.reset();
     m_present1_hook.reset();
     release_slot_hooks();
@@ -1801,6 +1802,9 @@ HRESULT D3D12Hook::present_internal(IDXGISwapChain3* swap_chain, UINT sync_inter
     } else {
         present_fn = d3d12->m_present1_hook->get_original<Present1Fn>();
     }
+
+    // A deferred Present still pending is made first (see DeferredPresent).
+    d3d12->m_deferred_present.flush();
 
     if (d3d12->m_is_phase_1 && WindowFilter::get().is_filtered(swapchain_wnd)) {
         return present_fn(swap_chain, sync_interval, flags, params);
@@ -1948,7 +1952,16 @@ HRESULT D3D12Hook::present_internal(IDXGISwapChain3* swap_chain, UINT sync_inter
     
     bool presented = false;
 
-    if (!d3d12->m_ignore_next_present) {
+    // Even Frame Pacing: the Present handed to the deferred-present worker.
+    const bool deferred = d3d12->m_defer_next_present.has_value() && !d3d12->m_ignore_next_present &&
+        d3d12->m_deferred_present.try_submit(*d3d12->m_defer_next_present, present_fn, swap_chain, sync_interval, flags,
+            params, d3d12->m_command_queue, !d3d12->m_using_proton_swapchain && !d3d12->m_using_frame_generation_swapchain,
+            g_present_depth == 1);
+    d3d12->m_defer_next_present.reset();
+
+    if (deferred) {
+        presented = true;
+    } else if (!d3d12->m_ignore_next_present) {
         presented = true;
         result = present_fn(swap_chain, sync_interval, flags, params);
 
@@ -1972,7 +1985,7 @@ HRESULT D3D12Hook::present_internal(IDXGISwapChain3* swap_chain, UINT sync_inter
     // starts on the vblank edge. An occluded present still counts as
     // presented (DXGI_STATUS_OCCLUDED is a success code) - that is exactly the
     // case the guard exists for.
-    d3d12->m_vblank_guard.after_present(swap_chain, presented && SUCCEEDED(result));
+    d3d12->m_vblank_guard.after_present(swap_chain, presented && SUCCEEDED(result) && !deferred);
 
     d3d12->m_inside_present = false;
 
@@ -2013,6 +2026,12 @@ void renderdoc_update_active_pair_on_present(IDXGISwapChain3* swap_chain) {
 } // namespace
 
 HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, UINT sync_interval, UINT flags) {
+    // The deferred-present worker's own Present re-entering: straight through
+    // (no lock - the present thread may hold it while flushing that very call).
+    if (g_d3d12_hook->m_deferred_present.on_worker_thread()) {
+        return g_d3d12_hook->m_present_hook->get_original<decltype(&D3D12Hook::present)>()(swap_chain, sync_interval, flags);
+    }
+
     renderdoc_update_active_pair_on_present(swap_chain);
 
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
@@ -2021,6 +2040,10 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, UINT sync_interva
 }
 
 HRESULT WINAPI D3D12Hook::present1(IDXGISwapChain3* swap_chain, UINT sync_interval, UINT flags, DXGI_PRESENT_PARAMETERS* params) {
+    if (g_d3d12_hook->m_deferred_present.on_worker_thread()) { // see present()
+        return g_d3d12_hook->m_present1_hook->get_original<decltype(&D3D12Hook::present1)>()(swap_chain, sync_interval, flags, params);
+    }
+
     renderdoc_update_active_pair_on_present(swap_chain);
 
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
@@ -2279,6 +2302,7 @@ thread_local int32_t g_resize_buffers_depth = 0;
 
 HRESULT WINAPI D3D12Hook::resize_buffers(IDXGISwapChain3* swap_chain, UINT buffer_count, UINT width, UINT height, DXGI_FORMAT new_format, UINT swap_chain_flags) {
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
+    g_d3d12_hook->m_deferred_present.flush(); // a pending deferred Present first
 
     spdlog::info("D3D12 resize buffers called");
     spdlog::info(" Parameters: buffer_count {} width {} height {} new_format {} swap_chain_flags {}", buffer_count, width, height, (uint32_t)new_format, swap_chain_flags);
@@ -2377,6 +2401,7 @@ thread_local int32_t g_resize_target_depth = 0;
 
 HRESULT WINAPI D3D12Hook::resize_target(IDXGISwapChain3* swap_chain, const DXGI_MODE_DESC* new_target_parameters) {
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
+    g_d3d12_hook->m_deferred_present.flush(); // a pending deferred Present first
 
     spdlog::info("D3D12 resize target called");
     spdlog::info(" Parameters: new_target_parameters {:x}", (uintptr_t)new_target_parameters);
@@ -2465,6 +2490,7 @@ HRESULT WINAPI D3D12Hook::resize_target(IDXGISwapChain3* swap_chain, const DXGI_
 
 HRESULT WINAPI D3D12Hook::set_color_space1(IDXGISwapChain3* swap_chain, DXGI_COLOR_SPACE_TYPE color_space) {
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
+    g_d3d12_hook->m_deferred_present.flush(); // a pending deferred Present first
 
     auto d3d12 = g_d3d12_hook;
 
