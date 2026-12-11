@@ -154,6 +154,8 @@ bases depending on which branch produced them.
   screenshots get shared; the same shot as a JPG is about 0.65 MB, with no
   visible loss for parallel or cross viewing. Existing PNGs in
   `flat3d_screenshots` are left alone.
+- **UU3D logo.** The launcher (UU3DInjector) shows the UU3D logo as its
+  icon in Explorer and the taskbar and in its title bar, instead of UEVR's.
 - **Launcher: more settings show their names instead of numbers.** *VSync
   Override* lists *Force 1/2*, and *HDR Output*, *Render Resolution Stage*,
   *FoV Axis*, the crosshair activation settings, *LeiaSR Crosstalk Mode* and
