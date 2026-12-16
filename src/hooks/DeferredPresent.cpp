@@ -100,7 +100,8 @@ bool DeferredPresent::try_submit(const Request& request, PresentFn fn, IDXGISwap
         // With two buffers the engine's next frame can write the buffer that is
         // still on screen before the deferred Present is queued.
         why = "fewer than 3 back buffers";
-    } else if (!submit(request.id, fn, swap_chain, sync_interval, flags, params, request.deadline, queue)) {
+    } else if (!submit(request.id, fn, swap_chain, sync_interval, flags, params, request.deadline, queue,
+                       request.before_present)) {
         why = "worker thread could not be started";
     }
 
@@ -114,7 +115,7 @@ bool DeferredPresent::try_submit(const Request& request, PresentFn fn, IDXGISwap
 
 bool DeferredPresent::submit(uint64_t id, PresentFn fn, IDXGISwapChain3* swap_chain, UINT sync_interval, UINT flags,
                              const DXGI_PRESENT_PARAMETERS* params, Clock::time_point deadline,
-                             ID3D12CommandQueue* queue) {
+                             ID3D12CommandQueue* queue, std::function<void()> before_present) {
     if (fn == nullptr || swap_chain == nullptr || !can_defer_params(params)) {
         return false;
     }
@@ -158,6 +159,7 @@ bool DeferredPresent::submit(uint64_t id, PresentFn fn, IDXGISwapChain3* swap_ch
             job.params = *params; // no pointers in it (can_defer_params)
         }
         job.deadline = (std::min)(deadline, Clock::now() + kMaxAhead);
+        job.before_present = std::move(before_present);
 
         m_job = std::move(job);
         m_has_job = true;
@@ -284,6 +286,18 @@ bool DeferredPresent::wait_deadline(Clock::time_point deadline) {
 void DeferredPresent::run(Job& job) {
     const bool on_time = wait_deadline(job.deadline);
     const FlushBy flushed_by = on_time ? FlushBy::NONE : (FlushBy)m_flush_by.load(std::memory_order_acquire);
+
+    // What goes with this present (Katanga: the pair's publish), first: the
+    // fence below then also covers the GPU work it submits.
+    if (job.before_present) {
+        try {
+            job.before_present();
+        } catch (const std::exception& e) {
+            spdlog::error("[Flat3D][pace] deferred Present: the pre-present step threw: {}", e.what());
+        } catch (...) {
+            spdlog::error("[Flat3D][pace] deferred Present: the pre-present step threw an unknown exception");
+        }
+    }
 
     // Measurement: a fence on the queue right before the Present call.
     uint64_t fence_value = 0;

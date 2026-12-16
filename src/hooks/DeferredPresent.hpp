@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -47,6 +48,11 @@ public:
     struct Request {
         Clock::time_point deadline{};
         uint64_t id{0}; // comes back in Result::id
+        // Runs on the worker right before the deferred Present call (Katanga:
+        // the pair's publish to the shared texture, which is what the viewer
+        // shows). When the present is NOT deferred the hook runs it inline, at
+        // once - it runs exactly once either way.
+        std::function<void()> before_present{};
     };
 
     // The last completed job's measurements. Times are steady_clock seconds
@@ -85,7 +91,8 @@ public:
     // the swap chain and the queue until its Present returned, copies *params.
     // False: the worker could not be started (nothing was taken).
     bool submit(uint64_t id, PresentFn fn, IDXGISwapChain3* swap_chain, UINT sync_interval, UINT flags,
-                const DXGI_PRESENT_PARAMETERS* params, Clock::time_point deadline, ID3D12CommandQueue* queue);
+                const DXGI_PRESENT_PARAMETERS* params, Clock::time_point deadline, ID3D12CommandQueue* queue,
+                std::function<void()> before_present = {});
 
     // A job pending or running: present it NOW and block until its Present
     // call returned. One atomic load when there is none. A no-op on the worker
@@ -112,6 +119,7 @@ private:
         bool has_params{false};
         DXGI_PRESENT_PARAMETERS params{};
         Clock::time_point deadline{};
+        std::function<void()> before_present{}; // Request::before_present
     };
 
     void worker();

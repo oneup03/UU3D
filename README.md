@@ -201,7 +201,8 @@ eye, or why it is off. **Even Frame Pacing** (on by default; Native Stereo and
 Native Stereo Fix) spaces generated and real frames evenly: real frames are
 presented from a timer between the game's frames, about half a frame later.
 Without it a G-Sync / VRR display can show the uneven spacing as brightness
-flicker; it has no effect with Katanga. Each eye costs about 1.5-2 ms and 150 MB at 1080p, about
+flicker. With Katanga the pair is shared with the viewer at the same evened
+times. Each eye costs about 1.5-2 ms and 150 MB at 1080p, about
 5-6 ms and 430 MB at 4K. Keep `amd_fidelityfx_framegeneration_dx12.dll` in the
 main UU3D folder (the Modern backend looks for it there too).
 

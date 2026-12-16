@@ -5892,7 +5892,9 @@ void VR::on_draw_sidebar_flat3d() {
         } else if (mode == Flat3DOutputMode::KATANGA) {
             text_disabled_wrapped("Katanga - shares a side-by-side stereo texture with Katanga.exe / "
                                   "VRScreenCap (launch either, any order). Forces the game into a normal "
-                                  "window; the local window shows a left-eye preview.");
+                                  "window; the local window shows a left-eye preview. The shared image "
+                                  "has the per-eye resolution shown below, which follows the game's own "
+                                  "windowed resolution.");
         } else if (mode >= Flat3DOutputMode::FRAMEPACKED_720P60 && mode <= Flat3DOutputMode::FRAMEPACKED_1080P60) {
             text_disabled_wrapped("Frame-packed HDMI 1.4 - auto-applies a custom display timing via "
                                   "NVIDIA/AMD (or a CRU-preconfigured mode); reverts on mode change/exit. "
@@ -5986,8 +5988,9 @@ void VR::on_draw_sidebar_flat3d() {
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Evens out the time between generated and real frames (fixes brightness\n"
                                   "flicker on G-Sync / VRR displays, and judder). Real frames are presented\n"
-                                  "from a timer between the game's frames, about half a frame later. No\n"
-                                  "effect with Katanga; LeiaSR weaves before the delay.\n"
+                                  "from a timer between the game's frames, about half a frame later.\n"
+                                  "Katanga: the pair is shared with the viewer at that time too. LeiaSR\n"
+                                  "weaves before the delay.\n"
                                   "Native Stereo / Native Stereo Fix only for now.");
             }
         }
