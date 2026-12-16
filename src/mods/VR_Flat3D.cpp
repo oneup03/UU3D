@@ -2742,12 +2742,18 @@ void VR::update_flat3d_params() {
     uint32_t native_win_h = 0;
     bool native_packed = false;
 
-    // Katanga forces the game into a NORMAL WINDOW instead of the
-    // borderless-fullscreen hold every other mode uses: the real 3D output
-    // goes to the headset via the shared texture, so the game window is only a
-    // desktop control surface, and windowed keeps DWM composition happy for the
-    // cross-process shared surface. It releases the native-output hold too.
-    if (mode == vrmod::flat3d::Flat3DOutputMode::KATANGA) {
+    // Katanga, "Keep Game Windowed" on (the old behaviour): the game runs in a
+    // NORMAL WINDOW instead of the borderless-fullscreen hold, the native-output
+    // hold is released, and the shared texture has the window's size. Off (the
+    // default), Katanga takes the native output below like every other mode:
+    // the shared texture is then sized from the display and the in-game
+    // resolution / 3D Render Resolution exactly as elsewhere, independent of a
+    // window the desktop may have clamped, and the pointer lines up with the
+    // viewer's full-screen picture. The game window (covered by a
+    // frame-sequential viewer's topmost window, or left on the desktop next to
+    // a VR viewer) shows the left-eye preview. The hold never changes the
+    // window's z-order or activates it.
+    if (mode == vrmod::flat3d::Flat3DOutputMode::KATANGA && m_flat3d_katanga_windowed->value()) {
         // A packed-native output left behind (SbS on a 32:9 panel, then Katanga).
         m_flat3d_native_pack.store(false, std::memory_order_release);
         flat3d_clientspoof_release();
@@ -5891,10 +5897,17 @@ void VR::on_draw_sidebar_flat3d() {
                                   "(D3D11 or D3D12). Falls back to Side-by-Side otherwise.");
         } else if (mode == Flat3DOutputMode::KATANGA) {
             text_disabled_wrapped("Katanga - shares a side-by-side stereo texture with Katanga.exe / "
-                                  "VRScreenCap (launch either, any order). Forces the game into a normal "
-                                  "window; the local window shows a left-eye preview. The shared image "
-                                  "has the per-eye resolution shown below, which follows the game's own "
-                                  "windowed resolution.");
+                                  "VRScreenCap (launch either, any order). The game window shows a "
+                                  "left-eye preview; the shared image has the per-eye resolution shown "
+                                  "below.");
+            m_flat3d_katanga_windowed->draw("Keep Game Windowed");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Off: the game is held borderless at the display's resolution, like the\n"
+                                  "other output modes, so 3D Render Resolution works the same here.\n"
+                                  "On: the game stays in a normal window and the shared image has the\n"
+                                  "window's size (how Katanga output worked before). Try it if a viewer's\n"
+                                  "3D window stops showing over the game.");
+            }
         } else if (mode >= Flat3DOutputMode::FRAMEPACKED_720P60 && mode <= Flat3DOutputMode::FRAMEPACKED_1080P60) {
             text_disabled_wrapped("Frame-packed HDMI 1.4 - auto-applies a custom display timing via "
                                   "NVIDIA/AMD (or a CRU-preconfigured mode); reverts on mode change/exit. "
