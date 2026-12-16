@@ -10,6 +10,25 @@ root, Modern under `modern\`), so entries apply to both unless a heading says
 otherwise. Earlier nightlies were a single build, alternating between the two
 bases depending on which branch produced them.
 
+## Nightly 00057
+
+### Fixed
+- **Katanga with Frame Generation under Native Stereo / Native Stereo Fix: no
+  gain in smoothness.** The game hands over the generated and the real pair
+  almost back to back, and UU3D put both into Katanga's shared image at once,
+  so the real pair replaced the generated one about a millisecond later and
+  the viewer (Katanga, VRScreenCap, NV3D-Glass, WibbleWobble) hardly ever
+  showed a generated pair. With *Even Frame Pacing* on (the default), the real
+  pair is now shared half a pair interval after the generated one, without
+  holding up the game. Alternating and Synchronized Sequential were already
+  evenly spaced.
+- **VSync Override = Force 1/2 with Frame Generation under Native Stereo: the
+  frame rate dropped and motion was choppy.** Each of the two presents of a
+  frame was held for two refreshes on its own, which held up the game's next
+  frame and still left the two pairs back to back. Force 1/2 now paces the
+  generated and the real pair together, one of each per four refreshes (pairs
+  at half the refresh rate, as before), and the real pair lands in between.
+
 ## Nightly 00056
 
 ### Added

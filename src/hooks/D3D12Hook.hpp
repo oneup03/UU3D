@@ -249,8 +249,11 @@ public:
     // callback): the present in progress is made at `deadline` from
     // DeferredPresent's worker instead of inline; `id` comes back in its
     // Result. Refused: presented inline, now (deferred_present().last_refused()).
-    void defer_next_present(std::chrono::steady_clock::time_point deadline, uint64_t id) {
-        m_defer_next_present = DeferredPresent::Request{deadline, id};
+    // before_present: see DeferredPresent::Request (runs exactly once, on the
+    // worker before the deferred Present, or inline when it is not deferred).
+    void defer_next_present(std::chrono::steady_clock::time_point deadline, uint64_t id,
+                            std::function<void()> before_present = {}) {
+        m_defer_next_present = DeferredPresent::Request{deadline, id, std::move(before_present)};
     }
 
     DeferredPresent& deferred_present() {

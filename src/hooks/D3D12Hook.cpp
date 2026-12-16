@@ -2003,6 +2003,10 @@ HRESULT D3D12Hook::present_internal(IDXGISwapChain3* swap_chain, UINT sync_inter
         d3d12->m_deferred_present.try_submit(*d3d12->m_defer_next_present, present_fn, swap_chain, sync_interval, flags,
             params, d3d12->m_command_queue, !d3d12->m_using_proton_swapchain && !d3d12->m_using_frame_generation_swapchain,
             g_present_depth == 1);
+    // Not deferred after all: what was to run before the deferred Present runs now.
+    if (!deferred && d3d12->m_defer_next_present.has_value() && d3d12->m_defer_next_present->before_present) {
+        d3d12->m_defer_next_present->before_present();
+    }
     d3d12->m_defer_next_present.reset();
 
     if (deferred) {
@@ -2057,7 +2061,10 @@ HRESULT D3D12Hook::present_internal(IDXGISwapChain3* swap_chain, UINT sync_inter
     // starts on the vblank edge. An occluded present still counts as
     // presented (DXGI_STATUS_OCCLUDED is a success code) - that is exactly the
     // case the guard exists for.
-    d3d12->m_vblank_guard.after_present(swap_chain, presented && SUCCEEDED(result) && !deferred);
+    // A deferred present counts too: the caller only requests the guard for it
+    // when the guard is to pace the frame after it (Force 1/2 with Native frame
+    // generation paces the pair period at the real pair's present).
+    d3d12->m_vblank_guard.after_present(swap_chain, presented && SUCCEEDED(result));
 
     d3d12->m_inside_present = false;
 

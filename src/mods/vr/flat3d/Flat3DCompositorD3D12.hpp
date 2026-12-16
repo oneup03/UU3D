@@ -183,6 +183,11 @@ public:
     // generating and the option on; zero on every other path (composite() not
     // completed included).
     double framegen_pacing_defer(double now_s) const;
+    // What the present composite() just recorded is, for the caller's own
+    // pacing decisions (valid until framegen_pacing_presented()): the pair it
+    // shows, and whether frame generation is generating on the Native cadence.
+    PresentKind framegen_pace_kind() const { return m_pace.kind; }
+    bool framegen_pace_generating() const { return m_pace.generating; }
     // Then, once per present composite() was called for: the present happens
     // at now_s (a deferred one: the deferral's target), held_s = the deferral
     // applied. Feeds the pacer. Returns the present's sequence

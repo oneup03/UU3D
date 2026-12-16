@@ -1653,16 +1653,13 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     }
 
     // Katanga handoff via the D3D11On12 bridge. Uses the composited per-eye
-    // D3D12 textures; the local window shows a left-eye preview.
-    if (params.mode == (int32_t)flat3d::Flat3DOutputMode::KATANGA) {
-        if (m_flat3d_katanga12.ensure(device, hook->get_command_queue(),
-                                      m_flat3d_compositor.eye_width(), m_flat3d_compositor.eye_height(),
-                                      m_flat3d_compositor.eye_format())) {
-            const int l = params.eye_swap ? 1 : 0;
-            m_flat3d_katanga12.present(m_flat3d_compositor.eye_texture(l),
-                                       m_flat3d_compositor.eye_texture(1 - l));
-        }
-    }
+    // D3D12 textures; the local window shows a left-eye preview. Set up here,
+    // published in the pacing block at the end (it decides when).
+    const bool katanga_ready = params.mode == (int32_t)flat3d::Flat3DOutputMode::KATANGA &&
+                               m_flat3d_katanga12.ensure(device, hook->get_command_queue(),
+                                                         m_flat3d_compositor.eye_width(),
+                                                         m_flat3d_compositor.eye_height(),
+                                                         m_flat3d_compositor.eye_format());
 
     // 3D screenshot: once both eyes have been refreshed with the UEVR menu
     // hidden (AFR-correct), save the composited pair — game HUD, crosshair,
@@ -1710,7 +1707,7 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     }
 
     // Even Frame Pacing (Native cadence frame generation, option on): every
-    // command list of this present is submitted (composite, Katanga); the real
+    // command list of this present is submitted (composite); the real
     // pair's present (the present-only one right after a generated one) should
     // land half a pair period after the generated pair. The hook hands this
     // present's original Present call to its worker thread, made at the target
@@ -1731,6 +1728,10 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         const bool available = t0_s - s_defer_refused_s >= 5.0;
         m_flat3d_compositor.framegen_pacing_set_available(available);
 
+        // The pair this present shows (cleared by framegen_pacing_presented).
+        const auto pace_kind = m_flat3d_compositor.framegen_pace_kind();
+        const bool pace_generating = m_flat3d_compositor.framegen_pace_generating();
+
         auto t1 = t0;
         double held_s = 0.0;
         bool deferred = false;
@@ -1743,9 +1744,46 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
             }
         }
         const uint64_t seq = m_flat3d_compositor.framegen_pacing_presented(flat3d_steady_seconds(t1), held_s, deferred);
+
+        // Katanga: the viewer shows what is in the shared texture, not what the
+        // game window presents, so the PUBLISH is what has to be paced. A
+        // deferred real pair is published from the hook's worker right before
+        // its deferred Present (the eye textures rest untouched until the next
+        // present, which first completes a pending deferred one); every other
+        // pair is published now, as before. Published at once, the real pair
+        // overwrote the generated one about a millisecond after it and the
+        // viewer hardly ever showed a generated pair.
+        std::function<void()> katanga_publish{};
+        if (katanga_ready) {
+            const int l = params.eye_swap ? 1 : 0;
+            ComPtr<ID3D12Resource> left{m_flat3d_compositor.eye_texture(l)};
+            ComPtr<ID3D12Resource> right{m_flat3d_compositor.eye_texture(1 - l)};
+            if (deferred) {
+                katanga_publish = [this, left, right] { m_flat3d_katanga12.present(left.Get(), right.Get()); };
+            } else {
+                m_flat3d_katanga12.present(left.Get(), right.Get());
+            }
+        }
+
         if (deferred) {
-            hook->defer_next_present(t1, seq);
+            hook->defer_next_present(t1, seq, std::move(katanga_publish));
             s_defer_asked = true;
+        }
+
+        // Force 1/2 while Native frame generation generates: one generated and
+        // one real pair per 4 refreshes is the pair rate Force 1/2 stands for
+        // (half the refresh). The guard paces that PERIOD once, after the real
+        // pair's present (deferred or not), so the engine's next frame starts on
+        // a vblank; the generated present is not held (holding it delayed the
+        // real pair and the engine's next frame: the frame rate dropped and the
+        // two pairs still came out back to back). Replaces the interval-2
+        // request made for this present above.
+        if (params.vsync_override == 3 && pace_generating) {
+            if (pace_kind == flat3d::framegen::PresentKind::PRESENT_ONLY) {
+                hook->set_next_present_vblank_guard(4, params.refresh_period_ms);
+            } else if (pace_kind == flat3d::framegen::PresentKind::GENERATED) {
+                hook->set_next_present_vblank_guard(0, params.refresh_period_ms);
+            }
         }
 
         // TEMPORARY (brightness flicker hunt): the burst entry of this present,
