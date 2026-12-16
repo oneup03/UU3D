@@ -33,7 +33,7 @@ enum class Flat3DOutputMode : int32_t {
     FRAMEPACKED_1080P60, // HDMI 1.4 TaB + blank gap (45 rows)
     DUAL_DISPLAY,        // horizontal split spanning two monitors (left=L, right=R)
     DUAL_DISPLAY_FLIP,   // as DUAL_DISPLAY but the left image is vertically flipped
-    KATANGA,             // shares a SbS texture with Katanga.exe/VRScreenCap; forces windowed; left-eye preview
+    KATANGA,             // shares a SbS texture with Katanga.exe/VRScreenCap; left-eye preview (windowed: an option)
     // Anaglyph family grouped at the bottom of the list.
     ANAGLYPH_RC,
     ANAGLYPH_RC_DUBOIS,
@@ -1031,8 +1031,7 @@ float4 Repack(float2 uv, float2 pixel) {
     }
 
     // Katanga: the stereo pair goes out via the shared texture; the local
-    // window is a normal desktop preview showing the LEFT eye only (mono,
-    // eye_swap-aware).
+    // window is a preview showing the LEFT eye only (mono, eye_swap-aware).
     if (m == kKatanga) {
         return SampleEye(0, uv.x, uv.y);
     }

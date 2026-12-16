@@ -2639,6 +2639,11 @@ private:
     // kick) — with this on, the game's SetWindowPos/MoveWindow calls against
     // that window are rewritten to the held rect instead of obeyed.
     const ModToggle::Ptr m_flat3d_window_hold{ ModToggle::create(generate_name("Flat3D_WindowHold"), true) };
+    // Katanga output: off (default) = the game is held borderless at the
+    // display's native size like every other output mode, so the 3D render
+    // resolution and its percentage modes mean the same there; on = the old
+    // behaviour, a normal desktop window whose size is the render resolution.
+    const ModToggle::Ptr m_flat3d_katanga_windowed{ ModToggle::create(generate_name("Flat3D_KatangaWindowed"), false) };
     // Native output imposes native + WindowedFullscreen through GameUserSettings;
     // games that save that (HB2, at exit) boot borderless at native next time. With
     // this on, a save of our imposed state writes the user's own resolution/mode.
@@ -2987,6 +2992,7 @@ public:
             *m_flat3d_force_sdr,
             *m_flat3d_hdr_use_windows_calibration,
             *m_flat3d_window_hold,
+            *m_flat3d_katanga_windowed,
             *m_flat3d_keep_saved_video_settings,
             *m_flat3d_fov_multiplier,
             *m_flat3d_fov_axis,

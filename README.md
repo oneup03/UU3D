@@ -159,8 +159,11 @@ Pick how the stereo pair is packed into the screen image:
   mirror-style rigs).
 - **Katanga (shared texture)** — publishes the pair as a shared texture for
   VR and Frame Sequential viewers (Katanga.exe / VRScreenCap / NV3D-Glass /
-  WibbleWobbleInjector); launch any app in any order. Forces
-  the game into a normal window and shows a flat left-eye preview locally.
+  WibbleWobbleInjector); launch any app in any order. The game window shows a
+  flat left-eye preview. The shared image is sized like every other mode's
+  (the display's resolution, the in-game resolution and *3D Render
+  Resolution*); **Keep Game Windowed** under the mode puts the game back in a
+  normal window, whose size the shared image then takes.
 - **Anaglyph** (Red/Cyan, Green/Magenta, Blue/Amber, plus Dubois / Deghosted /
   Compromise variants) — for colored 3D glasses on any ordinary screen.
 

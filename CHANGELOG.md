@@ -12,6 +12,19 @@ bases depending on which branch produced them.
 
 ## Nightly 00057
 
+### Changed
+- **Katanga output no longer forces the game into a normal window.** The game
+  is held borderless at the display's resolution like every other output
+  mode, and the image shared with the viewer is sized the same way: from the
+  display, the in-game resolution and *3D Render Resolution* (all three
+  *Applied To* choices). Before, the shared image took the size of the game's
+  window, which the desktop often clamps below the display's resolution, so
+  the picture came out softer than in Side-by-Side, and a percentage meant a
+  percentage of the window. The pointer now also lines up with a full-screen
+  viewer's picture. **Keep Game Windowed**, under the output mode, restores
+  the old behaviour; try it if a viewer's 3D window stops showing over the
+  game.
+
 ### Fixed
 - **Katanga with Frame Generation under Native Stereo / Native Stereo Fix: no
   gain in smoothness.** The game hands over the generated and the real pair
