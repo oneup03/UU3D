@@ -1392,8 +1392,7 @@ bool flat3d_find_gameusersettings(sdk::UObject*& settings_out, sdk::UClass*& cla
     return true;
 }
 
-bool apply_gameusersettings_resolution(uint32_t w, uint32_t h, bool full_apply, uint8_t window_mode = 1,
-                                       bool guard_saves = true) {
+bool apply_gameusersettings_resolution(uint32_t w, uint32_t h, bool full_apply, uint8_t window_mode = 1) {
     const auto c = sdk::find_uobject<sdk::UClass>(L"Class /Script/Engine.GameUserSettings");
     if (c == nullptr) {
         return false;
@@ -1457,11 +1456,8 @@ bool apply_gameusersettings_resolution(uint32_t w, uint32_t h, bool full_apply, 
                  orig.x, orig.y, flat3d_window_mode_name(orig_mode));
 
     // Saved-settings guard: what the object holds NOW is the user's own choice,
-    // the values a later save of our imposed state is rewritten to. (Katanga
-    // passes guard_saves=false: it wants the game genuinely windowed.)
-    if (guard_saves) {
-        flat3d_settings_guard_arm(settings, settings_class, w, h, window_mode);
-    }
+    // the values a later save of our imposed state is rewritten to.
+    flat3d_settings_guard_arm(settings, settings_class, w, h, window_mode);
 
     struct {
         int32_t x;
@@ -1492,18 +1488,17 @@ bool apply_gameusersettings_resolution(uint32_t w, uint32_t h, bool full_apply, 
     // menu resolution change reaches us as a ResizeBuffers and the nudge
     // re-imposes in one round; the window itself never moves (size, styles and
     // maximize are all held), so the game's windowed re-apply reflex has
-    // nothing to react to. Katanga keeps the game genuinely windowed and skips
-    // the mode restore.
+    // nothing to react to.
     if (get_res_fn != nullptr && orig.x > 0 && orig.y > 0) {
         settings->process_event(set_res_fn, &orig);
     }
 
-    if (guard_saves && set_mode_fn != nullptr && orig_mode != window_mode) {
+    if (set_mode_fn != nullptr && orig_mode != window_mode) {
         flat3d_gus_set_mode(settings, set_mode_fn, orig_mode);
     }
 
     spdlog::info("[Flat3D] GameUserSettings: applied; the game's stored setting is back to {}x{} {}",
-                 orig.x, orig.y, flat3d_window_mode_name(guard_saves ? orig_mode : window_mode));
+                 orig.x, orig.y, flat3d_window_mode_name(orig_mode));
 
     return true;
 }
