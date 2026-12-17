@@ -23,6 +23,50 @@
 namespace safetyhook {
 namespace {
 std::atomic<ProtectionOverride> g_protection_override{nullptr};
+
+// trap_threads() calls that have pages switched to non-executable right now.
+std::atomic<int> g_active_traps{0};
+
+struct ActiveTrap {
+    ActiveTrap() { g_active_traps.fetch_add(1, std::memory_order_acq_rel); }
+    ~ActiveTrap() { g_active_traps.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
+bool is_execute_fault(const EXCEPTION_RECORD* record) {
+    return record->NumberParameters >= 2 && record->ExceptionInformation[0] == 8;
+}
+
+enum class ExecuteState {
+    ALREADY, // executable: the fault came from a trap that has just ended, a retry succeeds
+    REPAIRED, // was not executable, is now
+    FAILED,
+};
+
+// No hook is being written, and an instruction fetch faulted on a page this
+// library trapped earlier. If the page is not executable, its protection was
+// left that way (two writers at once, or another copy of this library in a
+// plugin): give the execute right back.
+ExecuteState restore_execute(uint8_t* address) {
+    MEMORY_BASIC_INFORMATION mbi{};
+
+    if (VirtualQuery(address, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+        return ExecuteState::FAILED;
+    }
+
+    if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+        return ExecuteState::FAILED;
+    }
+
+    if ((mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0) {
+        return ExecuteState::ALREADY;
+    }
+
+    // Code of a module goes back to read + execute; our own trampoline memory
+    // stays writable as it was allocated.
+    const DWORD wanted = mbi.Type == MEM_IMAGE ? PAGE_EXECUTE_READ : PAGE_EXECUTE_READWRITE;
+    DWORD old{};
+    return VirtualProtect(mbi.BaseAddress, 1, wanted, &old) != FALSE ? ExecuteState::REPAIRED : ExecuteState::FAILED;
+}
 }
 
 void set_protection_override(ProtectionOverride callback) {
@@ -234,6 +278,15 @@ public:
     }
 
     void add_trap(uint8_t* from, uint8_t* to, size_t len) {
+        // UEVR patch: `to` holds live code from now on. An older trap that
+        // still moves threads AWAY from those bytes belongs to a hook that is
+        // gone (its trampoline address was reused) or to this hook's previous
+        // state; it would send a thread entering the new code into the old
+        // hook's target.
+        std::erase_if(m_traps, [from, to, len](const auto& entry) {
+            return entry.first != from && entry.second.from < to + len && entry.second.from + entry.second.len > to;
+        });
+
         m_traps.insert_or_assign(from, TrapInfo{.from_page_start = align_down(from, 0x1000),
                                            .from_page_end = align_up(from + len, 0x1000),
                                            .from = from,
@@ -277,12 +330,34 @@ private:
         auto* faulting_address = reinterpret_cast<uint8_t*>(exp->ExceptionRecord->ExceptionInformation[1]);
         auto* trap = instance->find_trap(faulting_address);
 
-        if (trap == nullptr) {
-            if (instance->find_trap_page(faulting_address) != nullptr) {
-                return EXCEPTION_CONTINUE_EXECUTION;
-            } else {
+        if (trap == nullptr && instance->find_trap_page(faulting_address) == nullptr) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
+        // UEVR patch: "retry" is only the answer while a hook is being written.
+        // Traps are never forgotten, so a fault on a known page that no retry
+        // can cure was retried forever: a frozen thread instead of a crash.
+        // With nothing being written, the one fault this handler can still cure
+        // is an instruction fetch from a page that lost its execute right.
+        if (g_active_traps.load(std::memory_order_acquire) <= 0) {
+            if (!is_execute_fault(exp->ExceptionRecord)) {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
+
+            switch (restore_execute(faulting_address)) {
+            case ExecuteState::FAILED:
+                return EXCEPTION_CONTINUE_SEARCH;
+            case ExecuteState::REPAIRED:
+                // The thread was not caught by a trap, so it is not moved:
+                // the instruction it wanted is the right one.
+                return EXCEPTION_CONTINUE_EXECUTION;
+            case ExecuteState::ALREADY:
+                break;
+            }
+        }
+
+        if (trap == nullptr) {
+            return EXCEPTION_CONTINUE_EXECUTION;
         }
 
         auto* ctx = exp->ContextRecord;
@@ -303,6 +378,10 @@ void find_me() {
 }
 
 void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn) {
+    // UEVR patch: the protection changes below are saved and restored, so no
+    // other protection sequence may run in between (see protection_mutex()).
+    std::scoped_lock protection_lock{protection_mutex()};
+
     MEMORY_BASIC_INFORMATION find_me_mbi{};
     MEMORY_BASIC_INFORMATION from_mbi{};
     MEMORY_BASIC_INFORMATION to_mbi{};
@@ -356,6 +435,7 @@ void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<vo
                 TrapManager::instance->restore_trap(from, saved_trap);
             }
         };
+        ActiveTrap active_trap{};
         if (!protection_override(from, len, new_protect, &from_protect)) {
             restore_registration();
             return;
@@ -378,6 +458,7 @@ void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<vo
     DWORD from_protect;
     DWORD to_protect;
 
+    ActiveTrap active_trap{};
     VirtualProtect(from, len, new_protect, &from_protect);
     VirtualProtect(to, len, new_protect, &to_protect);
 
