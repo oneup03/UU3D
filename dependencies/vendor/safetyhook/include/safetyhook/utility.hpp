@@ -39,6 +39,8 @@ private:
     UnprotectMemory(uint8_t* address, size_t size, uint32_t original_protection)
         : m_address{address}, m_size{size}, m_original_protection{original_protection} {}
 
+    void release();
+
     uint8_t* m_address{};
     size_t m_size{};
     uint32_t m_original_protection{};

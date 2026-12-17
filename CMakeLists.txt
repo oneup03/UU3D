@@ -1116,6 +1116,48 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 	unset(CMKR_SOURCES)
 endif()
 
+# Target safetyhook-concurrent-install-tests
+if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
+	set(CMKR_TARGET safetyhook-concurrent-install-tests)
+	set(safetyhook-concurrent-install-tests_SOURCES "")
+
+	list(APPEND safetyhook-concurrent-install-tests_SOURCES
+		"tests/SafetyHookConcurrentInstallTests.cpp"
+	)
+
+	list(APPEND safetyhook-concurrent-install-tests_SOURCES
+		cmake.toml
+	)
+
+	set(CMKR_SOURCES ${safetyhook-concurrent-install-tests_SOURCES})
+	add_executable(safetyhook-concurrent-install-tests)
+
+	if(safetyhook-concurrent-install-tests_SOURCES)
+		target_sources(safetyhook-concurrent-install-tests PRIVATE ${safetyhook-concurrent-install-tests_SOURCES})
+	endif()
+
+	get_directory_property(CMKR_VS_STARTUP_PROJECT DIRECTORY ${PROJECT_SOURCE_DIR} DEFINITION VS_STARTUP_PROJECT)
+	if(NOT CMKR_VS_STARTUP_PROJECT)
+		set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT safetyhook-concurrent-install-tests)
+	endif()
+
+	source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${safetyhook-concurrent-install-tests_SOURCES})
+
+	target_compile_features(safetyhook-concurrent-install-tests PRIVATE
+		cxx_std_23
+	)
+
+	target_link_libraries(safetyhook-concurrent-install-tests PRIVATE
+		safetyhook
+	)
+
+	add_test(NAME safetyhook-concurrent-install-tests COMMAND safetyhook-concurrent-install-tests)
+	set_tests_properties(safetyhook-concurrent-install-tests PROPERTIES TIMEOUT 60)
+
+	unset(CMKR_TARGET)
+	unset(CMKR_SOURCES)
+endif()
+
 # Target ue59-native-d3d11-tests
 if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 	set(CMKR_TARGET ue59-native-d3d11-tests)

@@ -370,6 +370,17 @@ add_test(NAME input-hook-installation-tests COMMAND input-hook-installation-test
 set_tests_properties(input-hook-installation-tests PROPERTIES TIMEOUT 60)
 """
 
+[target.safetyhook-concurrent-install-tests]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/SafetyHookConcurrentInstallTests.cpp"]
+compile-features = ["cxx_std_23"]
+link-libraries = ["safetyhook"]
+cmake-after = """
+add_test(NAME safetyhook-concurrent-install-tests COMMAND safetyhook-concurrent-install-tests)
+set_tests_properties(safetyhook-concurrent-install-tests PROPERTIES TIMEOUT 60)
+"""
+
 [target.ue59-native-d3d11-tests]
 condition = "compatibility-policy-tests"
 type = "executable"

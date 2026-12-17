@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <mutex>
 #else
 import std.compat;
 #endif
@@ -68,6 +69,13 @@ SystemInfo system_info();
 using ProtectionOverride = bool (*)(uint8_t*, size_t, uint32_t, uint32_t*);
 void set_protection_override(ProtectionOverride callback);
 bool has_protection_override();
+
+// UEVR patch: one lock around every "change a page's protection, write, put the
+// old protection back" sequence in this library (unprotect() scopes and
+// trap_threads()). Two threads doing that to the same page at once write a
+// stale protection back - see UEVR_PATCHES.md, item 3. Recursive: a sequence
+// may nest another on the same thread. The trap handler never takes it.
+std::recursive_mutex& protection_mutex();
 
 using ThreadContext = void*;
 

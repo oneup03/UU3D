@@ -24,6 +24,14 @@ bases depending on which branch produced them.
   viewer's picture.
 
 ### Fixed
+- **Game froze right after injection, with no crash (seen in FINAL FANTASY VII
+  REBIRTH).** The controller hook and the DirectInput hook are installed by two
+  threads at the same moment. When the two system DLLs sit close together in
+  memory, both hooks share one page of helper code, and the two threads could
+  leave that page marked as not executable. The game then got stuck retrying
+  the same instruction forever. Hook installs now take turns, and a page left
+  like that is repaired instead of retried. It depended on timing and on where
+  Windows loaded the DLLs, so it could hit any game on some launches only.
 - **Katanga with Frame Generation under Native Stereo / Native Stereo Fix: no
   gain in smoothness.** The game hands over the generated and the real pair
   almost back to back, and UU3D put both into Katanga's shared image at once,

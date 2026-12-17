@@ -136,9 +136,10 @@ void test_shared_trampoline_page() {
             });
             std::thread b([&] {
                 wait_ready(a_ready);
-                if (guarded) {
-                    b_entered.set_value();
-                }
+                // UU3D: the vendored SafetyHook serializes protection changes
+                // itself (UEVR_PATCHES.md item 3), so the second trap can no
+                // longer be entered while the first is open, guard or not.
+                b_entered.set_value();
                 auto lock = acquire_shf_installation_lock(
                     guarded ? L"SHf-Win64-Shipping.exe" : L"Other.exe", monitor);
                 require(lock.owns_lock() == guarded, "only SHf serializes the installation");
@@ -146,9 +147,6 @@ void test_shared_trampoline_page() {
                     if (guarded) {
                         require(a_restored.load(std::memory_order_acquire),
                             "second SHf protection change follows the first restore");
-                    } else {
-                        b_entered.set_value();
-                        wait_ready(a_finished);
                     }
                 });
             });
@@ -170,6 +168,7 @@ void test_shared_trampoline_page() {
             require(!safetyhook::has_protection_override(), "no global protection override is introduced");
         }
     }
+    require(unguarded_nx == 0, "SafetyHook serializes protection changes without the game guard");
     std::cout << "Unguarded NX observations: " << unguarded_nx << '/' << iterations
               << "; guarded executable restores: " << iterations << '/' << iterations << '\n';
 }
