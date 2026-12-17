@@ -188,7 +188,22 @@ DXGI from throttling the game; under No-Tear Fast the only pacer left is the
 `t.MaxFPS` timer, which drifts against the panel's clock and shows up as a
 stutter every few minutes. Force 1/2 paces presents on the display's vblank
 even while covered, with `t.MaxFPS` uncapped, so there is no second clock to
-beat against.
+beat against. With Frame Generation under Native Stereo the pair rate stays at
+half the refresh: the game renders one pair per four refreshes and a generated
+pair goes in between (30 rendered + 30 generated at 120 Hz).
+
+Katanga viewers come in two kinds, and they want different pacing:
+
+- *VR viewers* (Katanga.exe, VRScreenCap) read the shared image on the
+  headset's own clock. Leave VSync Override on *No-Tear Fast* or *Use In-Game
+  Setting*; Force 1/2 would only halve the frame rate. The game is still paced
+  by your monitor, not by the headset, so a low-refresh monitor limits what the
+  headset gets.
+- *Frame-sequential viewers* (NV3D-Glass, WibbleWobble; 3D Vision glasses) show
+  one pair per two refreshes: 60 pairs a second at 120 Hz. Use *Force 1/2*.
+  Anything faster is dropped unevenly by the viewer and looks less smooth, not
+  more. Frame Generation is worth turning on there when the game cannot hold
+  half the refresh rate on its own.
 
 **Frame Generation** (DX12) — AMD FSR 3.1 frame generation on each eye before
 the 3D image is packed, so every output mode keeps working. The game renders
@@ -203,8 +218,9 @@ eye, or why it is off. **Even Frame Pacing** (on by default; Native Stereo and
 Native Stereo Fix) spaces generated and real frames evenly: real frames are
 presented from a timer between the game's frames, about half a frame later.
 Without it a G-Sync / VRR display can show the uneven spacing as brightness
-flicker. With Katanga the pair is shared with the viewer at the same evened
-times. Each eye costs about 1.5-2 ms and 150 MB at 1080p, about
+flicker. With Katanga the pair reaches the shared image at the same evened
+times, and viewers that wait for UU3D's frame-ready signal get it at that
+moment. Each eye costs about 1.5-2 ms and 150 MB at 1080p, about
 5-6 ms and 430 MB at 4K. Keep `amd_fidelityfx_framegeneration_dx12.dll` in the
 main UU3D folder (the Modern backend looks for it there too).
 

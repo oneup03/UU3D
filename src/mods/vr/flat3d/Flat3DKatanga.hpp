@@ -35,7 +35,15 @@ public:
     // Renders eye_left|eye_right into the shared texture (R-on-LEFT) and
     // flushes so the cross-process consumer sees committed GPU work. The
     // caller passes the eyes already eye_swap-resolved (l = eye_swap?1:0).
-    void present(ID3D11DeviceContext* context, ID3D11Texture2D* eye_left, ID3D11Texture2D* eye_right);
+    // signal_ready = false: the caller signals the frame-ready event itself
+    // (frame_ready_event()), when the GPU has reached this frame's draws.
+    void present(ID3D11DeviceContext* context, ID3D11Texture2D* eye_left, ID3D11Texture2D* eye_right,
+                 bool signal_ready = true);
+
+    // The frame-ready event (see m_frame_event), null when it could not be
+    // created. signal_frame_ready() sets it now.
+    HANDLE frame_ready_event() const { return m_frame_event; }
+    void signal_frame_ready();
 
     void shutdown();
     bool available() const { return m_ipc_ready; }

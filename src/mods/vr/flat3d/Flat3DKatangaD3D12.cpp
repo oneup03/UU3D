@@ -26,6 +26,15 @@ bool Flat3DKatangaD3D12::ensure(ID3D12Device* device, ID3D12CommandQueue* queue,
             m_ctx.Reset();
             return false;
         }
+
+        // Optional: without the fence the frame-ready event is signalled at
+        // submit time in every case.
+        m_queue = queue;
+        m_fence_value = 0;
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence)))) {
+            spdlog::warn("[Flat3D][Katanga12] CreateFence failed - frame-ready is signalled at submit time");
+            m_fence.Reset();
+        }
     }
 
     // The shared texture / IPC live on the interop D3D11 device.
@@ -67,7 +76,7 @@ ID3D11Texture2D* Flat3DKatangaD3D12::wrap(ID3D12Resource* d3d12_res) {
     return raw;
 }
 
-void Flat3DKatangaD3D12::present(ID3D12Resource* eye_left, ID3D12Resource* eye_right) {
+void Flat3DKatangaD3D12::present(ID3D12Resource* eye_left, ID3D12Resource* eye_right, bool ready_on_gpu) {
     if (!m_ready || m_on12 == nullptr || eye_left == nullptr || eye_right == nullptr) {
         return;
     }
@@ -83,13 +92,39 @@ void Flat3DKatangaD3D12::present(ID3D12Resource* eye_left, ID3D12Resource* eye_r
 
     // The D3D11 helper renders both eyes into its shared SbS texture and
     // publishes the handle via the Katanga IPC.
-    m_katanga.present(m_ctx.Get(), (ID3D11Texture2D*)l11, (ID3D11Texture2D*)r11);
+    const bool on_gpu = ready_on_gpu && m_fence != nullptr && m_queue != nullptr &&
+                        m_katanga.frame_ready_event() != nullptr;
+    m_katanga.present(m_ctx.Get(), (ID3D11Texture2D*)l11, (ID3D11Texture2D*)r11, /*signal_ready=*/!on_gpu);
 
     m_on12->ReleaseWrappedResources(to_acquire, 2);
     m_ctx->Flush();
+
+    // The flush handed the draws to the queue; a fence signal queued behind
+    // them sets the event when the GPU gets there.
+    if (on_gpu) {
+        const auto value = ++m_fence_value;
+        if (FAILED(m_queue->Signal(m_fence.Get(), value)) ||
+            FAILED(m_fence->SetEventOnCompletion(value, m_katanga.frame_ready_event()))) {
+            m_katanga.signal_frame_ready();
+        }
+    }
 }
 
 void Flat3DKatangaD3D12::shutdown() {
+    // A fence signal still on its way would set the frame-ready event after
+    // m_katanga closed it: let the queue reach it first (bounded).
+    if (m_fence != nullptr && m_fence->GetCompletedValue() < m_fence_value) {
+        if (const HANDLE reached = CreateEventW(nullptr, FALSE, FALSE, nullptr); reached != nullptr) {
+            if (SUCCEEDED(m_fence->SetEventOnCompletion(m_fence_value, reached))) {
+                WaitForSingleObject(reached, 250);
+            }
+            CloseHandle(reached);
+        }
+    }
+    m_fence.Reset();
+    m_queue.Reset();
+    m_fence_value = 0;
+
     m_katanga.shutdown();
     m_wrapped.clear();
     m_on12.Reset();

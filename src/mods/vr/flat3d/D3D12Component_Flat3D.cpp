@@ -1732,6 +1732,9 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         // The pair this present shows (cleared by framegen_pacing_presented).
         const auto pace_kind = m_flat3d_compositor.framegen_pace_kind();
         const bool pace_generating = m_flat3d_compositor.framegen_pace_generating();
+        // Frame generation made this present's pairs (any method): Katanga's
+        // frame-ready event then waits for the GPU (Flat3DKatangaD3D12::present).
+        const bool katanga_ready_on_gpu = pace_generating || m_flat3d_compositor.framegen_pace_phase() >= 0;
 
         auto t1 = t0;
         double held_s = 0.0;
@@ -1754,15 +1757,22 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         // pair is published now, as before. Published at once, the real pair
         // overwrote the generated one about a millisecond after it and the
         // viewer hardly ever showed a generated pair.
+        // Two kinds of viewer: Katanga.exe / VRScreenCap sample the texture on
+        // the headset's own clock, so what counts is when a pair LANDS in it
+        // (the pacer's target, GPU lag included); NV3D-Glass / WibbleWobble
+        // take one frame per frame-ready event, so the event has to come at
+        // that same moment (katanga_ready_on_gpu).
         std::function<void()> katanga_publish{};
         if (katanga_ready) {
             const int l = params.eye_swap ? 1 : 0;
             ComPtr<ID3D12Resource> left{m_flat3d_compositor.eye_texture(l)};
             ComPtr<ID3D12Resource> right{m_flat3d_compositor.eye_texture(1 - l)};
             if (deferred) {
-                katanga_publish = [this, left, right] { m_flat3d_katanga12.present(left.Get(), right.Get()); };
+                katanga_publish = [this, left, right, katanga_ready_on_gpu] {
+                    m_flat3d_katanga12.present(left.Get(), right.Get(), katanga_ready_on_gpu);
+                };
             } else {
-                m_flat3d_katanga12.present(left.Get(), right.Get());
+                m_flat3d_katanga12.present(left.Get(), right.Get(), katanga_ready_on_gpu);
             }
         }
 

@@ -295,7 +295,14 @@ bool Flat3DKatanga::ensure(ID3D11Device* device, uint32_t eye_w, uint32_t eye_h,
     return true;
 }
 
-void Flat3DKatanga::present(ID3D11DeviceContext* context, ID3D11Texture2D* eye_left, ID3D11Texture2D* eye_right) {
+void Flat3DKatanga::signal_frame_ready() {
+    if (m_frame_event != nullptr) {
+        SetEvent(m_frame_event);
+    }
+}
+
+void Flat3DKatanga::present(ID3D11DeviceContext* context, ID3D11Texture2D* eye_left, ID3D11Texture2D* eye_right,
+                            bool signal_ready) {
     if (!m_ipc_ready || context == nullptr || eye_left == nullptr || eye_right == nullptr || m_shared_rtv == nullptr) {
         return;
     }
@@ -356,8 +363,8 @@ void Flat3DKatanga::present(ID3D11DeviceContext* context, ID3D11Texture2D* eye_l
     // D3D11On12 path the wrapped-resource release flush lands just after this
     // signal; the consumer's wake-to-copy path is far longer than that gap,
     // and the contract is tearing-tolerant regardless.
-    if (m_frame_event != nullptr) {
-        SetEvent(m_frame_event);
+    if (signal_ready) {
+        signal_frame_ready();
     }
 }
 
