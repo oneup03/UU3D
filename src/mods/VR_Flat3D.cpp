@@ -2532,85 +2532,6 @@ void VR::sample_flat3d_camera_motion() {
     have_prev = true;
 }
 
-// Katanga output runs the game in a NORMAL desktop window instead of the
-// borderless-fullscreen hold every other Flat3D mode forces (see
-// update_flat3d_params). Releases the native-output resize hold, then — throttled
-// — nudges the engine into EWindowMode::Windowed, falling back to a Win32 frame
-// restore for games that ignore the engine path. The style changes run on the
-// game thread (a cross-thread SetWindowLongPtr can deadlock against the render
-// thread we're called from).
-void VR::update_flat3d_ensure_windowed() {
-    // Let the game own its swapchain/window size again — the Katanga shared
-    // texture is sized from the render resolution, not the window.
-    flat3d_window_hold_release();
-    if (auto& h12 = g_framework->get_d3d12_hook(); h12 != nullptr) {
-        h12->set_forced_resize(0, 0);
-    }
-    if (auto& h11 = g_framework->get_d3d11_hook(); h11 != nullptr) {
-        h11->set_forced_resize(0, 0);
-    }
-
-    const auto wnd = g_framework->get_window();
-    if (wnd == nullptr) {
-        return;
-    }
-
-    // A normal framed window has a caption + sizing border + system menu and no
-    // WS_POPUP. If it already looks like that we're done.
-    constexpr LONG_PTR kFrameStyles = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU;
-    const auto style = GetWindowLongPtrW(wnd, GWL_STYLE);
-    const bool is_popup = (style & WS_POPUP) != 0;
-    const bool framed = (style & kFrameStyles) == kFrameStyles;
-
-    static int attempts = 0;
-    if (!is_popup && framed) {
-        attempts = 0; // settled
-        return;
-    }
-
-    static std::chrono::steady_clock::time_point last_kick{};
-    const auto now = std::chrono::steady_clock::now();
-    if (now - last_kick < std::chrono::seconds(3)) {
-        return;
-    }
-    last_kick = now;
-    ++attempts;
-
-    const auto rt = g_framework->get_rt_size();
-    const auto w = (uint32_t)rt.x;
-    const auto h = (uint32_t)rt.y;
-    // Try the clean engine path first; only force the Win32 frame after it has
-    // clearly been ignored a few times.
-    const bool win32_fallback = attempts > 3;
-
-    spdlog::info("[Flat3D] Katanga: forcing windowed (popup={} framed={} attempt={})",
-                 is_popup, framed, attempts);
-
-    GameThreadWorker::get().enqueue([wnd, w, h, win32_fallback]() {
-        // Engine lever: EWindowMode::Windowed (=2). Keeps the game's own
-        // resolution (apply_gameusersettings_resolution restores the stored
-        // value after applying).
-        if (w != 0 && h != 0) {
-            apply_gameusersettings_resolution(w, h, /*full_apply=*/false, /*window_mode=*/2, /*guard_saves=*/false);
-        }
-
-        if (!win32_fallback) {
-            return;
-        }
-
-        // Win32 fallback: the engine ignored the windowed request — restore a
-        // normal window frame ourselves (idempotent; only fires if still wrong).
-        const auto st = GetWindowLongPtrW(wnd, GWL_STYLE);
-        const auto want = (st & ~static_cast<LONG_PTR>(WS_POPUP)) | WS_OVERLAPPEDWINDOW;
-        if (want != st) {
-            Flat3DWindowHoldBypass bypass{}; // ours, never held
-            SetWindowLongPtrW(wnd, GWL_STYLE, want);
-            SetWindowPos(wnd, nullptr, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-        }
-    });
-}
-
 // Called once per PRESENTED frame (VR::on_frame, which Framework runs from the
 // Present hook - the render thread, not the game thread; anything that touches
 // engine objects from here goes through GameThreadWorker) while flat3d is the
@@ -2742,25 +2663,14 @@ void VR::update_flat3d_params() {
     uint32_t native_win_h = 0;
     bool native_packed = false;
 
-    // Katanga, "Keep Game Windowed" on (the old behaviour): the game runs in a
-    // NORMAL WINDOW instead of the borderless-fullscreen hold, the native-output
-    // hold is released, and the shared texture has the window's size. Off (the
-    // default), Katanga takes the native output below like every other mode:
-    // the shared texture is then sized from the display and the in-game
-    // resolution / 3D Render Resolution exactly as elsewhere, independent of a
-    // window the desktop may have clamped, and the pointer lines up with the
-    // viewer's full-screen picture. The game window (covered by a
-    // frame-sequential viewer's topmost window, or left on the desktop next to
-    // a VR viewer) shows the left-eye preview. The hold never changes the
-    // window's z-order or activates it.
-    if (mode == vrmod::flat3d::Flat3DOutputMode::KATANGA && m_flat3d_katanga_windowed->value()) {
-        // A packed-native output left behind (SbS on a 32:9 panel, then Katanga).
-        m_flat3d_native_pack.store(false, std::memory_order_release);
-        flat3d_clientspoof_release();
-        update_flat3d_ensure_windowed();
-    } else
-
-    // --- Native output (all other modes: borderless-fullscreen at native) ----
+    // --- Native output (every mode: borderless-fullscreen at native) ---------
+    // Katanga included: its shared texture is sized from the display and the
+    // in-game resolution / 3D Render Resolution exactly as elsewhere,
+    // independent of a window the desktop may have clamped, and the pointer
+    // lines up with the viewer's full-screen picture. The game window (covered
+    // by a frame-sequential viewer's topmost window, or left on the desktop
+    // next to a VR viewer) shows the left-eye preview. The hold never changes
+    // the window's z-order or activates it.
     // The output window/swapchain is held at the display's native size (the
     // virtual-desktop span for dual-display modes); the game's REQUESTED
     // resolution is preserved by the hooks and becomes the 3D render
@@ -5899,14 +5809,6 @@ void VR::on_draw_sidebar_flat3d() {
                                   "VRScreenCap (launch either, any order). The game window shows a "
                                   "left-eye preview; the shared image has the per-eye resolution shown "
                                   "below.");
-            m_flat3d_katanga_windowed->draw("Keep Game Windowed");
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Off: the game is held borderless at the display's resolution, like the\n"
-                                  "other output modes, so 3D Render Resolution works the same here.\n"
-                                  "On: the game stays in a normal window and the shared image has the\n"
-                                  "window's size (how Katanga output worked before). Try it if a viewer's\n"
-                                  "3D window stops showing over the game.");
-            }
         } else if (mode >= Flat3DOutputMode::FRAMEPACKED_720P60 && mode <= Flat3DOutputMode::FRAMEPACKED_1080P60) {
             text_disabled_wrapped("Frame-packed HDMI 1.4 - auto-applies a custom display timing via "
                                   "NVIDIA/AMD (or a CRU-preconfigured mode); reverts on mode change/exit. "

@@ -21,9 +21,7 @@ bases depending on which branch produced them.
   window, which the desktop often clamps below the display's resolution, so
   the picture came out softer than in Side-by-Side, and a percentage meant a
   percentage of the window. The pointer now also lines up with a full-screen
-  viewer's picture. **Keep Game Windowed**, under the output mode, restores
-  the old behaviour; try it if a viewer's 3D window stops showing over the
-  game.
+  viewer's picture.
 
 ### Fixed
 - **Katanga with Frame Generation under Native Stereo / Native Stereo Fix: no
