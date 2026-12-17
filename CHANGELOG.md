@@ -12,7 +12,13 @@ bases depending on which branch produced them.
 
 ## Nightly 00057
 
-### Changed
+### Experimental: Katanga output
+The three changes below have not been tested with a Katanga viewer yet
+(Katanga.exe, VRScreenCap, NV3D-Glass, WibbleWobble). If Katanga output is
+worse for you than before, go back to
+[Nightly 00056](https://github.com/oneup03/UU3D/releases/tag/nightly-00056-6958061705d8086e5e77cb9cff1651a73657edf6)
+and report what you saw.
+
 - **Katanga output no longer forces the game into a normal window.** The game
   is held borderless at the display's resolution like every other output
   mode, and the image shared with the viewer is sized the same way: from the
@@ -22,6 +28,31 @@ bases depending on which branch produced them.
   the picture came out softer than in Side-by-Side, and a percentage meant a
   percentage of the window. The pointer now also lines up with a full-screen
   viewer's picture.
+- **Katanga with Frame Generation under Native Stereo / Native Stereo Fix: no
+  gain in smoothness.** The game hands over the generated and the real pair
+  almost back to back, and UU3D put both into Katanga's shared image at once,
+  so the real pair replaced the generated one about a millisecond later and
+  the viewer hardly ever showed a generated pair. With *Even Frame Pacing* on
+  (the default), the real pair is now shared half a pair interval after the
+  generated one, without holding up the game. Alternating and Synchronized
+  Sequential were already evenly spaced. Viewers that wait for UU3D's
+  frame-ready signal (NV3D-Glass, WibbleWobble) also got that signal too early
+  with Frame Generation: when a pair was queued, 12-19 ms before its picture
+  was in the shared image, and the two signals of a frame came only a few
+  milliseconds apart, so one of the two pairs was dropped. The signal now comes
+  when the picture is there.
+- **VSync Override = Force 1/2 with Frame Generation under Native Stereo: the
+  frame rate dropped and motion was choppy.** Each of the two presents of a
+  frame was held for two refreshes on its own, which held up the game's next
+  frame and still left the two pairs back to back. Force 1/2 now paces the
+  generated and the real pair together, one of each per four refreshes (pairs
+  at half the refresh rate, as before), and the real pair lands in between.
+  This one applies to every output mode that uses Force 1/2, not only Katanga.
+
+Which VSync Override to use with Katanga: frame-sequential viewers (NV3D-Glass,
+WibbleWobble) want *Force 1/2*, with or without Frame Generation; VR viewers
+(Katanga.exe, VRScreenCap) want *No-Tear Fast* or *Use In-Game Setting*. The
+README has the reasons.
 
 ### Fixed
 - **Game froze right after injection, with no crash (seen in FINAL FANTASY VII
@@ -36,21 +67,6 @@ bases depending on which branch produced them.
   "Provide value on 'System.Windows.Baml2006.TypeConverterMarkupExtension' threw
   an exception" (00056). The DLL warning dialog still asked for the old icon
   file. The Virtual Desktop warning had the same fault.
-- **Katanga with Frame Generation under Native Stereo / Native Stereo Fix: no
-  gain in smoothness.** The game hands over the generated and the real pair
-  almost back to back, and UU3D put both into Katanga's shared image at once,
-  so the real pair replaced the generated one about a millisecond later and
-  the viewer (Katanga, VRScreenCap, NV3D-Glass, WibbleWobble) hardly ever
-  showed a generated pair. With *Even Frame Pacing* on (the default), the real
-  pair is now shared half a pair interval after the generated one, without
-  holding up the game. Alternating and Synchronized Sequential were already
-  evenly spaced.
-- **VSync Override = Force 1/2 with Frame Generation under Native Stereo: the
-  frame rate dropped and motion was choppy.** Each of the two presents of a
-  frame was held for two refreshes on its own, which held up the game's next
-  frame and still left the two pairs back to back. Force 1/2 now paces the
-  generated and the real pair together, one of each per four refreshes (pairs
-  at half the refresh rate, as before), and the real pair lands in between.
 
 ## Nightly 00056
 

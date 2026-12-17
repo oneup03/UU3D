@@ -188,6 +188,9 @@ public:
     // shows, and whether frame generation is generating on the Native cadence.
     PresentKind framegen_pace_kind() const { return m_pace.kind; }
     bool framegen_pace_generating() const { return m_pace.generating; }
+    // Alternating / Synchronized Sequential frame generation present: 0 or 1
+    // (which of the pair's two presents), -1 otherwise.
+    int framegen_pace_phase() const { return m_pace.phase; }
     // Then, once per present composite() was called for: the present happens
     // at now_s (a deferred one: the deferral's target), held_s = the deferral
     // applied. Feeds the pacer. Returns the present's sequence
