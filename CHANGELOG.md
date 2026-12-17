@@ -32,6 +32,10 @@ bases depending on which branch produced them.
   the same instruction forever. Hook installs now take turns, and a page left
   like that is repaired instead of retried. It depended on timing and on where
   Windows loaded the DLLs, so it could hit any game on some launches only.
+- **Launcher: importing a profile that contains a plugin DLL failed** with
+  "Provide value on 'System.Windows.Baml2006.TypeConverterMarkupExtension' threw
+  an exception" (00056). The DLL warning dialog still asked for the old icon
+  file. The Virtual Desktop warning had the same fault.
 - **Katanga with Frame Generation under Native Stereo / Native Stereo Fix: no
   gain in smoothness.** The game hands over the generated and the real pair
   almost back to back, and UU3D put both into Katanga's shared image at once,
