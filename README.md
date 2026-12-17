@@ -162,8 +162,7 @@ Pick how the stereo pair is packed into the screen image:
   WibbleWobbleInjector); launch any app in any order. The game window shows a
   flat left-eye preview. The shared image is sized like every other mode's
   (the display's resolution, the in-game resolution and *3D Render
-  Resolution*); **Keep Game Windowed** under the mode puts the game back in a
-  normal window, whose size the shared image then takes.
+  Resolution*).
 - **Anaglyph** (Red/Cyan, Green/Magenta, Blue/Amber, plus Dubois / Deghosted /
   Compromise variants) — for colored 3D glasses on any ordinary screen.
 

@@ -33,7 +33,7 @@ enum class Flat3DOutputMode : int32_t {
     FRAMEPACKED_1080P60, // HDMI 1.4 TaB + blank gap (45 rows)
     DUAL_DISPLAY,        // horizontal split spanning two monitors (left=L, right=R)
     DUAL_DISPLAY_FLIP,   // as DUAL_DISPLAY but the left image is vertically flipped
-    KATANGA,             // shares a SbS texture with Katanga.exe/VRScreenCap; left-eye preview (windowed: an option)
+    KATANGA,             // shares a SbS texture with Katanga.exe/VRScreenCap; left-eye preview
     // Anaglyph family grouped at the bottom of the list.
     ANAGLYPH_RC,
     ANAGLYPH_RC_DUBOIS,
