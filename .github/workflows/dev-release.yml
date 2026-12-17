@@ -126,7 +126,7 @@ jobs:
       # these targets, so building them there fails with MSB1009.
       - name: Build offline tests
         if: matrix.variant == 'modern'
-        run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}} --target discovery-validation-tests compatibility-policy-tests steam-frame-input-tests stock-frame-migration-tests gamepad-recovery-tests kananlib-decode-window-tests diagnostic-safety-tests hifi-hook-memory-tests gears-eday-aim-tests nascar-hook-compatibility-tests input-hook-installation-tests lua-fname-binding-tests lua-context-dispatch-tests lua-controller-input-tests stalker2-native-policy-tests stalker2-native-d3d12-tests ue59-native-d3d11-tests dispatch-movie-tests native-openxr-array-tests galactic-racer-letterboxing-tests
+        run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}} --target discovery-validation-tests compatibility-policy-tests steam-frame-input-tests stock-frame-migration-tests gamepad-recovery-tests kananlib-decode-window-tests diagnostic-safety-tests hifi-hook-memory-tests gears-eday-aim-tests nascar-hook-compatibility-tests input-hook-installation-tests safetyhook-concurrent-install-tests lua-fname-binding-tests lua-context-dispatch-tests lua-controller-input-tests stalker2-native-policy-tests stalker2-native-d3d12-tests ue59-native-d3d11-tests dispatch-movie-tests native-openxr-array-tests galactic-racer-letterboxing-tests
 
       - name: Run offline tests
         if: matrix.variant == 'modern'
