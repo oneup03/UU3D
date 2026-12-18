@@ -10596,7 +10596,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             const auto now_frame = (frame_count + 1) % runtimes::OpenXR::QUEUE_SIZE;
             openxr->pipeline_states[now_frame] = openxr->pipeline_states[last_frame];
             openxr->pipeline_states[now_frame].frame_count = now_frame;
-        } else {
+        } else if (runtime->is_openvr()) {
             auto openvr = (runtimes::OpenVR*)runtime;
             std::unique_lock __{ openvr->pose_mtx };
 
@@ -10604,6 +10604,12 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             const auto now_frame = (frame_count + 1) % openvr->pose_queue.size();
             openvr->pose_queue[now_frame] = openvr->pose_queue[last_frame];
         }
+        // Flat3D: no compositor pose queue to clone. A plain else cast the
+        // Flat3D runtime to runtimes::OpenVR* and copied one 48-byte pose_queue
+        // slot onto the next, in whatever heap memory follows the (smaller)
+        // Flat3D runtime object, on every frame that reaches here with two
+        // views - FINAL FANTASY VII REBIRTH: option objects and heap
+        // bookkeeping overwritten, a different victim each launch.
 
         /*auto init_options = (sdk::FSceneViewInitOptions*)((uintptr_t)view_family.views.data[0] + INIT_OPTIONS_OFFSET);
         init_options->stereo_pass = 0;
