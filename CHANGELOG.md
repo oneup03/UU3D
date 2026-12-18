@@ -10,6 +10,19 @@ root, Modern under `modern\`), so entries apply to both unless a heading says
 otherwise. Earlier nightlies were a single build, alternating between the two
 bases depending on which branch produced them.
 
+## Nightly 00058
+
+### Fixed
+- **Legacy: Native Stereo Fix could corrupt memory, with a different symptom
+  on each launch (FINAL FANTASY VII REBIRTH).** Seen there as a crash when the
+  UU3D menu opened, as "one of the plugins has an error" repeating in the log
+  on every tick, or as a crash a few seconds into gameplay. A piece of
+  headset-only bookkeeping in the Native Stereo Fix path also ran for 3D
+  displays, where it wrote into memory it did not own on every frame that
+  carried both eyes. It is skipped for 3D displays now. Modern never had the
+  fault; Legacy has had it since its first nightly, so a Legacy game that
+  crashed unpredictably under Native Stereo Fix is worth trying again.
+
 ## Nightly 00057
 
 ### Experimental: Katanga output
